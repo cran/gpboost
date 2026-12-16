@@ -11,11 +11,6 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
   # does not reproduce floating point arithmetic bit-wise. The tight tolerances therefore only hold on the
   # reference platform on which the expected values were calculated. 'relax_tolerance*()' of
   # helper-tolerances.R relaxes them elsewhere and reports once per test run which of the two is in force.
-  # Covariance functions with a general (non-fixed) smoothness need 'std::cyl_bessel_k', which is a C++17
-  # feature that is not provided by every standard library (in particular not by libc++, which is used by
-  # clang on macOS and in the clang sanitizer containers of R-hub / CRAN)
-  SKIP_BESSEL_COV_TESTS <- !gpboost:::has_std_cyl_bessel_k() &&
-    Sys.getenv("GPBOOST_RUN_BESSEL_COV_TESTS") != "true"
   
   DEFAULT_OPTIM_PARAMS <- list(optimizer_cov = "gradient_descent",
                                lr_cov = 0.1, use_nesterov_acc = TRUE,
@@ -153,6 +148,17 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_error( GPModel(gp_coords = coords, cov_function = "exponential",
                           gp_approx = "full_scale_tapering", ind_points_selection = "cover_tree",
                           cover_tree_radius = 1e-8, cov_fct_taper_range = 0.5, cov_fct_taper_shape = 2) )
+    # The initial range parameters of FITC and full-scale tapering approximations are calculated from the distances
+    #   among the inducing points. With the default radius 1, the cover tree finds only one inducing point for these data
+    #   (coordinates in the unit square), and the error said that all input features are constant or that a check failed
+    for (cov_function_ctd in c("exponential", "matern_ard")) {
+      expect_error( capture.output( fitGPModel(gp_coords = coords, cov_function = cov_function_ctd, gp_approx = "fitc",
+                                               ind_points_selection = "cover_tree", y = y_ctd), file = 'NUL'),
+                    "the cover tree finds only one inducing point for 'cover_tree_radius' = 1" )
+    }
+    expect_error( capture.output( fitGPModel(gp_coords = coords, cov_function = "exponential", gp_approx = "fitc",
+                                             num_ind_points = 1, y = y_ctd), file = 'NUL'),
+                  "from only one inducing point" )
 
   })
 

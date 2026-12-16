@@ -49,29 +49,6 @@ if(Sys.getenv("NO_GPBOOST_ALGO_TESTS") != "NO_GPBOOST_ALGO_TESTS"){
     return(list(X=X,f=f))
   }
   
-  # Make plot of fitted boosting ensemble ("manual test")
-  n <- 1000
-  m <- 100
-  sim_data <- sim_non_lin_f(n=n)
-  group <- rep(1,n) # grouping variable
-  for(i in 1:m) group[((i-1)*n/m+1):(i*n/m)] <- i
-  b1 <- qnorm(sim_rand_unif(n=m, init_c=0.943242))
-  eps <- b1[group]
-  eps <- eps - mean(eps)
-  y <- sim_data$f + eps + 0.1^2*sim_rand_unif(n=n, init_c=0.32543)
-  gp_model <- GPModel(group_data = group)
-  bst <- gpboost(data = sim_data$X, label = y, gp_model = gp_model,
-                 nrounds = 100, learning_rate = 0.05, max_depth = 6,
-                 min_data_in_leaf = 5, objective = "regression_l2", verbose = 0,
-                 leaves_newton_update = TRUE)
-  nplot <- 200
-  X_test_plot <- cbind(seq(from=0,to=1,length.out=nplot),rep(0.5,nplot))
-  pred <- predict(bst, data = X_test_plot, group_data_pred = rep(-9999,nplot), 
-                  pred_latent = TRUE)
-  x <- seq(from=0,to=1,length.out=200)
-  plot(x,f1d(x),type="l",lwd=3,col=2,main="True and fitted function")
-  lines(X_test_plot[,1],pred$fixed_effect,col=4,lwd=3)
-  
   # Avoid that long tests get executed on CRAN
   if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     
@@ -136,6 +113,34 @@ if(Sys.getenv("NO_GPBOOST_ALGO_TESTS") != "NO_GPBOOST_ALGO_TESTS"){
         expect_lt(sum(abs(tail(pred$random_effect_cov, n=4)-c(0.2624237699, 0.3784147773, 0.3964287460, 0.6761869249))),1.5*TOLERANCE2)
         expect_lt(sum(abs(tail(pred$fixed_effect,n=4)-c(4.683135, 4.608892, 4.571550, 4.406394))),TOLERANCE2)
       }
+    })
+
+    test_that("GPBoost algorithm with FSA and the default optimizer: iterative methods and Cholesky decomposition ", {
+      # The derivatives of the covariance matrix of the residual process replaced this matrix by the covariance matrix of the
+      #   component. The estimation with 'lbfgs' ends with a gradient, and the iterative methods then calculated the gradient for
+      #   the trees with this matrix, so that the algorithm did not converge to the solution of the Cholesky decomposition
+      n <- 200
+      sim_data <- sim_friedman3(n=n, n_irrelevant=0)
+      coords <- matrix(sim_rand_unif(n=2*n, init_c=0.63), ncol=2)
+      D <- as.matrix(dist(coords))
+      C <- t(chol(exp(-D/0.1) + diag(1E-20,n)))
+      y <- sim_data$f + as.vector(C %*% qnorm(sim_rand_unif(n=n, init_c=0.864))) +
+        sqrt(0.1) * qnorm(sim_rand_unif(n=n, init_c=0.36))
+      coords_test <- matrix(sim_rand_unif(n=20, init_c=0.17), ncol=2)
+      X_test <- sim_data$X[1:10, ]
+      res <- list()
+      for (method in c("cholesky", "iterative")) {
+        capture.output( gp_model <- GPModel(gp_coords = coords, cov_function = "exponential",
+                                            gp_approx = "full_scale_tapering", num_ind_points = 30,
+                                            cov_fct_taper_range = 0.2, matrix_inversion_method = method), file='NUL')
+        gp_model$set_optim_params(params = list(num_rand_vec_trace = 500))
+        bst <- gpb.train(data = gpb.Dataset(data = sim_data$X, label = y), gp_model = gp_model, nrounds = 20,
+                         learning_rate = 0.1, max_depth = 3, min_data_in_leaf = 10, objective = "regression_l2", verbose = 0)
+        pred <- predict(bst, data = X_test, gp_coords_pred = coords_test, pred_latent = TRUE)
+        res[[method]] <- list(cov_pars = as.vector(gp_model$get_cov_pars()), fixed_effect = pred$fixed_effect)
+      }
+      expect_lt(max(abs(res$iterative$cov_pars - res$cholesky$cov_pars)), TOLERANCE2)
+      expect_lt(max(abs(res$iterative$fixed_effect - res$cholesky$fixed_effect)), TOLERANCE2)
     })
     
   }

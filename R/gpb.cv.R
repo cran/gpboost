@@ -101,6 +101,69 @@ gpb.cv <- function(params = list()
                    , delete_boosters_folds = FALSE
                    , ...
 ) {
+  return(gpb.cv.internal(params = params
+                         , data = data
+                         , gp_model = gp_model
+                         , gp_model_params = list()
+                         , nrounds = nrounds
+                         , early_stopping_rounds = early_stopping_rounds
+                         , folds = folds
+                         , nfold = nfold
+                         , metric = metric
+                         , verbose = verbose
+                         , use_gp_model_for_validation = use_gp_model_for_validation
+                         , fit_GP_cov_pars_OOS = fit_GP_cov_pars_OOS
+                         , train_gp_model_cov_pars = train_gp_model_cov_pars
+                         , label = label
+                         , weight = weight
+                         , obj = obj
+                         , eval = eval
+                         , record = record
+                         , eval_freq = eval_freq
+                         , showsd = showsd
+                         , stratified = stratified
+                         , init_model = init_model
+                         , colnames = colnames
+                         , categorical_feature = categorical_feature
+                         , callbacks = callbacks
+                         , reset_data = reset_data
+                         , delete_boosters_folds = delete_boosters_folds
+                         , ...))
+}
+
+# Cross-validation of gpb.cv() with parameters of the GP models of the folds that differ from those of
+# 'gp_model'. 'gp_model_params' is a list with parameters of the GP model, e.g., 'cov_function', that replace
+# those of 'gp_model' in the GP models of the folds. The tuning functions use it instead of changing these
+# parameters of 'gp_model'
+gpb.cv.internal <- function(params = list()
+                            , data
+                            , gp_model = NULL
+                            , gp_model_params = list()
+                            , nrounds = 1000L
+                            , early_stopping_rounds = NULL
+                            , folds = NULL
+                            , nfold = 5L
+                            , metric = NULL
+                            , verbose = 1L
+                            , use_gp_model_for_validation = TRUE
+                            , fit_GP_cov_pars_OOS = FALSE
+                            , train_gp_model_cov_pars = TRUE
+                            , label = NULL
+                            , weight = NULL
+                            , obj = NULL
+                            , eval = NULL
+                            , record = TRUE
+                            , eval_freq = 1L
+                            , showsd = FALSE
+                            , stratified = TRUE
+                            , init_model = NULL
+                            , colnames = NULL
+                            , categorical_feature = NULL
+                            , callbacks = list()
+                            , reset_data = FALSE
+                            , delete_boosters_folds = FALSE
+                            , ...
+) {
   
   if (nrounds <= 0L) {
     stop("nrounds should be greater than zero")
@@ -191,6 +254,7 @@ gpb.cv <- function(params = list()
   end_iteration <- begin_iteration + params[["num_iterations"]] - 1L
 
   use_ar1_mf_fidelity_mean <- !is.null(gp_model) && gp_model$has_fidelity_specific_mean()
+  gpb.check.ar1.mf.fidelity.feature(data, gp_model)
   if (use_ar1_mf_fidelity_mean) {
     data$add_ar1_mf_fidelity_feature(gp_model$get_fidelity_indicator())
     if (!is.null(colnames) && !"AR1_MF_fidelity" %in% colnames) {
@@ -342,6 +406,12 @@ gpb.cv <- function(params = list()
   # guarantee that indices are sorted while keeping init_score and weight together
   # with the correct indices. Note that it takes advantage of the fact that
   # someDT$some_column returns NULL is 'some_column' does not exist in the data.table
+  if (!is.null(gp_model)) {
+    fold_cov_settings <- list(cov_function = gp_model$.__enclos_env__$private$cov_function
+                              , cov_fct_shape = gp_model$.__enclos_env__$private$cov_fct_shape
+                              , cov_fct_order = gp_model$.__enclos_env__$private$cov_fct_order)
+    fold_cov_settings[names(gp_model_params)] <- gp_model_params
+  }
   bst_folds <- lapply(
     X = seq_along(folds)
     , FUN = function(k) {
@@ -497,10 +567,10 @@ gpb.cv <- function(params = list()
                                           , drop_intercept_group_rand_effect = gp_model$.__enclos_env__$private$drop_intercept_group_rand_effect
                                           , gp_coords = gp_coords
                                           , gp_rand_coef_data = gp_rand_coef_data
-                                          , cov_function = gp_model$.__enclos_env__$private$cov_function
+                                          , cov_function = fold_cov_settings$cov_function
                                           , fidelity_specific_mean = gp_model$has_fidelity_specific_mean()
-                                          , cov_fct_shape = gp_model$.__enclos_env__$private$cov_fct_shape
-                                          , cov_fct_order = gp_model$.__enclos_env__$private$cov_fct_order
+                                          , cov_fct_shape = fold_cov_settings$cov_fct_shape
+                                          , cov_fct_order = fold_cov_settings$cov_fct_order
                                           , gp_approx = gp_model$.__enclos_env__$private$gp_approx
                                           , num_parallel_threads = gp_model$.__enclos_env__$private$num_parallel_threads
                                           , GPU_use = gp_model$.__enclos_env__$private$GPU_use
@@ -546,7 +616,13 @@ gpb.cv <- function(params = list()
         
         booster <- Booster$new(params = params, train_set = dtrain, gp_model = gp_model_train)
         gp_model$set_likelihood(gp_model_train$get_likelihood_name()) ## potentially change likelihood in case this was done in the booster to reflect implied changes in the default optimizer for different likelihoods
-        gp_model_train$set_optim_params(params = gp_model$get_optim_params())
+        optim_params <- gp_model$get_optim_params()
+        if (any(c("cov_function", "cov_fct_order") %in% names(gp_model_params))) {
+          # The length of 'estimate_cov_par_index' depends on the covariance function, and the tuning functions
+          #   allow only masks that estimate all covariance parameters, see gpb.tuning.check.gp.model.params()
+          optim_params$estimate_cov_par_index <- -1L
+        }
+        gp_model_train$set_optim_params(params = optim_params)
         
       } else {
         booster <- Booster$new(params = params, train_set = dtrain)
@@ -570,6 +646,7 @@ gpb.cv <- function(params = list()
   env$begin_iteration <- begin_iteration
   env$end_iteration <- end_iteration
   error_in_first_iteration <- FALSE
+  stopped_by_error <- FALSE
   
   # Start training model using number of iterations to start and end with
   for (i in seq.int(from = begin_iteration, to = end_iteration)) {
@@ -600,6 +677,7 @@ gpb.cv <- function(params = list()
       message(paste0("Error in boosting iteration ", i))
       message(err)
       env$met_early_stop <- TRUE
+      stopped_by_error <<- TRUE
       if (env$iteration == begin_iteration) {
         error_in_first_iteration <<- TRUE
       }
@@ -636,6 +714,7 @@ gpb.cv <- function(params = list()
       },
       error = function(err) {
         env$met_early_stop <- TRUE
+        stopped_by_error <<- TRUE
         if (env$iteration == begin_iteration) {
           error_in_first_iteration <<- TRUE
         }
@@ -701,6 +780,18 @@ gpb.cv <- function(params = list()
       gp_model$fit(y = data$.__enclos_env__$private$info$label, offset = pred_fixed_effect_OOS)
     }
     
+  }
+  
+  # With early stopping (also by a callback in 'callbacks'), the models of the folds use the best iteration for
+  #   prediction, and the covariance parameters of their gp_model are those of the best iteration, see 'gpb.train'
+  if ((using_early_stopping || isTRUE(env$met_early_stop)) && !stopped_by_error && !delete_boosters_folds &&
+      isTRUE(cv_booster$best_iter > 0L)) {
+    for (fd in cv_booster$boosters) {
+      fd$booster$best_iter <- cv_booster$best_iter
+      if (!is.null(gp_model)) {
+        fd$booster$set_gp_model_pars_of_iteration(cv_booster$best_iter)
+      }
+    }
   }
   
   if (reset_data) {
@@ -953,7 +1044,18 @@ get.param.combination <- function(param_comb_number, param_grid) {
 #' @name gpb.grid.search.tune.parameters
 #' @title Function for choosing tuning parameters
 #' @description Function that allows for choosing tuning parameters from a grid in a determinstic or random way using cross validation or validation data sets.
-#' @param param_grid \code{list} with candidate parameters defining the grid over which a search is done
+#' @param param_grid \code{list} with candidate parameters defining the grid over which a search is done.
+#' Besides parameters of the tree-boosting part, \code{param_grid} can contain the parameters 'cov_fct_shape',
+#' 'cov_fct_order', and 'cov_function' of the GP model, e.g., "cov_fct_shape" = c(0.5, 1.5, 2.5) for the smoothness
+#' of a Matern covariance function. A smoothness that is not a half-integer (0.5, 1.5, 2.5, ...) requires Bessel
+#' functions, which are slower to evaluate. For every parameter combination, the
+#' GP models of the cross-validation folds are constructed with the values of these parameters and with all other
+#' settings of \code{gp_model}. \code{gp_model} keeps its own values of these parameters.
+#' \code{gp_model} must have a Gaussian process, and 'cov_function' and 'cov_fct_order' cannot be tuned if it has
+#' initial values 'init_cov_pars' or covariance parameters that are not estimated ('estimate_cov_par_index'). AR1
+#' multifidelity covariance functions ('ar1_mf_*') can only be tuned with a
+#' \code{gp_model} that has such a covariance function, and if it has a fidelity-specific mean, all values of
+#' 'cov_function' must be AR1 multifidelity covariance functions
 #' @param params \code{list} with other parameters not included in \code{param_grid}
 #' @param num_try_random \code{integer} with number of random trial on parameter grid. If NULL, a deterministic search is done
 #' @param label Vector of labels, used if \code{data} is not an \code{\link{gpb.Dataset}}
@@ -970,7 +1072,14 @@ get.param.combination <- function(param_comb_number, param_grid) {
 #' @return         A \code{list} with the best parameter combination and score
 #' The list has the following format:
 #'  list("best_params" = best_params, "best_iter" = best_iter, "best_score" = best_score)
-#'  If return_all_combinations is TRUE, then the list contains an additional entry 'all_combinations'
+#'  If return_all_combinations is TRUE, then the list contains an additional entry 'all_combinations'.
+#'  \code{best_params} also contains the chosen values of the parameters of the GP model in \code{param_grid}.
+#'  They are arguments of \code{GPModel} and not parameters of the booster.
+#' @details The parameters \code{force_col_wise = TRUE} and \code{deterministic = TRUE} are used unless
+#' \code{params}, \code{param_grid}, or \code{...} contain \code{force_col_wise}, \code{force_row_wise}, or
+#' \code{deterministic}, respectively. Without \code{force_col_wise} and \code{force_row_wise}, the histograms of
+#' the trees are constructed column-wise or row-wise depending on a time measurement, so that the score of a
+#' parameter combination can differ slightly between runs.
 #'
 #' @examples
 #' # See https://github.com/fabsig/GPBoost/tree/master/R-package for more examples
@@ -993,10 +1102,11 @@ get.param.combination <- function(param_comb_number, param_grid) {
 #' # See https://github.com/fabsig/GPBoost/blob/master/docs/Parameters.rst#metric-parameters
 #' gp_model <- GPModel(group_data = group_data[,1], likelihood="gaussian")
 #' data_train <- gpb.Dataset(data = X, label = y)
+#' # Only 10 random parameter combinations to keep the example short, use more in practice
 #' set.seed(1)
 #' opt_params <- gpb.grid.search.tune.parameters(param_grid = param_grid,
 #'                                               data = data_train, gp_model = gp_model,
-#'                                               num_try_random = 100, nfold = 5,
+#'                                               num_try_random = 10, nfold = 5,
 #'                                               nrounds = 1000, early_stopping_rounds = 20,
 #'                                               verbose_eval = 1, metric = metric, cv_seed = 4)
 #' print(paste0("Best parameters: ",
@@ -1013,7 +1123,7 @@ get.param.combination <- function(param_comb_number, param_grid) {
 #' folds <- list(valid_tune_idx)
 #' opt_params <- gpb.grid.search.tune.parameters(param_grid = param_grid,
 #'                                               data = data_train, gp_model = gp_model,
-#'                                               num_try_random = 100, folds = folds,
+#'                                               num_try_random = 10, folds = folds,
 #'                                               nrounds = 1000, early_stopping_rounds = 20,
 #'                                               verbose_eval = 1, metric = metric, cv_seed = 4)
 #' 
@@ -1054,6 +1164,10 @@ gpb.grid.search.tune.parameters <- function(param_grid
   if (!is.list(param_grid)) {
     stop("gpb.grid.search.tune.parameters: param_grid needs to be a list")
   }
+  gpb.tuning.check.gp.model.params(param_grid, cov_functions = param_grid[["cov_function"]], gp_model = gp_model,
+                                   fun_name = "gpb.grid.search.tune.parameters")
+  # gpb.cv raises this error too, but the grid search continues after errors in gpb.cv
+  gpb.check.ar1.mf.fidelity.feature(data, gp_model)
   if (is.null(verbose_eval)) {
     verbose_eval = 0
   } else {
@@ -1062,32 +1176,10 @@ gpb.grid.search.tune.parameters <- function(param_grid
   if (is.null(params)) {
     params <- list()
   }
+  params <- gpb.tuning.deterministic.params(params, other_params = list(param_grid, list(...)))
   for (param in names(param_grid)) {
     if (!is.vector(param_grid[[param]])) {
       stop(paste0("gpb.grid.search.tune.parameters: Candidate parameters in param_grid need to be given as vectors for every parameter. Found other format for ", param))
-    }
-  }
-  # Higher better?
-  higher_better = FALSE
-  if (is.null(metric)) {
-    eval_copy <- eval
-    if (!is.null(eval_copy)) {
-      if (!is.list(eval_copy)) {
-        eval_copy <- list(eval_copy)
-      }
-      if (is.function(eval_copy[[1]])) {
-        dummy_data <- gpb.Dataset(data=matrix(c(0,1)),label=c(0,1))
-        dummy_data$construct()
-        higher_better <- eval_copy[[1]](0,dummy_data)$higher_better
-      } else {
-        if (any(startsWith(eval_copy[[1]], c('auc', 'ndcg@', 'map@', 'average_precision')))){
-          higher_better <- TRUE
-        }
-      }
-    } 
-  } else {
-    if (any(startsWith(metric, c('auc', 'ndcg@', 'map@', 'average_precision')))){
-      higher_better <- TRUE
     }
   }
   # Determine combinations of parameter values that should be tried out
@@ -1114,8 +1206,9 @@ gpb.grid.search.tune.parameters <- function(param_grid
   if (return_all_combinations) {
     all_combinations <- list()
   }
-  best_score <- 1E99
-  if (higher_better) best_score <- -1E99
+  # Whether higher scores are better is determined in every cross-validation from its first metric, see
+  # 'gpb.tuning.record.higher.better()'
+  best_score <- NA_real_
   best_params <- list()
   best_iter <- nrounds
   counter_num_comb <- 1
@@ -1123,9 +1216,8 @@ gpb.grid.search.tune.parameters <- function(param_grid
   for (param_comb_number in try_param_combs) {
     param_comb = get.param.combination(param_comb_number=param_comb_number,
                                        param_grid=param_grid)
-    for (param in names(param_comb)) {
-      params[[param]] <- param_comb[[param]]
-    }
+    params_split <- gpb.tuning.split.gp.model.params(param_comb)
+    params[names(params_split$booster)] <- params_split$booster
     param_comb_str <- lapply(seq_along(param_comb), function(y, n, i) { paste0(n[[i]],": ", y[[i]]) }, y=param_comb, n=names(param_comb))
     param_comb_str <- paste0(unlist(param_comb_str), collapse=", ")
     if (verbose_eval >= 1L) {
@@ -1136,43 +1228,45 @@ gpb.grid.search.tune.parameters <- function(param_grid
     if (!is.null(cv_seed)) {
       set.seed(cv_seed)
     }
-    cvbst <- gpb.cv(params = params
-                    , data = data
-                    , gp_model = gp_model
-                    , nrounds = nrounds
-                    , early_stopping_rounds = early_stopping_rounds
-                    , folds = folds
-                    , nfold = nfold
-                    , metric = metric
-                    , use_gp_model_for_validation = use_gp_model_for_validation
-                    , train_gp_model_cov_pars = train_gp_model_cov_pars
-                    , label = label
-                    , weight = weight
-                    , obj = obj
-                    , eval = eval
-                    , verbose = verbose_cv
-                    , record = TRUE
-                    , eval_freq = 1L
-                    , showsd = FALSE
-                    , stratified = stratified
-                    , init_model = init_model
-                    , colnames = colnames
-                    , categorical_feature = categorical_feature
-                    , callbacks = callbacks
-                    , delete_boosters_folds = TRUE
-                    , ...
-    )
-    if (!is.na(cvbst$best_score)) {
-      if (higher_better) {
-        if (cvbst$best_score > best_score) {
-          current_score_is_better <- TRUE
-          has_found_better_score <- TRUE
-        }
-      } else {
-        if (cvbst$best_score < best_score) {
-          current_score_is_better <- TRUE
-          has_found_better_score <- TRUE
-        }
+    record <- new.env(parent = emptyenv())
+    # Errors in the boosting iterations are handled by gpb.cv, but not errors when the models of the folds are
+    # constructed, e.g., for a 'cov_fct_order' that the covariance function does not support
+    cvbst <- tryCatch(gpb.cv.internal(params = params
+                                      , data = data
+                                      , gp_model = gp_model
+                                      , gp_model_params = params_split$gp_model
+                                      , nrounds = nrounds
+                                      , early_stopping_rounds = early_stopping_rounds
+                                      , folds = folds
+                                      , nfold = nfold
+                                      , metric = metric
+                                      , use_gp_model_for_validation = use_gp_model_for_validation
+                                      , train_gp_model_cov_pars = train_gp_model_cov_pars
+                                      , label = label
+                                      , weight = weight
+                                      , obj = obj
+                                      , eval = eval
+                                      , verbose = verbose_cv
+                                      , record = TRUE
+                                      , eval_freq = 1L
+                                      , showsd = FALSE
+                                      , stratified = stratified
+                                      , init_model = init_model
+                                      , colnames = colnames
+                                      , categorical_feature = categorical_feature
+                                      , callbacks = c(callbacks, list(gpb.tuning.record.higher.better(record)))
+                                      , delete_boosters_folds = TRUE
+                                      , ...
+    ), error = function(err) {
+      message(paste0("Error for parameter combination ", counter_num_comb, " of ", length(try_param_combs), ": ",
+                     conditionMessage(err)))
+      return(list(best_score = NA_real_, best_iter = NA_integer_))
+    })
+    if (is.finite(cvbst$best_score)) {
+      if (is.na(best_score) || (isTRUE(record$higher_better) && cvbst$best_score > best_score) ||
+          (!isTRUE(record$higher_better) && cvbst$best_score < best_score)) {
+        current_score_is_better <- TRUE
+        has_found_better_score <- TRUE
       }
     }
     if (current_score_is_better) {

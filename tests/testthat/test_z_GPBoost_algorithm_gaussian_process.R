@@ -49,29 +49,6 @@ if(Sys.getenv("NO_GPBOOST_ALGO_TESTS") != "NO_GPBOOST_ALGO_TESTS"){
     return(list(X=X,f=f))
   }
   
-  # Make plot of fitted boosting ensemble ("manual test")
-  n <- 1000
-  m <- 100
-  sim_data <- sim_non_lin_f(n=n)
-  group <- rep(1,n) # grouping variable
-  for(i in 1:m) group[((i-1)*n/m+1):(i*n/m)] <- i
-  b1 <- qnorm(sim_rand_unif(n=m, init_c=0.943242))
-  eps <- b1[group]
-  eps <- eps - mean(eps)
-  y <- sim_data$f + eps + 0.1^2*sim_rand_unif(n=n, init_c=0.32543)
-  gp_model <- GPModel(group_data = group)
-  bst <- gpboost(data = sim_data$X, label = y, gp_model = gp_model,
-                 nrounds = 100, learning_rate = 0.05, max_depth = 6,
-                 min_data_in_leaf = 5, objective = "regression_l2", verbose = 0,
-                 leaves_newton_update = TRUE)
-  nplot <- 200
-  X_test_plot <- cbind(seq(from=0,to=1,length.out=nplot),rep(0.5,nplot))
-  pred <- predict(bst, data = X_test_plot, group_data_pred = rep(-9999,nplot), 
-                  pred_latent = TRUE)
-  x <- seq(from=0,to=1,length.out=200)
-  plot(x,f1d(x),type="l",lwd=3,col=2,main="True and fitted function")
-  lines(X_test_plot[,1],pred$fixed_effect,col=4,lwd=3)
-  
   # Avoid that long tests get executed on CRAN
   if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     
@@ -210,7 +187,26 @@ if(Sys.getenv("NO_GPBOOST_ALGO_TESTS") != "NO_GPBOOST_ALGO_TESTS"){
       expect_equal(bst$best_iter, 27)
       expect_lt(abs(bst$best_score - 0.5485127),TOLERANCE2)
     })
-    
+
+    test_that("Messages about a large smoothness parameter in the GPBoost algorithm ", {
+      # The smoothness of the first GP is fixed at 60 and gives an information, the estimated smoothness of the second GP
+      #   reaches its upper bound 100 and gives a warning. Both messages are given once, although the parameters are
+      #   estimated in every boosting iteration. The two messages shared one flag, and the information suppressed the warning
+      n <- 200
+      x <- seq(0, 1, length.out = n)
+      y <- sin(2 * pi * x) + 0.05 * qnorm(sim_rand_unif(n = n, init_c = 0.3))
+      X <- matrix(sim_rand_unif(n = n, init_c = 0.71), ncol = 1)
+      gp_model <- GPModel(gp_coords = matrix(x), gp_rand_coef_data = rep(1, n), cov_function = "matern_estimate_shape")
+      gp_model$set_optim_params(params = list(optimizer_cov = "lbfgs", init_cov_pars = c(0.01, 0.01, 0.3, 60, 1, 0.3, 1.5),
+                                              estimate_cov_par_index = c(1, 0, 0, 0, 1, 1, 1)))
+      output <- capture.output( bst <- gpboost(data = X, label = y, gp_model = gp_model, nrounds = 3, verbose = 0) )
+      # The estimated smoothness reaches the upper bound in the first iteration, which the warning shows. Its value after
+      #   the last iteration is not checked, since it changes between the iterations and the platforms (100, 14.6, 100
+      #   with MSVC on Windows, and 0.118 after the third iteration with OpenBLAS on an AMD CPU)
+      expect_equal(sum(grepl("smoothness parameter is very large", output)), 1)
+      expect_equal(sum(grepl("upper bound 100", output)), 1)
+    })
+
   }
   
 }

@@ -59,6 +59,13 @@ gpb.params2str <- function(params) {
   
 }
 
+# Feature names in the form in which a Dataset and a model store them: spaces and line breaks separate the
+# feature names and the lines of the text model format, so the C++ library replaces them with '_'. Names
+# given by the user are compared in this form, so that both the original and the stored names can be used
+gpb.normalize.feature.names <- function(feature_names) {
+  return(gsub(pattern = "[ \n\r]", replacement = "_", x = feature_names))
+}
+
 gpb.check_interaction_constraints <- function(params, column_names) {
   
   # Convert interaction constraints to feature numbers
@@ -78,7 +85,8 @@ gpb.check_interaction_constraints <- function(params, column_names) {
       # Check for character name
       if (is.character(constraint)) {
         
-        constraint_indices <- as.integer(match(constraint, column_names) - 1L)
+        constraint_indices <- as.integer(match(gpb.normalize.feature.names(constraint),
+                                               gpb.normalize.feature.names(column_names)) - 1L)
         
         # Provided indices, but some indices are not existing?
         if (sum(is.na(constraint_indices)) > 0L) {
@@ -130,6 +138,20 @@ gpb.check.r6.class <- function(object, name) {
   # Check for non-existence of R6 class or named class
   return(all(c("R6", name) %in% class(object)))
   
+}
+
+# Stops if 'data' has the fidelity indicator of an AR1 multifidelity model as a feature that 'gp_model' does not use.
+# gpb.train and gpb.cv add the indicator to the gpb.Dataset of a model with a fidelity-specific mean, and the trees of
+# other models would use it as an additional feature. A matrix that gpb.cv converts to a gpb.Dataset has no such
+# feature
+gpb.check.ar1.mf.fidelity.feature <- function(data, gp_model) {
+  if (gpb.is.Dataset(data) && !is.null(data$get_ar1_mf_fidelity()) &&
+      (is.null(gp_model) || !gp_model$has_fidelity_specific_mean())) {
+    stop(paste0("This gpb.Dataset has the fidelity indicator of an AR1 multifidelity GP model as an additional ",
+                "feature, which was added when it was used with a model with a fidelity-specific mean. Use a new ",
+                "gpb.Dataset for a model without a fidelity-specific mean"))
+  }
+  return(invisible(NULL))
 }
 
 gpb.check.obj <- function(params, obj) {
@@ -257,24 +279,6 @@ gpb.check.wrapper_param <- function(main_param_name, params, alternative_kwarg_v
   return(params)
 }
 
-#' @title Check whether the modified Bessel function of the second kind is available
-#' @description Checks whether the GPBoost library has been compiled with support for
-#'              \code{std::cyl_bessel_k}. This is a C++17 feature which is not provided by every
-#'              standard library; in particular, libc++ (used by clang on macOS and in the clang
-#'              sanitizer containers of R-hub and CRAN) does not provide it. Covariance functions
-#'              with a general (i.e. not fixed to 0.5, 1.5, or 2.5) smoothness parameter require it.
-#' @return A \code{logical} of length one: \code{TRUE} if \code{std::cyl_bessel_k} is available
-#' @keywords internal
-#' @noRd
-has_std_cyl_bessel_k <- function() {
-  has_bessel <- integer(1L)
-  .Call(
-    GPB_HasStdCylBesselK_R
-    , has_bessel
-  )
-  return(has_bessel[1L] == 1L)
-}
-
 #' @title Check a number of threads that has been passed to one of the functions below
 #' @description A number of threads is an integer. Rounding a number silently or letting it become
 #'              \code{NA_integer_} because it does not fit into an \code{integer} would change which
@@ -292,15 +296,30 @@ gpb.check.num.threads <- function(num_threads, name) {
   return(as.integer(num_threads))
 }
 
+#' @title Check a number of posterior or prior samples of a prediction
+#' @description A number that does not fit into an \code{integer} would become \code{NA_integer_} when
+#'              it is passed to the library, whereas the output would be allocated for the original number
+#' @param num_samples The number of samples to check
+#' @param name Name of the argument, for the error message
+#' @return The number of samples as an \code{integer} of length one
+#' @keywords internal
+#' @noRd
+gpb.check.num.samples <- function(num_samples, name) {
+  if (!is.numeric(num_samples) || length(num_samples) != 1L || !is.finite(num_samples) ||
+      num_samples != floor(num_samples) || num_samples < 1 || num_samples > .Machine$integer.max) {
+    stop("predict.GPModel: ", sQuote(name), " needs to be a positive integer of length one smaller than 2^31")
+  }
+  return(as.integer(num_samples))
+}
+
 #' @title Get the number of threads used for parallelization
 #' @description Returns the number of threads that OMP currently uses for parallelization, i.e.
 #'              \code{omp_get_max_threads()}. Note that a team of threads can be smaller than this if
 #'              the OpenMP runtime limits it, in particular through the limit of the contention group
 #'              (\code{OMP_THREAD_LIMIT}).
-#'              Note that models for which the number of threads has been specified via the
-#'              \code{num_parallel_threads} argument of \code{\link{GPModel}} are not affected by
-#'              this number: such models set (and reset) the number of threads themselves whenever
-#'              they do calculations.
+#'              Note that this is not necessarily the number of threads that a \code{\link{GPModel}}
+#'              or the tree-boosting uses: they set the number of threads themselves, see
+#'              \code{\link{gpb.set.num.threads}}.
 #' @return An \code{integer} of length one: the current maximum number of threads of OpenMP, as
 #'         returned by \code{omp_get_max_threads()}
 #' @author Fabio Sigrist
@@ -319,10 +338,14 @@ gpb.get.num.threads <- function() {
 
 #' @title Set the number of threads used for parallelization
 #' @description Sets the number of threads used by OMP and Eigen in the entire R process.
-#'              Note that models for which the number of threads has been specified via the
-#'              \code{num_parallel_threads} argument of \code{\link{GPModel}} are not affected by
-#'              this: such models set (and reset) the number of threads themselves whenever they do
-#'              calculations.
+#'              Note that this does not change the number of threads that GPBoost uses for its own
+#'              calculations: a \code{\link{GPModel}} sets (and resets) the number of threads whenever
+#'              it does calculations, and the tree-boosting sets the number of threads whenever a data
+#'              set or a booster is created or a prediction is made. Both use the default number of
+#'              threads of the session, see \code{\link{gpb.get.default.num.threads}}, unless a number
+#'              of threads is specified for them (the \code{num_parallel_threads} argument of a
+#'              \code{\link{GPModel}} and the \code{num_threads} parameter of the tree-boosting). Use
+#'              \code{\link{gpb.set.default.num.threads}} to change this default.
 #' @param num_threads An \code{integer} specifying the number of threads. If \code{num_threads} is
 #'                    not positive, the default number of threads of the session is used, see
 #'                    \code{\link{gpb.get.default.num.threads}}. Initially, this is the automatically
@@ -350,8 +373,9 @@ gpb.set.num.threads <- function(num_threads) {
 
 #' @title Get the number of threads used by models for which no number of threads is specified
 #' @description Returns the number of threads that a \code{\link{GPModel}} uses when no number of
-#'              threads has been specified for it via the \code{num_parallel_threads} argument. This
-#'              is the number of threads that has been set for the session, either by
+#'              threads has been specified for it via the \code{num_parallel_threads} argument, and
+#'              that the tree-boosting uses when its parameter \code{num_threads} is 0 (the default).
+#'              This is the number of threads that has been set for the session, either by
 #'              \code{\link{gpb.tune.num.threads}} or by \code{\link{gpb.set.default.num.threads}},
 #'              and the automatically selected number of threads (normally based on the number of
 #'              physical performance cores, subject to the settings of OpenMP and of the system) if no
@@ -359,8 +383,8 @@ gpb.set.num.threads <- function(num_threads) {
 #'
 #'              This is not the number of threads that OMP currently uses, see
 #'              \code{\link{gpb.get.num.threads}}: a model for which no number of threads has been
-#'              specified sets the number of threads returned here (and resets it again) whenever it
-#'              does calculations, irrespective of the number of threads of the process.
+#'              specified sets the number of threads returned here whenever it does calculations,
+#'              irrespective of the number of threads of the process.
 #' @return An \code{integer} of length one: the number of threads used by models for which no number
 #'         of threads is specified
 #' @author Fabio Sigrist
@@ -379,8 +403,9 @@ gpb.get.default.num.threads <- function() {
 
 #' @title Set the number of threads used by models for which no number of threads is specified
 #' @description Sets the number of threads that a \code{\link{GPModel}} uses when no number of
-#'              threads has been specified for it via the \code{num_parallel_threads} argument. Use
-#'              this to apply a number of threads that has been determined by
+#'              threads has been specified for it via the \code{num_parallel_threads} argument, and
+#'              that the tree-boosting uses when its parameter \code{num_threads} is 0 (the default).
+#'              Use this to apply a number of threads that has been determined by
 #'              \code{\link{gpb.tune.num.threads}} in an earlier session, without running the
 #'              benchmark again.
 #'
@@ -456,5 +481,160 @@ gpb.suppress.num.threads.message <- function() {
   .Call(
     GPB_SuppressAutoNumParallelThreadsMessage_R
   )
+  return(invisible(NULL))
+}
+
+#' @title Get the BLAS library used for dense matrix calculations
+#' @description Returns the BLAS and LAPACK library that GPBoost uses for dense Cholesky
+#'              factorizations, inverses, and triangular solves, and for the dense parts of sparse
+#'              Cholesky factorizations, in this order: Apple's Accelerate on Apple silicon with macOS
+#'              13.3 or later, OpenBLAS if the package has been built with it (as on Windows if Rtools
+#'              provides OpenBLAS), OpenBLAS or Intel MKL if R uses it as its BLAS library, Accelerate
+#'              on Intel Macs with macOS 13.3 or later, and GPBoost's own code based on Eigen.
+#'
+#'              Such a library is considerably faster for large dense matrices, e.g., for Gaussian
+#'              processes without approximation, and for Cholesky factorizations of sparse matrices with
+#'              dense parts, e.g., for Vecchia approximations with non-Gaussian likelihoods and for crossed
+#'              grouped random effects. OpenBLAS and MKL use the number of threads of GPBoost, see
+#'              \code{\link{gpb.set.num.threads}}, whereas Accelerate chooses its number of threads
+#'              itself. OpenBLAS before version 0.3.29 uses at most the number of threads it started with
+#'              (e.g., \code{OPENBLAS_NUM_THREADS}), since these versions can crash when their number of
+#'              threads is raised. The library is not used in calculations that GPBoost itself runs in
+#'              parallel.
+#' @return A \code{character} of length one: the configuration of OpenBLAS as reported by OpenBLAS
+#'         (version, build options, and CPU type), the version of MKL, or \code{"Accelerate"}, and
+#'         \code{"builtin"} if GPBoost uses its own code
+#' @author Fabio Sigrist
+#' @examples
+#' gpb.get.blas()
+#' @rdname gpb.get.blas
+#' @export
+gpb.get.blas <- function() {
+  return(.Call(GPB_GetBLAS_R))
+}
+
+#' @title Set whether a BLAS library is used for dense matrix calculations
+#' @description Sets whether GPBoost uses a BLAS library (OpenBLAS, MKL, or Accelerate), if one is
+#'              available, or its own code for dense matrix calculations, see \code{\link{gpb.get.blas}}.
+#'              The two give slightly different results due to rounding, and the results of a BLAS
+#'              library can also differ slightly between types of CPUs. If the environment variable
+#'              \code{GPBOOST_BLAS} is \code{"builtin"} when the package is loaded, GPBoost uses no BLAS
+#'              library at all, also not after \code{gpb.set.blas("auto")}, e.g., to avoid a crash of a
+#'              BLAS library.
+#' @param blas A \code{character}: \code{"auto"} uses the BLAS library if one is available, which is
+#'             the default when the package is loaded, and \code{"builtin"} uses GPBoost's own code
+#' @return This function does not return anything
+#' @author Fabio Sigrist
+#' @examples
+#' gpb.set.blas("builtin")
+#' gpb.set.blas("auto")
+#' @rdname gpb.set.blas
+#' @export
+gpb.set.blas <- function(blas) {
+  if (!is.character(blas) || length(blas) != 1L) {
+    stop("gpb.set.blas: ", sQuote("blas"), " needs to be a character of length one")
+  }
+  .Call(
+    GPB_SetBLAS_R
+    , blas
+  )
+  return(invisible(NULL))
+}
+
+#' @title Check whether the GPU can be used
+#' @description Returns whether a \code{\link{GPModel}} with \code{GPU_use = TRUE} uses the GPU. This is
+#'              the case if the package has been built with CUDA and a CUDA device can be used.
+#'              Otherwise, such a model computes on the CPU.
+#' @return A \code{logical} of length one
+#' @author Fabio Sigrist
+#' @examples
+#' gpb.cuda.available()
+#' @rdname gpb.cuda.available
+#' @export
+gpb.cuda.available <- function() {
+  return(.Call(GPB_CUDAAvailable_R))
+}
+
+#' @title Numbers of operations on the GPU
+#' @description Returns how many operations the models with \code{GPU_use = TRUE} have attempted on the GPU and
+#'              how many of them they have completed there, per kind of operation, since the package has been loaded
+#'              or the counts have been reset. An operation that has been attempted but not completed has been
+#'              computed on the CPU instead, e.g., because the GPU did not have enough free memory. If the GPU cannot
+#'              be used (see \code{\link{gpb.cuda.available}}), all counts are zero. The kinds of operations are
+#'              \itemize{
+#'                \item \code{"neighbor_search"}: searches of the neighbors of Vecchia approximations
+#'                \item \code{"matrix_products"}: products of dense and sparse matrices
+#'                \item \code{"triangular_solves"}: triangular solves with dense Cholesky factors
+#'                \item \code{"sparse_cholesky"}: sparse Cholesky factorizations and solves and log-determinants with their factors
+#'                \item \code{"sparse_operator_assembly"}: assembly of the sparse linear systems of grouped random effects
+#'                \item \code{"cg"}: conjugate gradient algorithms
+#'                \item \code{"slq"}: stochastic Lanczos quadrature for log-determinants
+#'              }
+#' @param reset If \code{TRUE}, the counts are set to zero after they have been read
+#' @return A \code{data.frame} with the columns \code{operation}, \code{attempted}, and \code{completed}
+#' @author Fabio Sigrist
+#' @examples
+#' gpb.gpu.operation.counts()
+#' @rdname gpb.gpu.operation.counts
+#' @export
+gpb.gpu.operation.counts <- function(reset = FALSE) {
+  if (!isTRUE(reset) && !isFALSE(reset)) {
+    stop("gpb.gpu.operation.counts: ", sQuote("reset"), " needs to be TRUE or FALSE")
+  }
+  description <- .Call(GPB_GetGPUOperationCounts_R)
+  if (reset) {
+    .Call(GPB_ResetGPUOperationCounts_R)
+  }
+  fields <- strsplit(strsplit(trimws(description), "\n", fixed = TRUE)[[1L]], " ", fixed = TRUE)
+  return(data.frame(operation = vapply(fields, `[`, "", 1L),
+                    attempted = as.numeric(vapply(fields, `[`, "", 2L)),
+                    completed = as.numeric(vapply(fields, `[`, "", 3L)),
+                    stringsAsFactors = FALSE))
+}
+
+# Uses OpenBLAS or MKL if R uses it, unless the package links OpenBLAS itself, and Accelerate on macOS otherwise. On
+# Apple silicon, Accelerate is tried first, since it is faster than OpenBLAS there.
+# On Debian and Ubuntu, the BLAS library of OpenBLAS that R reports contains only the BLAS routines, and the complete
+# OpenBLAS library is R's LAPACK library. With FlexiBLAS (e.g., on Fedora and RHEL), R reports the name of the BLAS
+# backend instead of a file, and the OpenBLAS library of the backend is found among the files that are mapped into the
+# process on Linux. Files of FlexiBLAS itself and the OpenBLAS libraries of numpy and scipy (e.g., loaded with
+# reticulate) are not candidates, and if several candidates remain, GPBoost's own code is used, since it is unclear
+# which one R uses
+.onLoad <- function(libname, pkgname) {
+  if (gpb.get.blas() == "builtin") {
+    if (.Platform$OS.type == "windows") {
+      blas_libraries <- file.path(R.home("bin"), "Rblas.dll")
+    } else {
+      blas_libraries <- c(La_library(), extSoftVersion()[["BLAS"]])
+      # The backend can be given by its name (e.g., "FlexiBLAS OPENBLAS-OPENMP") or by the path of its library
+      uses_flexiblas_openblas <- any(grepl("^FlexiBLAS .*openblas", blas_libraries, ignore.case = TRUE))
+      if (uses_flexiblas_openblas && file.exists("/proc/self/maps")) {
+        mapped_files <- unique(sub("^[^/]*", "", readLines("/proc/self/maps", warn = FALSE)))
+        mapped_names <- basename(mapped_files)
+        is_candidate <- grepl("openblas", mapped_names) & !grepl("flexiblas|scipy_openblas", mapped_names)
+        openblas_files <- mapped_files[is_candidate]
+        if (length(openblas_files) == 1L) {
+          blas_libraries <- c(blas_libraries, openblas_files)
+        }
+      }
+      if (Sys.info()[["sysname"]] == "Darwin") {
+        accelerate <- "/System/Library/Frameworks/Accelerate.framework/Accelerate"
+        if (Sys.info()[["machine"]] == "arm64") {
+          blas_libraries <- c(accelerate, blas_libraries)
+        } else {
+          blas_libraries <- c(blas_libraries, accelerate)
+        }
+      }
+    }
+    for (blas_library in blas_libraries[nzchar(blas_libraries)]) {
+      .Call(
+        GPB_LoadBLAS_R
+        , enc2utf8(blas_library)
+      )
+      if (gpb.get.blas() != "builtin") {
+        break
+      }
+    }
+  }
   return(invisible(NULL))
 }

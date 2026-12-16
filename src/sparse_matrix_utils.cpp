@@ -7,6 +7,7 @@
 * Licensed under the Apache License Version 2.0. See LICENSE file in the project root for license information.
 */
 #include <GPBoost/sparse_matrix_utils.h>
+#include <GPBoost/phase_timer.h>
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +40,340 @@ namespace GPBoost {
 			}
 		}
 	}
+
+	// Blocks of columns of the right-hand side are solved in parallel. Each block is solved with Eigen's blocked
+	// solver, which uses a cached block of L for all columns of the block, while a column-wise solve reads all of
+	// L for every column and is limited by the memory bandwidth. The fixed width of the blocks makes the result
+	// independent of the number of threads
+	const int TRIANGULAR_SOLVE_BLOCK_WIDTH = 64;
+
+	void TriangularSolveInPlace(const den_mat_t& L, den_mat_t& B, bool transpose) {
+		const int n = (int)L.rows();
+		const int num_cols = (int)B.cols();
+		if (UseBLAS()) {
+			TriangularSolveBLAS(L.data(), n, B.data(), num_cols, transpose);
+			return;
+		}
+		const int num_blocks = (num_cols + TRIANGULAR_SOLVE_BLOCK_WIDTH - 1) / TRIANGULAR_SOLVE_BLOCK_WIDTH;
+#pragma omp parallel for schedule(dynamic, 1)
+		for (int b = 0; b < num_blocks; ++b) {
+			const int first_col = b * TRIANGULAR_SOLVE_BLOCK_WIDTH;
+			auto B_block = B.middleCols(first_col, std::min(TRIANGULAR_SOLVE_BLOCK_WIDTH, num_cols - first_col));
+			if (transpose) {
+				L.triangularView<Eigen::Lower>().transpose().solveInPlace(B_block);
+			}
+			else {
+				L.triangularView<Eigen::Lower>().solveInPlace(B_block);
+			}
+		}
+	}
+
+	void CalcInverseGivenCholeskyFactor(const den_mat_t& L, den_mat_t& inverse) {
+		const int n = (int)L.rows();
+		if (UseBLAS()) {
+			inverse = L;
+			CHECK(CholeskyInverseBLAS(inverse.data(), n));
+		}
+		else {
+			// Column j of L^-1 is zero above the diagonal, so the columns [c, c + w) of L^-1 solve the trailing system
+			// L[c:, c:] X = I[c:, c:(c + w)]. L^-T is upper triangular, so the rows c, c + 1, ... of the columns [c, c + w)
+			// of L^-T L^-1 solve L[c:, c:]^T Y = X. The blocks of columns are independent and solved in parallel
+			inverse.resize(n, n);
+			const int num_blocks = (n + TRIANGULAR_SOLVE_BLOCK_WIDTH - 1) / TRIANGULAR_SOLVE_BLOCK_WIDTH;
+#pragma omp parallel for schedule(dynamic, 1)
+			for (int b = 0; b < num_blocks; ++b) {
+				const int first_col = b * TRIANGULAR_SOLVE_BLOCK_WIDTH;
+				const int width = std::min(TRIANGULAR_SOLVE_BLOCK_WIDTH, n - first_col);
+				auto block = inverse.block(first_col, first_col, n - first_col, width);
+				block.setIdentity();
+				const auto L_trailing = L.bottomRightCorner(n - first_col, n - first_col).triangularView<Eigen::Lower>();
+				L_trailing.solveInPlace(block);
+				L_trailing.transpose().solveInPlace(block);
+			}
+		}
+		// the strictly upper triangle is written, the lower one read
+		inverse.triangularView<Eigen::StrictlyUpper>() = inverse.transpose();
+	}
+
+	// Products A^T diag(d) B of matrices with many more rows than columns. Eigen parallelizes such a product over blocks of
+	// the small result, so that every thread reads all of B, which gets slower with more threads. Instead, chunks of rows are
+	// multiplied in parallel (see 'ParallelSumOfRowChunks()'). Within a chunk, blocks of rows are multiplied one after another,
+	// which bounds the size of the scaled copy of B of a weighted product
+	const int AT_D_B_BLOCK_ROWS = 512;
+	// The partial sums of the threads, a k x l matrix per thread for k columns of A and l columns of B, are together at most this
+	// fraction of the size of B. Together with the blocks of rows of B and Eigen's packed copies of them, the memory of a thread is
+	// about twice its partial sum
+	const double AT_D_B_MAX_FRACTION_PARTIAL_SUMS = 1. / 8.;
+	// smallest number of threads that calculate the chunks, so that the products of matrices with few rows are not calculated by a
+	// few threads only
+	const int AT_D_B_MIN_CONCURRENT_CHUNKS = 8;
+	// rows per call of OpenBLAS for weighted products, which bounds the size of the scaled copy of B
+	const int AT_D_B_BLAS_CHUNK_ROWS = 16384;
+
+	/*! \brief C += A_rows^T B_rows, only the lower triangle if 'lower_triangle' */
+	template <typename T_A, typename T_B>
+	static void AddAtB(const T_A& A_rows,
+		const T_B& B_rows,
+		bool lower_triangle,
+		den_mat_t& C) {
+		if (lower_triangle) {
+			C.triangularView<Eigen::Lower>() += A_rows.transpose() * B_rows;
+		}
+		else {
+			C.noalias() += A_rows.transpose() * B_rows;
+		}
+	}
+
+	/*! \brief C = A^T diag(d) B (d = nullptr for the identity), only the lower triangle if 'lower_triangle', with GPBoost's own code */
+	static void CalcAtDBBuiltin(const den_mat_t& A,
+		const vec_t* d,
+		const den_mat_t& B,
+		bool lower_triangle,
+		den_mat_t& C) {
+		C.setZero(A.cols(), B.cols());
+		auto add_chunk = [&](int first_row_chunk, int num_rows_chunk, den_mat_t& C_chunk) {
+			den_mat_t B_scaled;
+			const int chunk_end = first_row_chunk + num_rows_chunk;
+			for (int first_row = first_row_chunk; first_row < chunk_end; first_row += AT_D_B_BLOCK_ROWS) {
+				const int num_rows = std::min(AT_D_B_BLOCK_ROWS, chunk_end - first_row);
+				if (d == nullptr) {
+					AddAtB(A.middleRows(first_row, num_rows), B.middleRows(first_row, num_rows), lower_triangle, C_chunk);
+				}
+				else {
+					B_scaled = d->segment(first_row, num_rows).asDiagonal() * B.middleRows(first_row, num_rows);
+					AddAtB(A.middleRows(first_row, num_rows), B_scaled, lower_triangle, C_chunk);
+				}
+			}
+		};
+		const int num_partial_sums_within_memory = (int)(AT_D_B_MAX_FRACTION_PARTIAL_SUMS * A.rows() / A.cols());
+		const int max_num_concurrent_chunks = std::max(AT_D_B_MIN_CONCURRENT_CHUNKS, num_partial_sums_within_memory);
+		ParallelSumOfRowChunks((int)A.rows(), max_num_concurrent_chunks, add_chunk, lower_triangle, C);
+	}
+
+	void CalcAtDB(const den_mat_t& A,
+		const vec_t* d,
+		const den_mat_t& B,
+		den_mat_t& C) {
+		CHECK(A.rows() == B.rows());
+		if (!UseBLAS()) {
+			CalcAtDBBuiltin(A, d, B, false, C);
+			return;
+		}
+		const int n = (int)A.rows();
+		const int k = (int)A.cols();
+		const int l = (int)B.cols();
+		const double one = 1.;
+		C.setZero(k, l);
+		if (d == nullptr) {
+			DgemmBLAS("T", "N", &k, &l, &n, &one, A.data(), &n, B.data(), &n, &one, C.data(), &k);
+			return;
+		}
+		den_mat_t B_scaled;
+		for (int first_row = 0; first_row < n; first_row += AT_D_B_BLAS_CHUNK_ROWS) {
+			const int num_rows = std::min(AT_D_B_BLAS_CHUNK_ROWS, n - first_row);
+			B_scaled.resize(num_rows, l);
+#pragma omp parallel for schedule(static)
+			for (int j = 0; j < l; ++j) {
+				B_scaled.col(j) = d->segment(first_row, num_rows).cwiseProduct(B.col(j).segment(first_row, num_rows));
+			}
+			DgemmBLAS("T", "N", &k, &l, &num_rows, &one, A.data() + first_row, &n, B_scaled.data(), &num_rows, &one, C.data(), &k);
+		}
+	}
+
+	void CalcAtDA(const den_mat_t& A,
+		const vec_t* d,
+		den_mat_t& C) {
+		// OpenBLAS calculates a triangle of A^T A (dsyrk), so a weighted product is written as (D^1/2 A)^T (D^1/2 A)
+		const bool use_blas = UseBLAS() && (d == nullptr || d->minCoeff() >= 0.);
+		if (!use_blas) {
+			CalcAtDBBuiltin(A, d, A, true, C);
+		}
+		else {
+			const int n = (int)A.rows();
+			const int k = (int)A.cols();
+			const double one = 1.;
+			C.setZero(k, k);
+			if (d == nullptr) {
+				DsyrkBLAS("L", "T", &k, &n, &one, A.data(), &n, &one, C.data(), &k);
+			}
+			else {
+				den_mat_t A_scaled;
+				for (int first_row = 0; first_row < n; first_row += AT_D_B_BLAS_CHUNK_ROWS) {
+					const int num_rows = std::min(AT_D_B_BLAS_CHUNK_ROWS, n - first_row);
+					const vec_t d_sqrt = d->segment(first_row, num_rows).cwiseSqrt();
+					A_scaled.resize(num_rows, k);
+#pragma omp parallel for schedule(static)
+					for (int j = 0; j < k; ++j) {
+						A_scaled.col(j) = d_sqrt.cwiseProduct(A.col(j).segment(first_row, num_rows));
+					}
+					DsyrkBLAS("L", "T", &k, &num_rows, &one, A_scaled.data(), &num_rows, &one, C.data(), &k);
+				}
+			}
+		}
+		// the strictly upper triangle is written, the lower one read
+		C.triangularView<Eigen::StrictlyUpper>() = C.transpose();
+	}
+
+	void CalcAB(const den_mat_t& A,
+		const den_mat_t& B,
+		den_mat_t& C) {
+		CHECK(A.cols() == B.rows());
+		const int k = (int)A.rows();
+		const int n = (int)A.cols();
+		const int l = (int)B.cols();
+		C.setZero(k, l);
+		if (UseBLAS()) {
+			const double one = 1.;
+			DgemmBLAS("N", "N", &k, &l, &n, &one, A.data(), &k, B.data(), &n, &one, C.data(), &k);
+			return;
+		}
+		// the chunks of rows of 'ParallelSumOfRowChunks()' are chunks of columns of A and rows of B
+		auto add_chunk = [&](int first_col, int num_cols, den_mat_t& C_chunk) {
+			C_chunk.noalias() += A.middleCols(first_col, num_cols) * B.middleRows(first_col, num_cols);
+		};
+		const int num_partial_sums_within_memory = (int)(AT_D_B_MAX_FRACTION_PARTIAL_SUMS * n / k);
+		const int max_num_concurrent_chunks = std::max(AT_D_B_MIN_CONCURRENT_CHUNKS, num_partial_sums_within_memory);
+		ParallelSumOfRowChunks(n, max_num_concurrent_chunks, add_chunk, false, C);
+	}
+
+	void CalcTranspose(const den_mat_t& A,
+		den_mat_t& At) {
+		CHECK(&A != &At);
+		const int num_rows = (int)A.rows();
+		const int num_cols = (int)A.cols();
+		At.resize(num_cols, num_rows);
+		// square tiles, whose rows of A and columns of A^T stay in the cache while the tile is copied
+		const int tile_size = 32;
+#pragma omp parallel for schedule(static)
+		for (int first_row = 0; first_row < num_rows; first_row += tile_size) {
+			const int tile_rows = std::min(tile_size, num_rows - first_row);
+			for (int first_col = 0; first_col < num_cols; first_col += tile_size) {
+				const int tile_cols = std::min(tile_size, num_cols - first_col);
+				At.block(first_col, first_row, tile_cols, tile_rows) = A.block(first_row, first_col, tile_rows, tile_cols).transpose();
+			}
+		}
+	}
+
+	void CalcRowMajorBAndBtD(const std::vector<const sp_mat_t*>& B_blocks,
+		const vec_t& d,
+		sp_mat_rm_t& B_rm,
+		sp_mat_rm_t& Bt_D_rm) {
+		int num_rows = 0;
+		int num_cols = 0;
+		int nnz = 0;
+		for (const sp_mat_t* block : B_blocks) {
+			CHECK(block->isCompressed());
+			num_rows += (int)block->rows();
+			num_cols += (int)block->cols();
+			nnz += (int)block->nonZeros();
+		}
+		CHECK((int)d.size() == num_rows);
+		Bt_D_rm.resize(num_cols, num_rows);
+		Bt_D_rm.resizeNonZeros(nnz);
+		B_rm.resize(num_rows, num_cols);
+		B_rm.resizeNonZeros(nnz);
+		int* Bt_outer = Bt_D_rm.outerIndexPtr();
+		int* Bt_inner = Bt_D_rm.innerIndexPtr();
+		double* Bt_values = Bt_D_rm.valuePtr();
+		int* B_outer = B_rm.outerIndexPtr();// zero after resize()
+		int* B_inner = B_rm.innerIndexPtr();
+		double* B_values = B_rm.valuePtr();
+		// B^T diag(d): the column-major storage of the blocks one after another, with every entry B_ij multiplied by d_i
+		int first_row = 0;
+		int first_col = 0;
+		int first_entry = 0;
+		for (const sp_mat_t* block : B_blocks) {
+			const int* outer = block->outerIndexPtr();
+			const int* inner = block->innerIndexPtr();
+			const double* values = block->valuePtr();
+			const int num_cols_block = (int)block->cols();
+			const int nnz_block = (int)block->nonZeros();
+#pragma omp parallel for schedule(static)
+			for (int j = 0; j < num_cols_block; ++j) {
+				Bt_outer[first_col + j + 1] = first_entry + outer[j + 1];
+			}
+#pragma omp parallel for schedule(static)
+			for (int k = 0; k < nnz_block; ++k) {
+				const int i = first_row + inner[k];
+				Bt_inner[first_entry + k] = i;
+				Bt_values[first_entry + k] = values[k] * d[i];
+			}
+			for (int k = 0; k < nnz_block; ++k) {
+				++B_outer[first_row + inner[k] + 1];// number of entries in every row of B
+			}
+			first_row += (int)block->rows();
+			first_col += num_cols_block;
+			first_entry += nnz_block;
+		}
+		// B by a counting transposition, with the entries of every row in the order of the columns. The positions of the entries
+		// of B in B_rm are calculated in every call: storing them for later calls with the same sparsity pattern would save little
+		// time but add 4 bytes per nonzero to the peak memory of a fit
+		for (int i = 0; i < num_rows; ++i) {
+			B_outer[i + 1] += B_outer[i];
+		}
+		std::vector<int> next_position(B_outer, B_outer + num_rows);
+		first_col = 0;
+		first_entry = 0;
+		for (const sp_mat_t* block : B_blocks) {
+			const double* values = block->valuePtr();
+			for (int j = first_col; j < first_col + (int)block->cols(); ++j) {
+				for (int k = Bt_outer[j]; k < Bt_outer[j + 1]; ++k) {
+					const int p = next_position[Bt_inner[k]]++;
+					B_inner[p] = j;
+					B_values[p] = values[k - first_entry];
+				}
+			}
+			first_col += (int)block->cols();
+			first_entry += (int)block->nonZeros();
+		}
+	}//end CalcRowMajorBAndBtD
+
+	void ScaleRows(const vec_t& d,
+		const sp_mat_rm_t& A,
+		sp_mat_rm_t& DA) {
+		CHECK(A.isCompressed());
+		CHECK((int)d.size() == (int)A.rows());
+		const int* outer = A.outerIndexPtr();
+		const int* inner = A.innerIndexPtr();
+		const double* values = A.valuePtr();
+		DA.resize(A.rows(), A.cols());
+		DA.resizeNonZeros(A.nonZeros());
+		int* DA_outer = DA.outerIndexPtr();
+		int* DA_inner = DA.innerIndexPtr();
+		double* DA_values = DA.valuePtr();
+#pragma omp parallel for schedule(static)
+		for (int i = 0; i < (int)A.rows(); ++i) {
+			DA_outer[i + 1] = outer[i + 1];
+			for (int k = outer[i]; k < outer[i + 1]; ++k) {
+				DA_inner[k] = inner[k];
+				DA_values[k] = d[i] * values[k];
+			}
+		}
+	}//end ScaleRows
+
+	void CalcBtDX(const sp_mat_rm_t& B,
+		const vec_t& d,
+		const den_mat_t& X,
+		den_mat_t& BtDX) {
+		CHECK(B.isCompressed());
+		CHECK((int)d.size() == (int)B.rows());
+		CHECK((int)X.rows() == (int)B.rows());
+		const int* outer = B.outerIndexPtr();
+		const int* inner = B.innerIndexPtr();
+		const double* values = B.valuePtr();
+		BtDX.resize(B.cols(), X.cols());
+#pragma omp parallel for schedule(static)
+		for (int l = 0; l < (int)X.cols(); ++l) {
+			const double* x = X.col(l).data();
+			double* y = BtDX.col(l).data();
+			std::fill(y, y + B.cols(), 0.);
+			for (int i = 0; i < (int)B.rows(); ++i) {
+				for (int k = outer[i]; k < outer[i + 1]; ++k) {
+					y[inner[k]] += (values[k] * d[i]) * x[i];
+				}
+			}
+		}
+	}//end CalcBtDX
 
 	void sp_L_solve(const double* val, const int* row_idx, const int* col_ptr, const int ncol, double* x) {
 		for (int j = 0; j < ncol; ++j) {
@@ -119,11 +454,7 @@ namespace GPBoost {
 			}
 		}
 		diag = vec_t::Zero(n);
-		for (const vec_t& diag_local : diag_private) {
-			if (diag_local.size() == n) {
-				diag += diag_local;
-			}
-		}
+		AddPartialSumsOfThreads(diag_private, diag);
 	}//end CalcDiagLInvDLInvT
 
 	void CalcLInvDLInvT(const sp_mat_t& L, const vec_t& d, den_mat_t& M) {
@@ -319,11 +650,7 @@ namespace GPBoost {
 			}
 		}
 		norms = vec_t::Zero(num_cols);
-		for (const vec_t& norms_local : norms_private) {
-			if (norms_local.size() == num_cols) {
-				norms += norms_local;
-			}
-		}
+		AddPartialSumsOfThreads(norms_private, norms);
 	}//end CalcColSquaredNormsLInvRByRows
 
 	/*!
@@ -499,6 +826,111 @@ namespace GPBoost {
 		return t * (r * r + r * t + t * t) > 1e7;
 	}
 
+	/*! \brief Largest number of rows of the panels of 'SelectedInversionCholesky' for supernodes that are not large */
+	const int MAX_NUM_ROWS_PANEL_SMALL_SUPERNODE = 1024;
+
+	/*!
+	* \brief Run time of the selected inversion of a supernode with t columns and r rows below it, in units of the time of
+	*		one operation of a sparse triangular solve with one thread: an overhead, gathering Z[S, S], and the dense operations,
+	*		which are faster by the factor 'speedup_dense' if they run in parallel
+	*/
+	static inline double CostSupernodeSelectedInversion(double t, double r, double speedup_dense) {
+		return 100. + r * r + t * (r * r + r * t + t * t) / speedup_dense;
+	}
+
+	/*!
+	* \brief Order in which 'SelectedInversionCholesky' processes the supernodes of a Cholesky factor. A supernode needs the
+	*		entries of the inverse on the columns of its ancestors in the elimination tree of the supernodes, so it can be
+	*		processed once its parent has been processed, and different subtrees are independent of each other. The
+	*		supernodes at the top of the tree, whose subtrees are expensive, are processed one after another, each with
+	*		parallel dense operations, and the subtrees below them in parallel, one subtree per thread
+	*/
+	struct SupernodeSchedule {
+		/*! \brief Supernodes at the top of the tree, each after its parent */
+		std::vector<int> top;
+		/*! \brief Roots of the subtrees below the top, in decreasing order of the costs of the subtrees */
+		std::vector<int> subtree_roots;
+		/*! \brief The children of supernode sn are children[child_ptr[sn]], ..., children[child_ptr[sn + 1] - 1] */
+		std::vector<int> child_ptr;
+		std::vector<int> children;
+		/*! \brief Run time of the selected inversion of the subtree of a supernode with one thread, see 'CostSupernodeSelectedInversion' */
+		std::vector<double> subtree_cost;
+	};
+
+	/*!
+	* \brief Schedule of the supernodes for 'SelectedInversionCholesky', see 'SupernodeSchedule'. A subtree is processed by
+	*		one thread if its cost is at most 1 / (8 num_threads) of the total cost
+	* \param L Cholesky factor (compressed, column-major format, with sorted row indices and the diagonal as first entry of every column)
+	* \param supernode_start Supernodes, see 'SupernodesCholFactor'
+	* \param num_threads Number of threads
+	* \param[out] schedule Schedule
+	*/
+	static void ScheduleSupernodes(const sp_mat_t& L, const std::vector<int>& supernode_start, int num_threads,
+		SupernodeSchedule& schedule) {
+		const int num_supernodes = (int)supernode_start.size() - 1;
+		const int* col_ptr = L.outerIndexPtr();
+		const int* row_idx = L.innerIndexPtr();
+		std::vector<int> supernode_of_col(L.cols());
+		for (int sn = 0; sn < num_supernodes; ++sn) {
+			std::fill(supernode_of_col.begin() + supernode_start[sn], supernode_of_col.begin() + supernode_start[sn + 1], sn);
+		}
+		// the parent of a supernode is the supernode of the first row below it
+		std::vector<int> parent(num_supernodes, -1);
+		schedule.subtree_cost.resize(num_supernodes);
+		for (int sn = 0; sn < num_supernodes; ++sn) {
+			const int last_col = supernode_start[sn + 1] - 1;
+			const int r = col_ptr[last_col + 1] - col_ptr[last_col] - 1;
+			if (r > 0) {
+				parent[sn] = supernode_of_col[row_idx[col_ptr[last_col] + 1]];
+			}
+			schedule.subtree_cost[sn] = CostSupernodeSelectedInversion((double)(supernode_start[sn + 1] - supernode_start[sn]), (double)r, 1.);
+		}
+		// a parent comes after its children
+		double total_cost = 0.;
+		schedule.child_ptr.assign(num_supernodes + 1, 0);
+		for (int sn = 0; sn < num_supernodes; ++sn) {
+			if (parent[sn] >= 0) {
+				schedule.subtree_cost[parent[sn]] += schedule.subtree_cost[sn];
+				++schedule.child_ptr[parent[sn] + 1];
+			}
+			else {
+				total_cost += schedule.subtree_cost[sn];
+			}
+		}
+		std::partial_sum(schedule.child_ptr.begin(), schedule.child_ptr.end(), schedule.child_ptr.begin());
+		schedule.children.resize(schedule.child_ptr[num_supernodes]);
+		std::vector<int> next_child(schedule.child_ptr.begin(), schedule.child_ptr.end() - 1);
+		for (int sn = 0; sn < num_supernodes; ++sn) {
+			if (parent[sn] >= 0) {
+				schedule.children[next_child[parent[sn]]++] = sn;
+			}
+		}
+		// Descend from the roots and stop at the subtrees that are cheap enough. A supernode is appended to 'top' when it
+		//	is taken from the stack, and its children are pushed only then
+		const double max_cost_subtree = total_cost / (8. * num_threads);
+		schedule.top.clear();
+		schedule.subtree_roots.clear();
+		std::vector<int> stack;
+		for (int sn = 0; sn < num_supernodes; ++sn) {
+			if (parent[sn] < 0) {
+				stack.push_back(sn);
+			}
+		}
+		while (!stack.empty()) {
+			const int sn = stack.back();
+			stack.pop_back();
+			if (schedule.subtree_cost[sn] <= max_cost_subtree) {
+				schedule.subtree_roots.push_back(sn);
+			}
+			else {
+				schedule.top.push_back(sn);
+				stack.insert(stack.end(), schedule.children.begin() + schedule.child_ptr[sn], schedule.children.begin() + schedule.child_ptr[sn + 1]);
+			}
+		}
+		std::stable_sort(schedule.subtree_roots.begin(), schedule.subtree_roots.end(),
+			[&schedule](int a, int b) { return schedule.subtree_cost[a] > schedule.subtree_cost[b]; });
+	}//end ScheduleSupernodes
+
 	void CostsDiagonalCholFactorInverse(const sp_mat_t& L, double& cost_solves, double& cost_selected_inversion) {
 		const int n = (int)L.cols();
 		const int* col_ptr = L.outerIndexPtr();
@@ -509,11 +941,11 @@ namespace GPBoost {
 		num_threads = 1;
 #endif
 		// The constants are measured run times relative to the time of one operation of the sequential solves. The solves are
-		//	parallelized over the columns, the selected inversion only for large supernodes, and these are processed with dense
-		//	operations, which are faster per operation but do not scale as well with the number of threads. The solves are up to
-		//	2.5 times slower per operation if the factor does not fit into the cache, since every solve runs through a large part
-		//	of it, while the dense operations work on blocks
-		const double cost_per_supernode = 100.;
+		//	parallelized over the columns, the selected inversion over the subtrees below the top of the elimination tree of
+		//	the supernodes, see 'SupernodeSchedule'. At the top, only large supernodes run in parallel, with dense operations,
+		//	which are faster per operation but do not scale as well with the number of threads. The solves are up to 2.5 times
+		//	slower per operation if the factor does not fit into the cache, since every solve runs through a large part of it,
+		//	while the dense operations work on blocks
 		const double speedup_large_supernodes = 5. * std::pow((double)num_threads, 0.75);
 		const double memory_factor_solves = 1. + 1.5 * std::min(1., std::max(0., ((double)L.nonZeros() - 1.5e6) / 1.5e6));
 		// A solve with the column k of the identity reaches all ancestors of k in the elimination tree, i.e. column j is used in the
@@ -531,180 +963,292 @@ namespace GPBoost {
 		cost_solves *= memory_factor_solves / (double)num_threads;
 		std::vector<int> supernode_start;
 		SupernodesCholFactor(L, supernode_start);
-		const int num_supernodes = (int)supernode_start.size() - 1;
-		cost_selected_inversion = cost_per_supernode * (double)num_supernodes;
-		for (int sn = 0; sn < num_supernodes; ++sn) {
+		SupernodeSchedule schedule;
+		ScheduleSupernodes(L, supernode_start, num_threads, schedule);
+		cost_selected_inversion = 0.;
+		for (const int sn : schedule.top) {
 			const double t = (double)(supernode_start[sn + 1] - supernode_start[sn]);
 			const int last_col = supernode_start[sn + 1] - 1;
 			const double r = (double)(col_ptr[last_col + 1] - col_ptr[last_col] - 1);
-			const double cost_dense = t * (r * r + r * t + t * t);
-			// gathering Z[S, S] and the dense operations
-			cost_selected_inversion += r * r + (IsLargeSupernode(t, r) ? cost_dense / speedup_large_supernodes : cost_dense);
+			cost_selected_inversion += CostSupernodeSelectedInversion(t, r, IsLargeSupernode(t, r) ? speedup_large_supernodes : 1.);
+		}
+		for (const int sn : schedule.subtree_roots) {
+			cost_selected_inversion += schedule.subtree_cost[sn] / (double)num_threads;
 		}
 	}//end CostsDiagonalCholFactorInverse
 
-	void SelectedInversionCholesky(const sp_mat_t& L, sp_mat_t& Z_lower, int max_num_rows_dense) {
-		CHECK(L.isCompressed());
-		CHECK(L.rows() == L.cols());
-		CHECK(max_num_rows_dense > 0);
+	/*! \brief Dense matrices that 'SelectedInversionSupernode' reuses from one supernode to the next */
+	struct SelectedInversionWorkspace {
+		den_mat_t Z_panel, Z_panel_Y, L_JJ, L_SJ, Y, L_JJ_inv, Z_JJ;
+	};
+
+	/*!
+	* \brief Selected inversion for the supernode with the columns J = {j0, ..., j0 + t - 1}, see 'SelectedInversionCholesky'.
+	*		The entries of the inverse on the columns of the ancestors of the supernode have to be calculated before
+	* \param L Cholesky factor
+	* \param[in,out] z_val Values of the selected inverse on the sparsity pattern of L, the columns J are written
+	* \param j0 First column of the supernode
+	* \param t Number of columns of the supernode
+	* \param max_num_rows_panel_large A panel of a large supernode has at most about max_num_rows_panel_large^2 entries
+	* \param workspace Workspace
+	* \return False if an entry of the inverse that is needed is not on the sparsity pattern of L
+	*/
+	static bool SelectedInversionSupernode(const sp_mat_t& L, double* z_val, int j0, int t, int max_num_rows_panel_large,
+		SelectedInversionWorkspace& workspace) {
 		const int* col_ptr = L.outerIndexPtr();
 		const int* row_idx = L.innerIndexPtr();
 		const double* l_val = L.valuePtr();
+		den_mat_t& Z_panel = workspace.Z_panel;
+		den_mat_t& Z_panel_Y = workspace.Z_panel_Y;
+		den_mat_t& L_JJ = workspace.L_JJ;
+		den_mat_t& L_SJ = workspace.L_SJ;
+		den_mat_t& Y = workspace.Y;
+		den_mat_t& L_JJ_inv = workspace.L_JJ_inv;
+		den_mat_t& Z_JJ = workspace.Z_JJ;
+		// The rows S below the supernode are the rows below the diagonal in its last column
+		const int* S = row_idx + col_ptr[j0 + t - 1] + 1;
+		const int r = col_ptr[j0 + t] - col_ptr[j0 + t - 1] - 1;
+		// Parallel computations only pay off for large supernodes, for the many small ones the overhead of starting
+		//	the threads dominates. In a parallel region, i.e. for a supernode below the top of the tree, the parallel
+		//	loops run in one thread, and OpenBLAS is not used (see 'UseBLAS()')
+		const bool large_supernode = IsLargeSupernode((double)t, (double)r);
+		const bool use_blas = large_supernode && UseBLAS();
+		bool pattern_closed = true;
+		// Column j0 + p of L has the rows j0 + p, ..., j0 + t - 1 and then the rows S
+		L_JJ = den_mat_t::Zero(t, t);
+		L_SJ.resize(r, t);
+		for (int p = 0; p < t; ++p) {
+			const int c = col_ptr[j0 + p];
+			for (int q = p; q < t; ++q) {
+				L_JJ(q, p) = l_val[c + q - p];
+			}
+			for (int a = 0; a < r; ++a) {
+				L_SJ(a, p) = l_val[c + t - p + a];
+			}
+		}
+		if (use_blas) {
+			const double one = 1.;
+			if (r > 0) {
+				Y.swap(L_SJ);
+				DtrsmBLAS("R", "L", "N", "N", &r, &t, &one, L_JJ.data(), &t, Y.data(), &r);
+			}
+			// the lower triangle of L[J, J]^(-T) L[J, J]^(-1), which is the only one that is written back
+			Z_JJ = L_JJ;
+			CHECK(CholeskyInverseBLAS(Z_JJ.data(), t));
+		}
+		else if (large_supernode) {
+			// Y and Z[J, J] = L[J, J]^(-T) L[J, J]^(-1) are calculated with triangular solves, which Eigen does not parallelize,
+			//	for blocks of rows and columns in parallel. Column p of L[J, J]^(-1) is zero above row p
+			const int block_size = 64;
+			if (r > 0) {
+				Y.swap(L_SJ);
+				const int num_blocks_S = (r + block_size - 1) / block_size;
+#pragma omp parallel for schedule(dynamic, 1)
+				for (int b = 0; b < num_blocks_S; ++b) {
+					const int a0 = b * block_size;
+					L_JJ.triangularView<Eigen::Lower>().solveInPlace<Eigen::OnTheRight>(Y.middleRows(a0, std::min(block_size, r - a0)));
+				}
+			}
+			Z_JJ.setIdentity(t, t);
+			const int num_blocks_J = (t + block_size - 1) / block_size;
+#pragma omp parallel for schedule(dynamic, 1)
+			for (int b = 0; b < num_blocks_J; ++b) {
+				const int p0 = b * block_size;
+				const int w = std::min(block_size, t - p0);
+				L_JJ.bottomRightCorner(t - p0, t - p0).triangularView<Eigen::Lower>().solveInPlace(Z_JJ.block(p0, p0, t - p0, w));
+				L_JJ.triangularView<Eigen::Lower>().transpose().solveInPlace(Z_JJ.middleCols(p0, w));
+			}
+		}
+		else {
+			// lazy products are not parallelized
+			L_JJ_inv = L_JJ.triangularView<Eigen::Lower>().solve(den_mat_t::Identity(t, t));
+			Z_JJ.noalias() = L_JJ_inv.transpose().lazyProduct(L_JJ_inv);
+			if (r > 0) {
+				Y.noalias() = L_SJ.lazyProduct(L_JJ_inv);
+			}
+		}
+		// Z(S[a], S[c]) is in column S[min(a, c)] at row S[max(a, c)]. For the row a of a panel, the entries with c >= a are
+		//	gathered from column S[a], and they are also the entries (c, a) of the panel if c is in the panel. The entries
+		//	with c before the panel are gathered from column S[c]. The two loops write disjoint entries of the panel.
+		//	The panels of a large supernode have a multiple of BUILTIN_TILE_SIZE rows. Then 'GemmBuiltin()' calculates every row
+		//	of Z[S, J] and every term of Z[J, J] in the same way for all sizes of the panels, which therefore do not change the
+		//	result. Eigen's lazy products for the other supernodes can round differently at the ends of a panel, so their
+		//	panels have a fixed size
+		const int max_num_rows_panel = large_supernode ? max_num_rows_panel_large : MAX_NUM_ROWS_PANEL_SMALL_SUPERNODE;
+		int num_rows_panel = r;
+		if (r > max_num_rows_panel) {
+			// at most about max_num_rows_panel^2 entries per panel
+			num_rows_panel = std::max(1, (int)((double)max_num_rows_panel * max_num_rows_panel / r));
+			if (large_supernode) {
+				num_rows_panel = std::max(1, num_rows_panel / BUILTIN_TILE_SIZE) * BUILTIN_TILE_SIZE;
+			}
+		}
+		for (int a0 = 0; a0 < r; a0 += num_rows_panel) {
+			const int nb = std::min(num_rows_panel, r - a0);
+			// The gather writes the rows of the panel, i.e., with a stride of its leading dimension. This is an odd multiple of
+			//	64 bytes, since the stride of a multiple of a large power of two, e.g., of BUILTIN_TILE_SIZE rows, maps the
+			//	writes to a few sets of the caches, which makes the gather about 1.5 times slower
+			const int ld_panel = (nb + 15) / 16 * 16 + 8;
+			Z_panel.resize(ld_panel, r);
+			auto gather_row = [&](int a) -> bool {
+				const int* rows_a_end = row_idx + col_ptr[S[a] + 1];
+				const int* pos = row_idx + col_ptr[S[a]];
+				bool found_all = true;
+				for (int c = a; c < r; ++c) {
+					pos = GallopingLowerBound(pos, rows_a_end, S[c]);
+					double z_ac = 0.;
+					if (pos == rows_a_end || *pos != S[c]) {
+						found_all = false;
+					}
+					else {
+						z_ac = z_val[pos - row_idx];
+					}
+					Z_panel(a - a0, c) = z_ac;
+					if (c < a0 + nb) {
+						Z_panel(c - a0, a) = z_ac;
+					}
+				}
+				return found_all;
+			};
+			auto gather_column_before_panel = [&](int c) -> bool {
+				const int* rows_c_end = row_idx + col_ptr[S[c] + 1];
+				const int* pos = std::lower_bound(row_idx + col_ptr[S[c]], rows_c_end, S[a0]);
+				bool found_all = true;
+				for (int a = a0; a < a0 + nb; ++a) {
+					pos = GallopingLowerBound(pos, rows_c_end, S[a]);
+					double z_ac = 0.;
+					if (pos == rows_c_end || *pos != S[a]) {
+						found_all = false;
+					}
+					else {
+						z_ac = z_val[pos - row_idx];
+					}
+					Z_panel(a - a0, c) = z_ac;
+				}
+				return found_all;
+			};
+			if (large_supernode && r >= 512) {
+				bool pattern_not_closed = false;
+#pragma omp parallel for schedule(dynamic, 8) reduction(||:pattern_not_closed)
+				for (int a = a0; a < a0 + nb; ++a) {
+					if (!gather_row(a)) {
+						pattern_not_closed = true;
+					}
+				}
+#pragma omp parallel for schedule(dynamic, 8) reduction(||:pattern_not_closed)
+				for (int c = 0; c < a0; ++c) {
+					if (!gather_column_before_panel(c)) {
+						pattern_not_closed = true;
+					}
+				}
+				if (pattern_not_closed) {
+					pattern_closed = false;
+				}
+			}
+			else {
+				for (int a = a0; a < a0 + nb; ++a) {
+					if (!gather_row(a)) {
+						pattern_closed = false;
+					}
+				}
+				for (int c = 0; c < a0; ++c) {
+					if (!gather_column_before_panel(c)) {
+						pattern_closed = false;
+					}
+				}
+			}
+			// Z_panel_Y = Z[S_b, S] Y and Z[J, J] += Y[S_b, J]^T Z_panel_Y, where Y[S_b, J] starts at row a0 of Y
+			Z_panel_Y.resize(nb, t);
+			if (use_blas) {
+				const double one = 1.;
+				const double zero = 0.;
+				DgemmBLAS("N", "N", &nb, &t, &r, &one, Z_panel.data(), &ld_panel, Y.data(), &r, &zero, Z_panel_Y.data(), &nb);
+				DgemmBLAS("T", "N", &t, &t, &nb, &one, Y.data() + a0, &r, Z_panel_Y.data(), &nb, &one, Z_JJ.data(), &t);
+			}
+			else if (large_supernode) {
+				GemmBuiltin(false, false, nb, t, r, 1., Z_panel.data(), ld_panel, Y.data(), r, 0., Z_panel_Y.data(), nb);
+				// in blocks of BUILTIN_TILE_SIZE rows, which are added in the same order for all sizes of the panels
+				for (int k0 = 0; k0 < nb; k0 += BUILTIN_TILE_SIZE) {
+					const int kb = std::min(BUILTIN_TILE_SIZE, nb - k0);
+					GemmBuiltin(true, false, t, t, kb, 1., Y.data() + a0 + k0, r, Z_panel_Y.data() + k0, nb, 1., Z_JJ.data(), t);
+				}
+			}
+			else {
+				Z_panel_Y.noalias() = Z_panel.topRows(nb).lazyProduct(Y);
+				Z_JJ.noalias() += Y.middleRows(a0, nb).transpose().lazyProduct(Z_panel_Y);
+			}
+			// Z[S_b, J] = -Z[S_b, S] Y
+			for (int p = 0; p < t; ++p) {
+				const int c = col_ptr[j0 + p];
+				for (int a = 0; a < nb; ++a) {
+					z_val[c + t - p + a0 + a] = -Z_panel_Y(a, p);
+				}
+			}
+		}
+		for (int p = 0; p < t; ++p) {
+			const int c = col_ptr[j0 + p];
+			for (int q = p; q < t; ++q) {
+				z_val[c + q - p] = Z_JJ(q, p);
+			}
+		}
+		return pattern_closed;
+	}//end SelectedInversionSupernode
+
+	void SelectedInversionCholesky(const sp_mat_t& L, sp_mat_t& Z_lower, int max_num_rows_dense) {
+		GPB_PHASE_TIMER("selected_inversion");
+		CHECK(L.isCompressed());
+		CHECK(L.rows() == L.cols());
+		CHECK(max_num_rows_dense > 0);
 		Z_lower = L;
 		double* z_val = Z_lower.valuePtr();
 		// Z = (L L^T)^(-1) satisfies Z L = L^(-T), which is upper triangular. For a supernode, i.e. consecutive columns J that
 		//	have the same rows S below J, this gives
 		//		Z[S, J] = -Z[S, S] Y and Z[J, J] = L[J, J]^(-T) L[J, J]^(-1) + Y^T Z[S, S] Y with Y = L[S, J] L[J, J]^(-1).
 		//	Z[S, S] is on the sparsity pattern of L, since the pattern of a Cholesky factor contains its fill-in, and it is known
-		//	when the supernodes are processed from the last to the first one. Its rows are gathered in panels S_b of at most
-		//	max_num_rows_dense^2 entries: Z[S_b, J] = -Z[S_b, S] Y, and Z[J, J] is accumulated as Y[S_b, J]^T (Z[S_b, S] Y)
-		bool pattern_not_closed = false;
+		//	once the ancestors of the supernode have been processed. Its rows are gathered in panels S_b:
+		//	Z[S_b, J] = -Z[S_b, S] Y, and Z[J, J] is accumulated as Y[S_b, J]^T (Z[S_b, S] Y).
+		//	With GPBoost's own code, the calculations of a supernode are done in blocks of a fixed size, and the size of its
+		//	panels does not change the result, so the result does not depend on the number of threads. OpenBLAS is used only
+		//	at the top of the tree, whose extent depends on the number of threads, so then only runs with the same number of
+		//	threads give the same result
+		int num_threads;
+#ifdef _OPENMP
+		num_threads = omp_get_max_threads();
+#else
+		num_threads = 1;
+#endif
 		std::vector<int> supernode_start;
 		SupernodesCholFactor(L, supernode_start);
-		den_mat_t Z_panel, Z_panel_Y, L_JJ, L_SJ, Y, L_JJ_inv, Z_JJ;
-		for (int sn = (int)supernode_start.size() - 2; sn >= 0; --sn) {
-			const int j0 = supernode_start[sn];
-			const int t = supernode_start[sn + 1] - j0;
-			// The rows S below the supernode are the rows below the diagonal in its last column
-			const int* S = row_idx + col_ptr[j0 + t - 1] + 1;
-			const int r = col_ptr[j0 + t] - col_ptr[j0 + t - 1] - 1;
-			// Parallel computations only pay off for large supernodes, for the many small ones the overhead of starting
-			//	the threads dominates
-			const bool large_supernode = IsLargeSupernode((double)t, (double)r);
-			// Column j0 + p of L has the rows j0 + p, ..., j0 + t - 1 and then the rows S
-			L_JJ = den_mat_t::Zero(t, t);
-			L_SJ.resize(r, t);
-			for (int p = 0; p < t; ++p) {
-				const int c = col_ptr[j0 + p];
-				for (int q = p; q < t; ++q) {
-					L_JJ(q, p) = l_val[c + q - p];
-				}
-				for (int a = 0; a < r; ++a) {
-					L_SJ(a, p) = l_val[c + t - p + a];
-				}
+		SupernodeSchedule schedule;
+		ScheduleSupernodes(L, supernode_start, num_threads, schedule);
+		bool pattern_not_closed = false;
+		SelectedInversionWorkspace workspace;
+		for (const int sn : schedule.top) {
+			if (!SelectedInversionSupernode(L, z_val, supernode_start[sn], supernode_start[sn + 1] - supernode_start[sn],
+				max_num_rows_dense, workspace)) {
+				pattern_not_closed = true;
 			}
-			if (large_supernode) {
-				// Y and Z[J, J] = L[J, J]^(-T) L[J, J]^(-1) are calculated with triangular solves, which Eigen does not parallelize,
-				//	for blocks of rows and columns in parallel. Column p of L[J, J]^(-1) is zero above row p
-				const int block_size = 64;
-				if (r > 0) {
-					Y.swap(L_SJ);
-					const int num_blocks_S = (r + block_size - 1) / block_size;
-#pragma omp parallel for schedule(dynamic, 1)
-					for (int b = 0; b < num_blocks_S; ++b) {
-						const int a0 = b * block_size;
-						L_JJ.triangularView<Eigen::Lower>().solveInPlace<Eigen::OnTheRight>(Y.middleRows(a0, std::min(block_size, r - a0)));
+		}
+		const int num_subtrees = (int)schedule.subtree_roots.size();
+		// the panels of large supernodes of all threads together have at most about max_num_rows_dense^2 entries, as the one
+		//	at the top
+		const int max_num_rows_dense_thread = std::max(1, (int)((double)max_num_rows_dense / std::sqrt((double)num_threads)));
+#pragma omp parallel reduction(||:pattern_not_closed)
+		{
+			SelectedInversionWorkspace workspace_thread;
+			std::vector<int> stack;
+#pragma omp for schedule(dynamic, 1)
+			for (int k = 0; k < num_subtrees; ++k) {
+				// depth-first, every supernode before its children
+				stack.assign(1, schedule.subtree_roots[k]);
+				while (!stack.empty()) {
+					const int sn = stack.back();
+					stack.pop_back();
+					if (!SelectedInversionSupernode(L, z_val, supernode_start[sn], supernode_start[sn + 1] - supernode_start[sn],
+						max_num_rows_dense_thread, workspace_thread)) {
+						pattern_not_closed = true;
 					}
-				}
-				Z_JJ.setIdentity(t, t);
-				const int num_blocks_J = (t + block_size - 1) / block_size;
-#pragma omp parallel for schedule(dynamic, 1)
-				for (int b = 0; b < num_blocks_J; ++b) {
-					const int p0 = b * block_size;
-					const int w = std::min(block_size, t - p0);
-					L_JJ.bottomRightCorner(t - p0, t - p0).triangularView<Eigen::Lower>().solveInPlace(Z_JJ.block(p0, p0, t - p0, w));
-					L_JJ.triangularView<Eigen::Lower>().transpose().solveInPlace(Z_JJ.middleCols(p0, w));
-				}
-			}
-			else {
-				// lazy products are not parallelized
-				L_JJ_inv = L_JJ.triangularView<Eigen::Lower>().solve(den_mat_t::Identity(t, t));
-				Z_JJ.noalias() = L_JJ_inv.transpose().lazyProduct(L_JJ_inv);
-				if (r > 0) {
-					Y.noalias() = L_SJ.lazyProduct(L_JJ_inv);
-				}
-			}
-			// Z(S[a], S[c]) is in column S[min(a, c)] at row S[max(a, c)]. For the row a of a panel, the entries with c >= a are
-			//	gathered from column S[a], and they are also the entries (c, a) of the panel if c is in the panel. The entries
-			//	with c before the panel are gathered from column S[c]. The two loops write disjoint entries of the panel
-			const int num_rows_panel = (r <= max_num_rows_dense) ? r :
-				std::max(1, (int)((double)max_num_rows_dense * (double)max_num_rows_dense / (double)r));
-			for (int a0 = 0; a0 < r; a0 += num_rows_panel) {
-				const int nb = std::min(num_rows_panel, r - a0);
-				Z_panel.resize(nb, r);
-				auto gather_row = [&](int a) -> bool {
-					const int* rows_a_end = row_idx + col_ptr[S[a] + 1];
-					const int* pos = row_idx + col_ptr[S[a]];
-					bool found_all = true;
-					for (int c = a; c < r; ++c) {
-						pos = GallopingLowerBound(pos, rows_a_end, S[c]);
-						double z_ac = 0.;
-						if (pos == rows_a_end || *pos != S[c]) {
-							found_all = false;
-						}
-						else {
-							z_ac = z_val[pos - row_idx];
-						}
-						Z_panel(a - a0, c) = z_ac;
-						if (c < a0 + nb) {
-							Z_panel(c - a0, a) = z_ac;
-						}
-					}
-					return found_all;
-				};
-				auto gather_column_before_panel = [&](int c) -> bool {
-					const int* rows_c_end = row_idx + col_ptr[S[c] + 1];
-					const int* pos = std::lower_bound(row_idx + col_ptr[S[c]], rows_c_end, S[a0]);
-					bool found_all = true;
-					for (int a = a0; a < a0 + nb; ++a) {
-						pos = GallopingLowerBound(pos, rows_c_end, S[a]);
-						double z_ac = 0.;
-						if (pos == rows_c_end || *pos != S[a]) {
-							found_all = false;
-						}
-						else {
-							z_ac = z_val[pos - row_idx];
-						}
-						Z_panel(a - a0, c) = z_ac;
-					}
-					return found_all;
-				};
-				if (r > 2048) {
-#pragma omp parallel for schedule(dynamic, 8) reduction(||:pattern_not_closed)
-					for (int a = a0; a < a0 + nb; ++a) {
-						if (!gather_row(a)) {
-							pattern_not_closed = true;
-						}
-					}
-#pragma omp parallel for schedule(dynamic, 8) reduction(||:pattern_not_closed)
-					for (int c = 0; c < a0; ++c) {
-						if (!gather_column_before_panel(c)) {
-							pattern_not_closed = true;
-						}
-					}
-				}
-				else {
-					for (int a = a0; a < a0 + nb; ++a) {
-						if (!gather_row(a)) {
-							pattern_not_closed = true;
-						}
-					}
-					for (int c = 0; c < a0; ++c) {
-						if (!gather_column_before_panel(c)) {
-							pattern_not_closed = true;
-						}
-					}
-				}
-				if (large_supernode) {
-					Z_panel_Y.noalias() = Z_panel * Y;
-					Z_JJ.noalias() += Y.middleRows(a0, nb).transpose() * Z_panel_Y;
-				}
-				else {
-					Z_panel_Y.noalias() = Z_panel.lazyProduct(Y);
-					Z_JJ.noalias() += Y.middleRows(a0, nb).transpose().lazyProduct(Z_panel_Y);
-				}
-				// Z[S_b, J] = -Z[S_b, S] Y
-				for (int p = 0; p < t; ++p) {
-					const int c = col_ptr[j0 + p];
-					for (int a = 0; a < nb; ++a) {
-						z_val[c + t - p + a0 + a] = -Z_panel_Y(a, p);
-					}
-				}
-			}
-			for (int p = 0; p < t; ++p) {
-				const int c = col_ptr[j0 + p];
-				for (int q = p; q < t; ++q) {
-					z_val[c + q - p] = Z_JJ(q, p);
+					stack.insert(stack.end(), schedule.children.begin() + schedule.child_ptr[sn], schedule.children.begin() + schedule.child_ptr[sn + 1]);
 				}
 			}
 		}
@@ -1416,20 +1960,18 @@ namespace GPBoost {
 				ZtV[i] = 0.;
 			}
 		}
+		std::vector<vec_t> ZtV_of_thread(omp_get_max_threads());
 #pragma omp parallel
 		{
-			vec_t Ztv_private = vec_t::Zero(num_re);
-#pragma omp for
+			vec_t& ZtV_private = ZtV_of_thread[omp_get_thread_num()];
+			ZtV_private = vec_t::Zero(num_re);
+#pragma omp for schedule(static)
 			for (data_size_t i = 0; i < num_data; ++i) {
-				Ztv_private[random_effects_indices_of_data[i]] += v[i];
+				ZtV_private[random_effects_indices_of_data[i]] += v[i];
 			}
-#pragma omp critical
-			{
-				for (data_size_t i_re = 0; i_re < num_re; ++i_re) {
-					ZtV[i_re] += Ztv_private[i_re];
-				}
-			}//end omp critical
 		}//end omp parallel
+		Eigen::Map<vec_t> ZtV_map(ZtV, num_re);
+		AddPartialSumsOfThreads(ZtV_of_thread, ZtV_map);
 		//Non-parallel version
 		//for (data_size_t i = 0; i < num_data; ++i) {
 		//	ZtV[random_effects_indices_of_data[i]] += v[i];

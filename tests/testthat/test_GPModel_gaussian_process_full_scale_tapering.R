@@ -11,11 +11,6 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
   # does not reproduce floating point arithmetic bit-wise. The tight tolerances therefore only hold on the
   # reference platform on which the expected values were calculated. 'relax_tolerance*()' of
   # helper-tolerances.R relaxes them elsewhere and reports once per test run which of the two is in force.
-  # Covariance functions with a general (non-fixed) smoothness need 'std::cyl_bessel_k', which is a C++17
-  # feature that is not provided by every standard library (in particular not by libc++, which is used by
-  # clang on macOS and in the clang sanitizer containers of R-hub / CRAN)
-  SKIP_BESSEL_COV_TESTS <- !gpboost:::has_std_cyl_bessel_k() &&
-    Sys.getenv("GPBOOST_RUN_BESSEL_COV_TESTS") != "true"
   
   DEFAULT_OPTIM_PARAMS <- list(optimizer_cov = "gradient_descent",
                                lr_cov = 0.1, use_nesterov_acc = TRUE,
@@ -140,20 +135,22 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
       expect_lt(sum(abs(as.vector(pred$var) - as.vector(pred_var_no_X_no_approx$var))),0.02)
       if(i == "cholesky") {
         ## TODO: Prediction of covariance matrix is currently wrong for FSA and iterative methods and also cholesky when gp_approx="full_scale_tapering_pred_var_exact"
-        pred <- predict(gp_model, y = y, gp_coords_pred = coord_test, predict_cov = TRUE, cov_pars = cov_pars_pred)
-        expect_lt(sum(abs(pred$mu - pred_cov_no_X_no_approx$mu)),TOLERANCE)
-        expect_lt(sum(abs(as.vector(pred$cov) - as.vector(pred_cov_no_X_no_approx$cov))),0.03) 
-        
-        capture.output( gp_model <- GPModel(gp_coords = coords, cov_function = "exponential", gp_approx = "full_scale_tapering_pred_var_exact_stable",
-                                            num_ind_points = 60, cov_fct_taper_shape = 2, cov_fct_taper_range = 1e6,
-                                            matrix_inversion_method = "cholesky"), file='NUL')
-        pred <- predict(gp_model, y = y, gp_coords_pred = coord_test, predict_var = TRUE, cov_pars = cov_pars_pred)
-        expect_lt(sum(abs(pred$mu - pred_var_no_X_no_approx$mu)),TOLERANCE_STRICT)
         expect_lt(sum(abs(as.vector(pred$var) - as.vector(pred_var_no_X_no_approx$var))),TOLERANCE_STRICT)
         pred <- predict(gp_model, y = y, gp_coords_pred = coord_test, predict_cov = TRUE, cov_pars = cov_pars_pred)
         expect_lt(sum(abs(pred$mu - pred_cov_no_X_no_approx$mu)),TOLERANCE_STRICT)
         expect_lt(sum(abs(as.vector(pred$cov) - as.vector(pred_cov_no_X_no_approx$cov))),TOLERANCE_STRICT)
-        
+
+        # The residual part is estimated with simulated vectors
+        capture.output( gp_model <- GPModel(gp_coords = coords, cov_function = "exponential", gp_approx = "full_scale_tapering_pred_var_stochastic_stable",
+                                            num_ind_points = 60, cov_fct_taper_shape = 2, cov_fct_taper_range = 1e6,
+                                            matrix_inversion_method = "cholesky"), file='NUL')
+        pred <- predict(gp_model, y = y, gp_coords_pred = coord_test, predict_var = TRUE, cov_pars = cov_pars_pred)
+        expect_lt(sum(abs(pred$mu - pred_var_no_X_no_approx$mu)),TOLERANCE)
+        expect_lt(sum(abs(as.vector(pred$var) - as.vector(pred_var_no_X_no_approx$var))),0.02)
+        pred <- predict(gp_model, y = y, gp_coords_pred = coord_test, predict_cov = TRUE, cov_pars = cov_pars_pred)
+        expect_lt(sum(abs(pred$mu - pred_cov_no_X_no_approx$mu)),TOLERANCE)
+        expect_lt(sum(abs(as.vector(pred$cov) - as.vector(pred_cov_no_X_no_approx$cov))),0.03)
+
         capture.output( gp_model <- GPModel(gp_coords = coords, cov_function = "exponential", gp_approx = "full_scale_tapering_pred_var_exact",
                                             num_ind_points = 60, cov_fct_taper_shape = 2, cov_fct_taper_range = 1e6,
                                             matrix_inversion_method = "cholesky"), file='NUL')
@@ -322,4 +319,177 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     }# end loop over i (matrix_inversion_method)
   })# end FSA
   
+  test_that("Linear covariance function with full-scale tapering ", {
+
+    # The tapered residual process of the linear kernel contained all pairs of points instead of only those within the taper
+    #   range, and the taper was one for the pairs outside. The negative log-likelihood was NaN for 'cholesky' and 16.09 instead
+    #   of 16.63 for 'iterative'
+    n_j <- 12
+    coords_j <- cbind(seq(0.05, 0.95, length.out = n_j), (sin(1:n_j) + 1) / 2)
+    y_j <- sin(2 * (1:n_j)) + coords_j[, 1]
+    cov_pars_j <- c(0.25, 1)
+    taper_range_j <- 0.3
+    ind_point_j <- colMeans(coords_j)# 'kmeans++' with one inducing point gives the mean of the coordinates
+    dist_j <- as.matrix(dist(coords_j))
+    taper_j <- ifelse(dist_j < taper_range_j, (1 - dist_j / taper_range_j)^2, 0)# Wendland, shape 0, mu = 2 in 2-d
+    K <- cov_pars_j[2] * coords_j %*% t(coords_j)
+    k <- cov_pars_j[2] * coords_j %*% ind_point_j
+    Q <- k %*% t(k) / (cov_pars_j[2] * sum(ind_point_j^2) * (1 + 1e-6))# with the jitter of the inducing point matrix
+    psi <- Q + (K - Q) * taper_j + diag(cov_pars_j[1], n_j)
+    nll_exp <- 0.5 * (determinant(psi)$modulus[1] + sum(y_j * solve(psi, y_j)) + n_j * log(2 * pi))
+    for (matrix_inversion_method in c("cholesky", "iterative")) {
+      capture.output( gp_model <- GPModel(gp_coords = coords_j, cov_function = "linear", gp_approx = "full_scale_tapering", num_ind_points = 1,
+                                          ind_points_selection = "kmeans++", cov_fct_taper_range = taper_range_j, cov_fct_taper_shape = 0,
+                                          matrix_inversion_method = matrix_inversion_method), file='NUL')
+      nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_j, y = y_j)
+      # 'iterative' approximates the log-determinant stochastically
+      expect_lt(abs(nll - nll_exp), if (matrix_inversion_method == "cholesky") 1e-6 else TOLERANCE_ITERATIVE)
+    }
+  })
+
+  test_that("Standard errors with weights for full-scale tapering and iterative methods ", {
+
+    # The conjugate gradient method for the weights did not get a matrix of the right size for its solution, and the standard
+    #   errors were NaN for 'iterative'
+    n_j <- 100
+    coords_j <- cbind(((1:n_j) * 0.6180339887) %% 1, ((1:n_j) * 0.7548776662) %% 1)
+    y_j <- sin(5 * coords_j[, 1]) + cos(3 * coords_j[, 2]) + 0.3 * sin(17 * (1:n_j))
+    weights_j <- 0.5 + ((1:n_j) %% 3) / 2
+    std_err <- sapply(c("cholesky", "iterative"), function(matrix_inversion_method) {
+      capture.output( gp_model <- GPModel(gp_coords = coords_j, cov_function = "exponential", gp_approx = "full_scale_tapering", num_ind_points = 10,
+                                          ind_points_selection = "kmeans++", cov_fct_taper_range = 0.3, cov_fct_taper_shape = 0, weights = weights_j,
+                                          matrix_inversion_method = matrix_inversion_method), file='NUL')
+      capture.output( gp_model$fit(y = y_j, params = list(optimizer_cov = "gradient_descent", lr_cov = 1e-30, use_nesterov_acc = FALSE,
+                                                         maxit = 1, init_cov_pars = c(0.1, 1, 0.2), estimate_cov_par_index = c(1, 0, 1),
+                                                         num_rand_vec_trace = 1000)), file='NUL')
+      gp_model$get_cov_pars(std_err = TRUE)[2, c(1, 3)]
+    })
+    expect_true(all(is.finite(std_err)))
+    # the Fisher information is calculated with stochastic trace estimation and, for 'iterative', with conjugate gradients
+    expect_lt(max(abs(std_err[, "iterative"] / std_err[, "cholesky"] - 1)), 0.05)
+  })
+
+  test_that("Predictive variances of full-scale tapering for covariance functions with a location-dependent variance ", {
+
+    # With 'iterative' and with the variances 'pred_var_exact' for 'cholesky', the prior variance at the prediction points was the
+    #   variance parameter instead of k(x, x): the latent predictive variances were, e.g., -22.19 instead of 1.81 for the linear
+    #   kernel at (3, 4) and -2.69 instead of 3.28 for the Hurst kernel at 4
+    n_j <- 12
+    taper_range_j <- 0.3
+    cross_dist <- function(A, B) sqrt(pmax(outer(rowSums(A^2), rowSums(B^2), "+") - 2 * A %*% t(B), 0))
+    cases <- list(
+      linear = list(coords = cbind(seq(0.05, 0.95, length.out = n_j), (sin(1:n_j) + 1) / 2), coords_pred = rbind(c(3, 4), c(0.5, 0.5)),
+                    cov_pars = c(0.25, 1), kern = function(A, B) A %*% t(B), taper_mu = 2),
+      hurst = list(coords = matrix(seq(0.1, 3, length.out = n_j)), coords_pred = matrix(c(4, 2.05)), cov_pars = c(0.25, 1, 0.7),
+                   kern = function(A, B) 0.5 * (outer(rowSums(A^2)^0.7, rowSums(B^2)^0.7, "+") - cross_dist(A, B)^1.4), taper_mu = 1.5)
+    )
+    for (cov_function in names(cases)) {
+      cs <- cases[[cov_function]]
+      y_j <- sin(2 * (1:n_j)) + cs$coords[, 1]
+      # latent predictive variances of the approximation with one inducing point ('kmeans++' gives the mean of the coordinates),
+      #   a Wendland taper of shape 0, and the jitter of the inducing point matrix
+      taper <- function(d) ifelse(d < taper_range_j, (1 - d / taper_range_j)^cs$taper_mu, 0)
+      ind_point <- matrix(colMeans(cs$coords), nrow = 1)
+      sigma_ip <- cs$kern(ind_point, ind_point) * (1 + 1e-6)
+      cross_cov <- cs$kern(cs$coords, ind_point)
+      Q <- cross_cov %*% solve(sigma_ip, t(cross_cov))
+      psi <- Q + (cs$kern(cs$coords, cs$coords) - Q) * taper(cross_dist(cs$coords, cs$coords)) + diag(cs$cov_pars[1], n_j)
+      Q_pred <- cs$kern(cs$coords_pred, ind_point) %*% solve(sigma_ip, t(cross_cov))
+      cov_pred_obs <- Q_pred + (cs$kern(cs$coords_pred, cs$coords) - Q_pred) * taper(cross_dist(cs$coords_pred, cs$coords))
+      var_exp <- diag(cs$kern(cs$coords_pred, cs$coords_pred)) - rowSums((cov_pred_obs %*% solve(psi)) * cov_pred_obs)
+      for (variant in c("iterative", "pred_var_exact", "pred_var_exact_stable")) {
+        capture.output( gp_model <- GPModel(gp_coords = cs$coords, cov_function = cov_function,
+                                            gp_approx = if (variant == "iterative") "full_scale_tapering" else paste0("full_scale_tapering_", variant),
+                                            num_ind_points = 1, ind_points_selection = "kmeans++", cov_fct_taper_range = taper_range_j,
+                                            cov_fct_taper_shape = 0, matrix_inversion_method = if (variant == "iterative") "iterative" else "cholesky"),
+                        file='NUL')
+        if (variant == "iterative") gp_model$set_prediction_data(cg_delta_conv_pred = 1e-10)
+        pred <- predict(gp_model, y = y_j, gp_coords_pred = cs$coords_pred, cov_pars = cs$cov_pars, predict_var = TRUE, predict_response = FALSE)
+        expect_lt(max(abs(pred$var - var_exp)), 1e-5)
+      }
+    }
+  })
+
+  test_that("Predictive variances of 'exact_stable' full-scale tapering in batches of prediction points ", {
+
+    # Without a covariance matrix, the variances are calculated in batches of prediction points, here at least three
+    #   (at most 2^22 / 6000 = 699 points per batch for up to 43 threads). They equal the diagonal of the covariance matrix,
+    #   which is calculated for all points at once
+    coords_j <- as.matrix(expand.grid(seq(0, 1, length.out = 75), seq(0, 1, length.out = 80)))
+    coords_pred_j <- as.matrix(expand.grid(seq(0.01, 0.99, length.out = 30), seq(0.02, 0.98, length.out = 50)))
+    y_j <- sin(6 * coords_j[, 1]) + cos(5 * coords_j[, 2])
+    capture.output( gp_model <- GPModel(gp_coords = coords_j, cov_function = "exponential",
+                                        gp_approx = "full_scale_tapering_pred_var_exact_stable", num_ind_points = 10,
+                                        cov_fct_taper_range = 0.03, matrix_inversion_method = "cholesky"), file='NUL')
+    cov_pars_j <- c(0.1, 1, 0.2)
+    pred_cov <- predict(gp_model, y = y_j, gp_coords_pred = coords_pred_j, cov_pars = cov_pars_j,
+                        predict_cov_mat = TRUE, predict_response = FALSE)
+    pred_var <- predict(gp_model, y = y_j, gp_coords_pred = coords_pred_j, cov_pars = cov_pars_j,
+                        predict_var = TRUE, predict_response = FALSE)
+    expect_lt(max(abs(pred_var$mu - pred_cov$mu)), 1e-12)
+    expect_lt(max(abs(pred_var$var - diag(pred_cov$cov))), 1e-12)
+  })
+
+  test_that("Predictive variances of full-scale tapering with iterative methods and the jitter of the inducing point matrix ", {
+
+    # For a marginal variance that is very large relative to the error variance, the jitter of the inducing point matrix is
+    #   not negligible. The Woodbury matrix of the predictive variances for 'iterative' contained the inducing point matrix
+    #   without the jitter: the latent predictive variances at the training locations were up to 14.07 instead of 1
+    n_j <- 12
+    coords_j <- matrix(seq(0, 1, length.out = n_j))
+    y_j <- sin(1.7 * (0:(n_j - 1)))
+    coords_pred_j <- rbind(coords_j, matrix(c(0.04, 0.5, 2)))
+    pred_var <- sapply(c("iterative", "cholesky"), function(matrix_inversion_method) {
+      capture.output( gp_model <- GPModel(gp_coords = coords_j, cov_function = "matern", cov_fct_shape = 1.5, num_ind_points = 1,
+                                          gp_approx = if (matrix_inversion_method == "iterative") "full_scale_tapering" else "full_scale_tapering_pred_var_exact_stable",
+                                          ind_points_selection = "kmeans++", cov_fct_taper_range = 0.01, cov_fct_taper_shape = 0,
+                                          matrix_inversion_method = matrix_inversion_method), file='NUL')
+      if (matrix_inversion_method == "iterative") gp_model$set_prediction_data(cg_delta_conv_pred = 1e-10)
+      predict(gp_model, y = y_j, gp_coords_pred = coords_pred_j, cov_pars = c(1, 1e9, 0.3), predict_var = TRUE, predict_response = FALSE)$var
+    })
+    expect_lt(max(abs(pred_var[, "iterative"] - pred_var[, "cholesky"])), 1e-4)
+  })
+
+  test_that("Control variates of full-scale tapering with iterative methods and an exact preconditioner ", {
+
+    # With a taper range below all distances, the residual process is diagonal, and the FITC preconditioner equals the covariance
+    #   matrix. The stochastic estimates and their control variates are then equal, and the optimal coefficient of the control
+    #   variates is one, which removes the simulation error. The variance of the control variates was centered at their known mean
+    #   and the covariance at the sample means: the latent predictive variance at a training location requested twice in one
+    #   prediction was 63 820 instead of 0.25, and the gradients deviated from those with 'cholesky' by up to 0.9%
+    n_j <- 12
+    coords_j <- matrix(seq(0.1, 3, length.out = n_j))
+    y_j <- sin(1.7 * (0:(n_j - 1)))
+    new_model <- function(gp_approx, matrix_inversion_method) {
+      capture.output( gp_model <- GPModel(gp_coords = coords_j, cov_function = "matern", cov_fct_shape = 1.5, num_ind_points = 1,
+                                          gp_approx = gp_approx, ind_points_selection = "kmeans++", cov_fct_taper_range = 0.01,
+                                          cov_fct_taper_shape = 0, matrix_inversion_method = matrix_inversion_method), file='NUL')
+      gp_model
+    }
+    # Predictive variances
+    cov_pars_pred <- c(0.25, 2.5e8, 0.7)
+    gp_model <- new_model("full_scale_tapering_pred_var_exact_stable", "cholesky")
+    var_exp <- predict(gp_model, y = y_j, gp_coords_pred = coords_j, cov_pars = cov_pars_pred, predict_var = TRUE, predict_response = FALSE)$var
+    for (ind_pred in list(3, c(3, 3), 1:n_j)) {
+      gp_model <- new_model("full_scale_tapering", "iterative")
+      pred <- predict(gp_model, y = y_j, gp_coords_pred = coords_j[ind_pred, , drop = FALSE], cov_pars = cov_pars_pred,
+                      predict_var = TRUE, predict_response = FALSE)
+      expect_lt(max(abs(pred$var - var_exp[ind_pred])), 1e-5)
+    }
+    # Gradients of the negative log-likelihood wrt the logarithms of the marginal variance and the range: one gradient descent
+    #   step with a small learning rate
+    cov_pars_j <- c(0.25, 1, 0.7)
+    for (k in 2:3) {
+      grad <- sapply(c("iterative", "cholesky"), function(matrix_inversion_method) {
+        gp_model <- new_model("full_scale_tapering", matrix_inversion_method)
+        lr <- 1e-6
+        capture.output( gp_model$fit(y = y_j, params = list(optimizer_cov = "gradient_descent", lr_cov = lr, use_nesterov_acc = FALSE,
+                                                           maxit = 1, init_cov_pars = cov_pars_j, cg_delta_conv = 1e-10,
+                                                           estimate_cov_par_index = as.numeric(1:3 == k))), file='NUL')
+        (log(cov_pars_j[k]) - log(as.vector(gp_model$get_cov_pars())[k])) / lr
+      })
+      expect_lt(abs(grad[["iterative"]] / grad[["cholesky"]] - 1), 1e-6)
+    }
+  })
+
 }

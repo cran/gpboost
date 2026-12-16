@@ -34,7 +34,7 @@
 *         "hurdle_regression_gamma_varying_shape" (no auxiliary parameter, 3 blocks: eta, structural-zero logit, log(shape))
 *
 * For "tweedie" and "tweedie_fixed_p", Y follows a compound Poisson--Gamma Tweedie law:
-*       - mu = exp(location_par), Var(Y | location_par) = phi * mu^p, 1.01 < p < 1.99
+*       - mu = exp(location_par), Var(Y | location_par) = phi * mu^p, 1.001 < p < 1.999
 *       - aux_pars_[0] = phi; aux_pars_[1] is a positive transformed power for "tweedie"
 *         and the fixed power on its original scale for "tweedie_fixed_p"
 *   The Tweedie variants below use the same mean model and the same power parameterization:
@@ -199,6 +199,11 @@
 #include <GPBoost/DF_utils.h>
 #include <GPBoost/utils.h>
 #include <GPBoost/CG_utils.h>
+#include <GPBoost/CG_utils_gpu.h>
+#include <GPBoost/gpu_operation_counts.h>
+#include <GPBoost/cuda_sparse_cholesky.h>
+#include <GPBoost/phase_timer.h>
+#include <GPBoost/operator_export.h>
 #include <GPBoost/tweedie_utils.h>
 #include <GPBoost/egpd_utils.h>
 
@@ -245,6 +250,132 @@ namespace GPBoost {
 	// Forward declaration
 	template<typename T_mat, typename T_chol>
 	class REModelTemplate;
+
+	/*! \brief M X for a sparse matrix M, in parallel over the columns of X */
+	inline void MultiplyColumnsInParallel(const sp_mat_rm_t& M,
+		const Eigen::Ref<const den_mat_t>& X,
+		den_mat_t& M_X) {
+		M_X.resize(M.rows(), X.cols());
+#pragma omp parallel for schedule(static)
+		for (int i = 0; i < (int)X.cols(); ++i) {
+			M_X.col(i) = M * X.col(i);
+		}
+	}
+
+	/*!
+	* \brief Derivative of the precision matrix Sigma^-1 = B^T D^-1 B of a Vecchia approximation with respect to a covariance
+	*		parameter, dSigma^-1 = B_grad^T D^-1 B + B^T D^-1 B_grad - B^T D^-1 D_grad D^-1 B, applied without forming it as a sparse
+	*		matrix, whose sparsity pattern is that of B^T B. The stochastic trace estimators only need B and B_grad times their
+	*		blocks of vectors. For a parameter that scales the covariance matrix, B_grad = 0 and D_grad = D on the block of the
+	*		random effects that it scales
+	*/
+	class VecchiaPrecisionDerivative {
+	public:
+		/*!
+		* \param B_rm Matrix B (row-major)
+		* \param D_inv Diagonal of D^-1
+		* \param B_grad Derivative of B, nullptr if it is zero
+		* \param D_inv_D_grad_D_inv Diagonal of D^-1 D_grad D^-1
+		*/
+		VecchiaPrecisionDerivative(const sp_mat_rm_t& B_rm,
+			const vec_t& D_inv,
+			const sp_mat_t* B_grad,
+			const vec_t& D_inv_D_grad_D_inv)
+			: B_rm_(B_rm), D_inv_(D_inv), has_B_grad_(B_grad != nullptr), D_inv_D_grad_D_inv_(D_inv_D_grad_D_inv) {
+			if (has_B_grad_) {
+				B_grad_rm_ = sp_mat_rm_t(*B_grad);
+			}
+		}
+
+		/*! \brief Diagonal of D^-1 D_grad D^-1 */
+		const vec_t& DInvDGradDInv() const {
+			return D_inv_D_grad_D_inv_;
+		}
+
+		/*! \brief dSigma^-1 x */
+		vec_t Apply(const vec_t& x) const {
+			const vec_t B_x = B_rm_ * x;
+			vec_t D_inv_B_grad_x_minus_D_grad_term = -D_inv_D_grad_D_inv_.cwiseProduct(B_x);
+			if (!has_B_grad_) {
+				return B_rm_.transpose() * D_inv_B_grad_x_minus_D_grad_term;
+			}
+			D_inv_B_grad_x_minus_D_grad_term += D_inv_.cwiseProduct(B_grad_rm_ * x);
+			vec_t result = B_grad_rm_.transpose() * D_inv_.cwiseProduct(B_x);
+			result += B_rm_.transpose() * D_inv_B_grad_x_minus_D_grad_term;
+			return result;
+		}
+
+		/*! \brief B_grad X, not calculated if B_grad is zero */
+		void MultiplyBGrad(const Eigen::Ref<const den_mat_t>& X,
+			den_mat_t& B_grad_X) const {
+			if (has_B_grad_) {
+				MultiplyColumnsInParallel(B_grad_rm_, X, B_grad_X);
+			}
+		}
+
+		/*! \brief y_i^T dSigma^-1 x_i for the columns x_i of X and y_i of Y, given B Y, B_grad Y, B X, and B_grad X (see 'MultiplyBGrad()') */
+		vec_t BilinearForms(const den_mat_t& B_Y,
+			const den_mat_t& B_grad_Y,
+			const den_mat_t& B_X,
+			const den_mat_t& B_grad_X) const {
+			vec_t forms(B_X.cols());
+#pragma omp parallel for schedule(static)
+			for (int i = 0; i < (int)B_X.cols(); ++i) {
+				forms[i] = -B_Y.col(i).cwiseProduct(D_inv_D_grad_D_inv_).dot(B_X.col(i));
+				if (has_B_grad_) {
+					forms[i] += B_grad_Y.col(i).cwiseProduct(D_inv_).dot(B_X.col(i)) + B_Y.col(i).cwiseProduct(D_inv_).dot(B_grad_X.col(i));
+				}
+			}
+			return forms;
+		}
+
+		/*!
+		* \brief x_i^T dP x_i for the columns x_i of X and the derivative dP = B_grad^T (D^-1 + W) B + B^T (D^-1 + W) B_grad - B^T D^-1 D_grad D^-1 B
+		*		of P = B^T (D^-1 + W) B, given B X and B_grad X (see 'MultiplyBGrad()')
+		*/
+		vec_t PreconditionerQuadraticForms(const den_mat_t& B_X,
+			const den_mat_t& B_grad_X,
+			const vec_t& W) const {
+			vec_t forms(B_X.cols());
+#pragma omp parallel for schedule(static)
+			for (int i = 0; i < (int)B_X.cols(); ++i) {
+				forms[i] = -B_X.col(i).cwiseProduct(D_inv_D_grad_D_inv_).dot(B_X.col(i));
+				if (has_B_grad_) {
+					forms[i] += 2. * B_grad_X.col(i).cwiseProduct(D_inv_ + W).dot(B_X.col(i));
+				}
+			}
+			return forms;
+		}
+
+		/*!
+		* \brief X^T dSigma^-1 X = M + M^T - (D^-1 B X)^T D_grad (D^-1 B X) with M = (B_grad X)^T D^-1 B X for a dense matrix X with
+		*		many more rows than columns, given D^-1 B X
+		*/
+		void MultiplyFromBothSides(const den_mat_t& X,
+			const den_mat_t& D_inv_B_X,
+			bool GPU_use,
+			den_mat_t& Xt_SigmaI_deriv_X) const {
+			const vec_t D_grad = D_inv_D_grad_D_inv_.cwiseQuotient(D_inv_.cwiseProduct(D_inv_));
+			den_mat_t D_grad_term;
+			GPBoost::matmul_AtDA(D_inv_B_X, &D_grad, D_grad_term, GPU_use);
+			if (!has_B_grad_) {
+				Xt_SigmaI_deriv_X = -D_grad_term;
+				return;
+			}
+			den_mat_t B_grad_X;
+			MultiplyColumnsInParallel(B_grad_rm_, X, B_grad_X);
+			den_mat_t M;
+			GPBoost::matmul(B_grad_X.transpose(), D_inv_B_X, M, GPU_use);
+			Xt_SigmaI_deriv_X = M + M.transpose() - D_grad_term;
+		}
+
+	private:
+		const sp_mat_rm_t& B_rm_;
+		const vec_t& D_inv_;
+		const bool has_B_grad_;
+		sp_mat_rm_t B_grad_rm_;
+		const vec_t D_inv_D_grad_D_inv_;
+	};
 
 	/*!
 	* \brief This class implements the likelihoods for the Gaussian proceses
@@ -911,7 +1042,7 @@ namespace GPBoost {
 		/*! \brief Transformation between the power p and the parameter theta on which it is optimized (dp/dtheta = 0 for a fixed power) */
 		TweediePowerTransform GetTweediePowerTransform() const {
 			const double power_par = aux_pars_[TweediePowerIndex()];
-			if (is_tweedie_fixed_p_) return TweediePowerTransform{ power_par, 0., 0. };
+			if (is_tweedie_fixed_p_) return TweediePowerTransform{ power_par, 0. };
 			return TransformTweediePowerFromQ(power_par, TWEEDIE_POWER_LOWER_, TWEEDIE_POWER_UPPER_);
 		}
 
@@ -934,17 +1065,17 @@ namespace GPBoost {
 		}
 
 		/*!
-		* \brief Log-normalizer (the part of the log-density that does not depend on the location) of one observation of a
-		*		Tweedie likelihood and its derivatives wrt rho = log(phi) and the transformed power: the series of the marginal
-		*		density of Y or, for the joint variants, its term for the observed number of events
+		* \brief Log-normalizer (the part of the log-density that does not depend on the location, i.e., the log-density at mu = y)
+		*		of one observation of a Tweedie likelihood and its derivatives wrt rho = log(phi) and the transformed power: the series
+		*		of the marginal density of Y or, for the joint variants, its term for the observed number of events
 		*/
 		inline TweedieSeriesResult EvaluateTweedieNormalizerOneObs(double y, data_size_t i, double rho, double p,
 			const TweediePowerTransform& transform, TweedieDerivativeOrder order, TweedieSpecialFunctionCache* cache) const {
 			if (is_tweedie_joint_) {
-				return EvaluateTweedieJointLogNormalizer(y, additional_likelihood_data_[i], rho, p, transform.dp_dtheta, transform.d2p_dtheta2,
+				return EvaluateTweedieJointLogNormalizer(y, additional_likelihood_data_[i], rho, p, transform.dp_dtheta,
 					order, order != TweedieDerivativeOrder::kValue && IsTweedieEstimatedPower());
 			}
-			return EvaluateTweedieLogNormalizer(y, rho, p, transform.dp_dtheta, transform.d2p_dtheta2, order,
+			return EvaluateTweedieLogNormalizer(y, rho, p, transform.dp_dtheta, order,
 				order != TweedieDerivativeOrder::kValue && IsTweedieEstimatedPower(), 1000000, cache);
 		}
 
@@ -1002,11 +1133,10 @@ namespace GPBoost {
 			bool evaluation_failure = false;
 			data_size_t fail_index = 0;
 			double sum_log_a = 0., sum_d_theta = 0.;
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:sum_log_a, sum_d_theta)
-			for (data_size_t i = 0; i < num_data_; ++i) {
+			ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& sum_log_a, double& sum_d_theta) {
 				if (has_weights_ && weights_[i] == 0.) {
 					tweedie_vd_d_rho_[i] = 0.;
-					continue;
+					return;
 				}
 				thread_local TweedieSpecialFunctionCache cache;
 				const auto res = EvaluateTweedieNormalizerOneObs(y_data[i], i, rho[i], p, transform, TweedieDerivativeOrder::kFirst, &cache);
@@ -1024,7 +1154,7 @@ namespace GPBoost {
 					sum_log_a += w * res.log_a;
 					sum_d_theta += w * res.d_theta;
 				}
-			}
+			}, sum_log_a, sum_d_theta);
 			if (evaluation_failure) {
 				Log::REDebug("The Tweedie density could not be evaluated for y = %g, phi = %g, p = %g ", y_data[fail_index], std::exp(rho[fail_index]), p);
 				sum_log_a = sum_d_theta = std::numeric_limits<double>::quiet_NaN();
@@ -1039,7 +1169,7 @@ namespace GPBoost {
 
 		/*!
 		* \brief zeta-block (= log(phi)) gradient of the negative approximate marginal log-likelihood at one observation of a
-		*		varying-dispersion Tweedie likelihood: the direct score l_zeta = d log(a)/d rho - canonical, the log-determinant
+		*		varying-dispersion Tweedie likelihood: the direct score l_zeta = d log(a)/d rho - deviance term, the log-determinant
 		*		term through dJ_eta/dzeta = -J_eta, and the implicit term through the mode through l_{eta,zeta} = -l_eta.
 		*		Requires 'UpdateTweedieVaryingDispersionNormalizer' to have been called
 		* \param w Sample weight
@@ -1050,18 +1180,46 @@ namespace GPBoost {
 			double diag, double inv_d_mll_d_mode) const {
 			const double log_scaled_a = TweedieLogScaledA(loc_eta, loc_zeta, p);
 			const double log_scaled_b = TweedieLogScaledB(y, loc_eta, loc_zeta, p);
-			const double canonical = TweedieLocationQuantityFromLogScaled(TweedieLocationQuantity::kCanonical, log_scaled_a, log_scaled_b, p);
+			const double deviance_term = EvaluateTweedieDevianceTerm(y, loc_eta, loc_zeta, p, false).value;
 			const double score = TweedieLocationQuantityFromLogScaled(TweedieLocationQuantity::kScore, log_scaled_a, log_scaled_b, p);
 			const double information = TweedieLocationQuantityFromLogScaled(TweedieLocationQuantity::kInformation, log_scaled_a, log_scaled_b, p);
-			const double dZeta = tweedie_vd_d_rho_[i] - canonical;
+			const double dZeta = tweedie_vd_d_rho_[i] - deviance_term;
 			return -w * dZeta - 0.5 * (w * information) * diag - (w * score) * inv_d_mll_d_mode;
+		}
+
+		/*!
+		* \brief Standard deviation sigma of the Gaussian variable that is censored, for the censored likelihoods with a constant sigma
+		* \param[out] sigma Standard deviation (only set if the return value is true)
+		* \return True for 'zero_censored_power_transformed_normal' and 'zoctn', false otherwise
+		*/
+		bool SigmaOfCensoredNormalLikelihood(double& sigma) const {
+			if (likelihood_type_ == "zero_censored_power_transformed_normal" || likelihood_type_ == "zoctn") {
+				sigma = aux_pars_[0];
+				return true;
+			}
+			return false;
 		}
 
 		void WarnIfTweediePowerAtBoundary() const {
 			if (!IsTweedieEstimatedPower() || tweedie_boundary_warning_issued_) return;
-			const auto power = TransformTweediePowerFromQ(aux_pars_[TweediePowerIndex()], TWEEDIE_POWER_LOWER_, TWEEDIE_POWER_UPPER_);
-			if (power.p - TWEEDIE_POWER_LOWER_ < 1e-3 || TWEEDIE_POWER_UPPER_ - power.p < 1e-3) {
-				Log::REWarning("The Tweedie power optimizer saturated near the configured boundary (%g, %g), p = %g and dp/dtheta = %g. The estimate may be boundary-sensitive. Inspect a 'tweedie_fixed_p' likelihood and, if appropriate, use 'poisson' (if p close to 1) or 'gamma' (if p close to 2) likelihoods ", TWEEDIE_POWER_LOWER_, TWEEDIE_POWER_UPPER_, power.p, power.dp_dtheta);
+			const double p = TransformTweediePowerFromQ(aux_pars_[TweediePowerIndex()], TWEEDIE_POWER_LOWER_, TWEEDIE_POWER_UPPER_).p;
+			const string_t fixed_p_likelihood = likelihood_type_ + "_fixed_p";
+			if (p - TWEEDIE_POWER_LOWER_ < TWEEDIE_POWER_BOUNDARY_TOL_) {
+				Log::REWarning("The estimated Tweedie power p = %g is close to the lower bound %g of the supported range (%g, %g), where the Tweedie distribution approaches a scaled Poisson distribution. For count data, consider likelihood = 'poisson', or compare fits with likelihood = '%s' ",
+					p, TWEEDIE_POWER_LOWER_, TWEEDIE_POWER_LOWER_, TWEEDIE_POWER_UPPER_, fixed_p_likelihood.c_str());
+				tweedie_boundary_warning_issued_ = true;
+			}
+			else if (TWEEDIE_POWER_UPPER_ - p < TWEEDIE_POWER_BOUNDARY_TOL_) {
+				// A varying dispersion phi corresponds to a varying gamma shape 1 / phi. For p close to 2, the probability of a zero,
+				//	exp(-mu^(2-p) / (phi (2-p))), hardly depends on mu, but it depends on the covariates through a varying dispersion
+				string_t gamma_likelihood = "gamma";
+				string_t hurdle_likelihood = "hurdle_gamma";
+				if (is_tweedie_varying_dispersion_) {
+					gamma_likelihood = "gamma_varying_shape";
+					hurdle_likelihood = "hurdle_regression_gamma_varying_shape";
+				}
+				Log::REWarning("The estimated Tweedie power p = %g is close to the upper bound %g of the supported range (%g, %g), where the Tweedie distribution approaches a gamma distribution. Consider likelihood = '%s' (or '%s' if y contains zeros), or compare fits with likelihood = '%s' ",
+					p, TWEEDIE_POWER_UPPER_, TWEEDIE_POWER_LOWER_, TWEEDIE_POWER_UPPER_, gamma_likelihood.c_str(), hurdle_likelihood.c_str(), fixed_p_likelihood.c_str());
 				tweedie_boundary_warning_issued_ = true;
 			}
 		}
@@ -1165,6 +1323,15 @@ namespace GPBoost {
 		}
 
 		/*!
+		* \brief Use the GPU for the computations that are implemented there, i.e., the conjugate gradient algorithms of
+		*		Vecchia-Laplace approximations with the "vadu" preconditioner and of grouped random effects. Without USE_CUDA_GP,
+		*		this has no effect
+		*/
+		void SetUseGPU(bool use_gpu) {
+			use_gpu_ = use_gpu;
+		}
+
+		/*!
 		* \brief Initialize mode vector_ (used in Laplace approximation for non-Gaussian data)
 		*/
 		void InitializeModeAvec() {
@@ -1206,6 +1373,7 @@ namespace GPBoost {
 				SigmaI_mode_ = SigmaI_mode_previous_value_;
 			}
 			na_or_inf_during_last_call_to_find_mode_ = na_or_inf_during_second_last_call_to_find_mode_;
+			failed_cholesky_mode_finding_message_.clear();// it belongs to the last call
 			// See the comment in 'RestoreModeState()': all quantities that depend on the mode are not
 			//	recalculated here, i.e., the mode is only used as starting value for the next call to a
 			//	mode finding algorithm, which recalculates all of them
@@ -1532,6 +1700,17 @@ namespace GPBoost {
 		}
 
 		/*!
+		* \brief True if the set 'igp' of fixed effects (location_par[i + igp * num_data_]) is the logarithm of a scale parameter:
+		*		the log-error variance of the heteroscedastic Gaussian likelihoods and the log(sigma) of
+		*		'zero_censored_power_transformed_normal_heteroscedastic'. The step length of the corresponding linear regression
+		*		coefficients is limited like the one of the covariance parameters, which are also optimized on the log-scale,
+		*		see 'MaximalLearningRateCoef' in re_model_template.h
+		*/
+		bool FixedEffectsSetIsLogScaleParameter(int igp) const {
+			return(igp == 1 && (IsGaussianHeteroscedastic() || IsZeroCensPowNormHetero()));
+		}
+
+		/*!
 		* \brief True for likelihoods whose extra, fixed-effects-only location parameter blocks need a SEPARATELY calculated
 		*		diagonal of (Sigma^-1 + W)^-1 for their gradient ('gaussian_heteroscedastic' and
 		*		'zero_censored_power_transformed_normal_heteroscedastic'). Used to force the calculation of that diagonal
@@ -1619,8 +1798,7 @@ namespace GPBoost {
 			}
 			likelihood_type_ = likelihood;
 			CacheLikelihoodTypeDerivedQuantities();
-			chol_fact_pattern_analyzed_ = false;
-			chol_fact_mode_jacobian_pattern_analyzed_ = false;
+			SetCholFactPatternAnalyzedFalse();
 			DetermineWhetherToCapChangeModeNewton();
 		}
 
@@ -1672,6 +1850,11 @@ namespace GPBoost {
 		void SetCholFactPatternAnalyzedFalse() {
 			chol_fact_pattern_analyzed_ = false;
 			chol_fact_mode_jacobian_pattern_analyzed_ = false;
+#ifdef USE_CUDSS
+			chol_fact_SigmaI_plus_ZtWZ_vecchia_gpu_.Release();
+			chol_fact_vecchia_on_gpu_only_ = false;
+			SigmaI_plus_W_vecchia_ = sp_mat_t();
+#endif
 		}
 
 		/*!
@@ -1807,6 +1990,554 @@ namespace GPBoost {
 			}
 				}
 			}
+		}
+
+		/*!
+		* \brief Cholesky factorization of Sigma^-1 + W in the mode finding of the Vecchia-Laplace approximation: on the GPU if
+		*		the GPU is used and GPBoost has been built with cuDSS, otherwise on the CPU in chol_fact_SigmaI_plus_ZtWZ_vecchia_.
+		*		A factor on the GPU serves the solves and the log-determinant of the mode finding; the calculations after the mode
+		*		finding factorize the matrix on the CPU when they need the factor, see 'CholFactSigmaIPlusWVecchiaOnCPU()'
+		* \return False if the matrix is not positive definite
+		*/
+		bool FactorizeSigmaIPlusWVecchia(const sp_mat_t& SigmaI_plus_W) {
+#ifdef USE_CUDSS
+			chol_fact_vecchia_on_gpu_only_ = FactorizeSigmaIPlusWVecchiaGPU(SigmaI_plus_W);
+			if (chol_fact_vecchia_on_gpu_only_) {
+				return true;
+			}
+#endif
+			return FactorizeSigmaIPlusWVecchiaCPU(SigmaI_plus_W);
+		}
+
+		/*! \brief Cholesky factorization of Sigma^-1 + W on the CPU in chol_fact_SigmaI_plus_ZtWZ_vecchia_ */
+		bool FactorizeSigmaIPlusWVecchiaCPU(const sp_mat_t& SigmaI_plus_W) {
+			if (!chol_fact_pattern_analyzed_) {
+				GPB_PHASE_TIMER("sparse_chol_analyze");
+				chol_fact_SigmaI_plus_ZtWZ_vecchia_.analyzePattern(SigmaI_plus_W);
+				chol_fact_pattern_analyzed_ = true;
+			}
+			GPB_PHASE_TIMER("sparse_chol_factorize");
+			chol_fact_SigmaI_plus_ZtWZ_vecchia_.factorize(SigmaI_plus_W);//This is the bottleneck for large data
+			return chol_fact_SigmaI_plus_ZtWZ_vecchia_.info() == Eigen::Success;
+		}
+
+		/*! \brief (Sigma^-1 + W)^-1 rhs with the factor of the last call of 'FactorizeSigmaIPlusWVecchia()' for SigmaI_plus_W */
+		vec_t SolveSigmaIPlusWVecchia([[maybe_unused]] const sp_mat_t& SigmaI_plus_W,
+			const vec_t& rhs) {
+#ifdef USE_CUDSS
+			if (chol_fact_vecchia_on_gpu_only_) {
+				GPUOperationAttempt attempt(GPUOperation::kSparseCholesky);
+				vec_t solution(rhs.size());
+				if (chol_fact_SigmaI_plus_ZtWZ_vecchia_gpu_.Solve(rhs.data(), solution.data())) {
+					attempt.Completed();
+					return solution;
+				}
+				FactorizeSigmaIPlusWVecchiaCPUAfterGPUFailure(SigmaI_plus_W);
+			}
+#endif
+			return chol_fact_SigmaI_plus_ZtWZ_vecchia_.solve(rhs);
+		}
+
+		/*!
+		* \brief Logarithm of the determinant of the Cholesky factor of the last call of 'FactorizeSigmaIPlusWVecchia()' for
+		*		SigmaI_plus_W, i.e., half the log-determinant of Sigma^-1 + W
+		*/
+		double LogDetCholFactSigmaIPlusWVecchia([[maybe_unused]] const sp_mat_t& SigmaI_plus_W) {
+#ifdef USE_CUDSS
+			if (chol_fact_vecchia_on_gpu_only_) {
+				GPUOperationAttempt attempt(GPUOperation::kSparseCholesky);
+				double log_det_L;
+				if (chol_fact_SigmaI_plus_ZtWZ_vecchia_gpu_.LogDeterminantL(log_det_L)) {
+					attempt.Completed();
+					return log_det_L;
+				}
+				FactorizeSigmaIPlusWVecchiaCPUAfterGPUFailure(SigmaI_plus_W);
+			}
+#endif
+			return LogDetCholFactor(chol_fact_SigmaI_plus_ZtWZ_vecchia_);
+		}
+
+		/*!
+		* \brief Factorizes Sigma^-1 + W of the last mode finding on the CPU if it has been factorized only on the GPU; called by
+		*		the calculations after the mode finding that use chol_fact_SigmaI_plus_ZtWZ_vecchia_
+		*/
+		void CholFactSigmaIPlusWVecchiaOnCPU() {
+#ifdef USE_CUDSS
+			if (chol_fact_vecchia_on_gpu_only_) {
+				FactorizeSigmaIPlusWVecchiaCPU(SigmaI_plus_W_vecchia_);
+				CheckCholeskyFactorization(chol_fact_SigmaI_plus_ZtWZ_vecchia_, "CholFactSigmaIPlusWVecchiaOnCPU");
+				chol_fact_vecchia_on_gpu_only_ = false;
+				SigmaI_plus_W_vecchia_ = sp_mat_t();
+			}
+#endif
+		}
+
+#ifdef USE_CUDSS
+		/*!
+		* \brief Cholesky factorization of Sigma^-1 + W on the GPU with cuDSS. The pattern is analyzed in the first call after
+		*		'SetCholFactPatternAnalyzedFalse()'
+		* \return False if the GPU is not used or fails, or if the matrix is not positive definite; the CPU then factorizes it
+		*/
+		bool FactorizeSigmaIPlusWVecchiaGPU(const sp_mat_t& SigmaI_plus_W) {
+			if (!use_gpu_ || chol_vecchia_gpu_failed_ || omp_in_parallel() || !SparseCholeskyDevice::Available()) {
+				return false;
+			}
+			GPUOperationAttempt attempt(GPUOperation::kSparseCholesky);
+			// The lower triangle in CSR format consists of the entries of each column of the symmetric matrix up to the diagonal
+			const int n = (int)SigmaI_plus_W.rows();
+			const int* outer = SigmaI_plus_W.outerIndexPtr();
+			const int* inner = SigmaI_plus_W.innerIndexPtr();
+			std::vector<int>& row_ptr = chol_vecchia_gpu_lower_row_ptr_;
+			if (!chol_fact_SigmaI_plus_ZtWZ_vecchia_gpu_.Analyzed()) {
+				GPB_PHASE_TIMER("gpu_sparse_chol_analyze");
+				row_ptr.assign(n + 1, 0);
+				for (int i = 0; i < n; ++i) {
+					const int* diagonal = std::lower_bound(inner + outer[i], inner + outer[i + 1], i);
+					CHECK(diagonal != inner + outer[i + 1] && *diagonal == i);
+					row_ptr[i + 1] = row_ptr[i] + (int)(diagonal - (inner + outer[i])) + 1;
+				}
+				std::vector<int> col_idx(row_ptr[n]);
+				for (int i = 0; i < n; ++i) {
+					std::copy(inner + outer[i], inner + outer[i] + (row_ptr[i + 1] - row_ptr[i]), col_idx.data() + row_ptr[i]);
+				}
+				if (!chol_fact_SigmaI_plus_ZtWZ_vecchia_gpu_.Analyze(n, row_ptr.data(), col_idx.data(), row_ptr[n])) {
+					DisableGPUCholFactVecchia();
+					return false;
+				}
+			}
+			std::vector<double> values(row_ptr[n]);
+			const double* all_values = SigmaI_plus_W.valuePtr();
+#pragma omp parallel for schedule(static)
+			for (int i = 0; i < n; ++i) {
+				std::copy(all_values + outer[i], all_values + outer[i] + (row_ptr[i + 1] - row_ptr[i]), values.data() + row_ptr[i]);
+			}
+			GPB_PHASE_TIMER("gpu_sparse_chol_factorize");
+			bool positive_definite;
+			if (!chol_fact_SigmaI_plus_ZtWZ_vecchia_gpu_.Factorize(values.data(), positive_definite)) {
+				DisableGPUCholFactVecchia();
+				return false;
+			}
+			attempt.Completed();
+			return positive_definite;
+		}
+
+		/*! \brief After a failure of the GPU, Sigma^-1 + W is factorized on the CPU, also in all later factorizations */
+		void DisableGPUCholFactVecchia() {
+			Log::REDebug("The sparse Cholesky factorization on the GPU has failed; it is computed on the CPU from now on");
+			chol_vecchia_gpu_failed_ = true;
+			chol_fact_vecchia_on_gpu_only_ = false;
+			chol_fact_SigmaI_plus_ZtWZ_vecchia_gpu_.Release();
+		}
+
+		/*! \brief Factorization of Sigma^-1 + W on the CPU when the factor on the GPU cannot be used */
+		void FactorizeSigmaIPlusWVecchiaCPUAfterGPUFailure(const sp_mat_t& SigmaI_plus_W) {
+			DisableGPUCholFactVecchia();
+			FactorizeSigmaIPlusWVecchiaCPU(SigmaI_plus_W);
+			CheckCholeskyFactorization(chol_fact_SigmaI_plus_ZtWZ_vecchia_, "FactorizeSigmaIPlusWVecchiaCPUAfterGPUFailure");
+		}
+#endif
+
+		/*!
+		* \brief Solve (Sigma^-1 + W) u = rhs as CGVecchiaLaplaceVec() with the operators B_rm_, B_t_D_inv_rm_, and D_inv_plus_W_B_rm_
+		*		and W = information_ll_ on the GPU, if the GPU is used and supports the preconditioner
+		* \return False if the system has not been solved on the GPU; it then has to be solved on the CPU
+		*/
+		bool TryCGVecchiaLaplaceVecGPU([[maybe_unused]] const vec_t& rhs,
+			[[maybe_unused]] vec_t& u,
+			[[maybe_unused]] bool& has_NA_or_Inf,
+			[[maybe_unused]] int cg_max_num_it,
+			[[maybe_unused]] bool initialize_to_zero,
+			[[maybe_unused]] double delta_conv,
+			[[maybe_unused]] const CGConvergenceParams& conv_params,
+			[[maybe_unused]] int& num_cg_steps,
+			[[maybe_unused]] bool& cg_converged) {
+#ifdef USE_CUDA_GP
+			if (use_gpu_ && cg_preconditioner_type_ == "vadu") {
+				return CGVecchiaLaplaceVecGPU(cg_device_, information_ll_, B_rm_, B_t_D_inv_rm_, vecchia_factors_version_,
+					D_inv_plus_W_B_rm_, vadu_preconditioner_version_, rhs, u, has_NA_or_Inf, cg_max_num_it, initialize_to_zero, delta_conv,
+					ZERO_RHS_CG_THRESHOLD, conv_params, &num_cg_steps, &cg_converged);
+			}
+#endif
+			return false;
+		}
+
+		/*!
+		* \brief Run CGTridiagVecchiaLaplace() for the probe vectors rand_vec_trace_P_ with the operators of TryCGVecchiaLaplaceVecGPU()
+		*		on the GPU, if the GPU is used and supports the preconditioner; the solutions are written to SigmaI_plus_W_inv_Z_
+		* \return False if the systems have not been solved on the GPU; they then have to be solved on the CPU
+		*/
+		bool TryCGTridiagVecchiaLaplaceGPU([[maybe_unused]] std::vector<vec_t>& Tdiags,
+			[[maybe_unused]] std::vector<vec_t>& Tsubdiags,
+			[[maybe_unused]] bool& has_NA_or_Inf,
+			[[maybe_unused]] data_size_t num_data,
+			[[maybe_unused]] int cg_max_num_it_tridiag,
+			[[maybe_unused]] int& num_cg_steps,
+			[[maybe_unused]] bool& cg_converged) {
+#ifdef USE_CUDA_GP
+			if (use_gpu_ && cg_preconditioner_type_ == "vadu") {
+				return CGTridiagVecchiaLaplaceGPU(cg_device_, information_ll_, B_rm_, B_t_D_inv_rm_, vecchia_factors_version_,
+					D_inv_plus_W_B_rm_, vadu_preconditioner_version_, rand_vec_trace_P_, Tdiags, Tsubdiags, SigmaI_plus_W_inv_Z_, has_NA_or_Inf,
+					num_data, num_rand_vec_trace_, cg_max_num_it_tridiag, cg_delta_conv_, cg_convergence_params_, &num_cg_steps, &cg_converged);
+			}
+#endif
+			return false;
+		}
+
+		/*!
+		* \brief C = X^T diag(d) A for the cross-covariance A of the "fitc" preconditioner of the VIF approximation (X = A if 'X' is
+		*		nullptr) on the GPU, if the GPU is used, with the copy of A that the conjugate gradient algorithms use
+		* \return False if C has not been computed on the GPU; it then has to be computed on the CPU
+		*/
+		bool TryFITCPreconditionerProductGPU([[maybe_unused]] const den_mat_t& cross_cov_preconditioner,
+			[[maybe_unused]] int64_t cross_cov_preconditioner_version,
+			[[maybe_unused]] const vec_t& d,
+			[[maybe_unused]] const den_mat_t* X,
+			[[maybe_unused]] den_mat_t& C) {
+#ifdef USE_CUDA_GP
+			if (use_gpu_ && cg_preconditioner_type_ == "fitc") {
+				return FITCProductGPU(cg_device_, cross_cov_preconditioner, cross_cov_preconditioner_version, d, X, C);
+			}
+#endif
+			return false;
+		}
+
+		/*!
+		* \brief Solve (Sigma + W^-1) u = rhs of the VIF approximation as CGVIFLaplace_Version_SigmaPlusWinvVec() with the "fitc"
+		*		preconditioner on the GPU, if the GPU is used. The operators are B_rm_, D_inv_B_rm_, and chol_ip_cross_cov, and the
+		*		preconditioner consists of diagonal_approx_inv_preconditioner_, cross_cov_preconditioner (with the version
+		*		'cross_cov_preconditioner_version', see RECompGP::SigmaVersion()), and chol_fact_woodbury_preconditioner_
+		* \return False if the system has not been solved on the GPU; it then has to be solved on the CPU
+		*/
+		bool TryCGVIFLaplaceSigmaPlusWinvVecGPU([[maybe_unused]] const vec_t& diag_W_inv,
+			[[maybe_unused]] const den_mat_t& chol_ip_cross_cov,
+			[[maybe_unused]] const den_mat_t* cross_cov_preconditioner,
+			[[maybe_unused]] int64_t cross_cov_preconditioner_version,
+			[[maybe_unused]] const vec_t& rhs,
+			[[maybe_unused]] vec_t& u,
+			[[maybe_unused]] bool& has_NA_or_Inf,
+			[[maybe_unused]] int cg_max_num_it,
+			[[maybe_unused]] bool initialize_to_zero) {
+#ifdef USE_CUDA_GP
+			if (use_gpu_ && cg_preconditioner_type_ == "fitc") {
+				return CGVIFLaplaceSigmaPlusWinvVecGPU(cg_device_, diag_W_inv, D_inv_B_rm_, B_rm_, chol_ip_cross_cov, vecchia_factors_version_,
+					chol_fact_woodbury_preconditioner_, *cross_cov_preconditioner, cross_cov_preconditioner_version,
+					diagonal_approx_inv_preconditioner_, fitc_preconditioner_version_,
+					rhs, u, has_NA_or_Inf, cg_max_num_it, initialize_to_zero, cg_delta_conv_, ZERO_RHS_CG_THRESHOLD, false, cg_convergence_params_);
+			}
+#endif
+			return false;
+		}
+
+		/*!
+		* \brief Number of systems of the VIF approximation that TryCGVIFLaplaceSigmaPlusWinvVecsGPU() ("fitc" preconditioner) or
+		*		TryCGFVIFLaplaceVecsGPU() ("vifdu" preconditioner or none) solve together on the GPU, as many as fit into its free
+		*		memory, or 0 if the GPU is not used for them
+		*/
+		int NumColumnsCGVIFLaplaceGPU() const {
+#ifdef USE_CUDA_GP
+			if (use_gpu_ && (cg_preconditioner_type_ == "fitc" || cg_preconditioner_type_ == "vifdu" || cg_preconditioner_type_ == "none")) {
+				return CGDevice::NumColumnsThatFit(dim_mode_);
+			}
+#endif
+			return 0;
+		}
+
+		/*!
+		* \brief Solve (Sigma + W^-1) u = rhs for the first 'num_columns' columns of 'rhs', each as CGVIFLaplace_Version_SigmaPlusWinvVec()
+		*		with the "fitc" preconditioner, a starting value of 0, and the given settings does, together on the GPU if it is used.
+		*		The operators are those of TryCGVIFLaplaceSigmaPlusWinvVecGPU()
+		* \param[out] solutions Solutions in the first 'num_columns' columns (dim_mode_ x at least num_columns)
+		* \param[out] has_NA_or_Inf True if NA or Inf has occurred in a system
+		* \return False if the systems have not been solved on the GPU; they then have to be solved on the CPU
+		*/
+		bool TryCGVIFLaplaceSigmaPlusWinvVecsGPU([[maybe_unused]] const vec_t& diag_W_inv,
+			[[maybe_unused]] const den_mat_t& chol_ip_cross_cov,
+			[[maybe_unused]] const den_mat_t* cross_cov_preconditioner,
+			[[maybe_unused]] int64_t cross_cov_preconditioner_version,
+			[[maybe_unused]] const den_mat_t& rhs,
+			[[maybe_unused]] int num_columns,
+			[[maybe_unused]] den_mat_t& solutions,
+			[[maybe_unused]] bool& has_NA_or_Inf,
+			[[maybe_unused]] double delta_conv,
+			[[maybe_unused]] bool run_in_parallel_do_not_report_non_convergence,
+			[[maybe_unused]] const CGConvergenceParams& convergence_params) {
+#ifdef USE_CUDA_GP
+			if (use_gpu_ && cg_preconditioner_type_ == "fitc") {
+				std::vector<bool> NA_or_Inf;
+				if (CGVIFLaplaceSigmaPlusWinvVecsGPU(cg_device_, diag_W_inv, D_inv_B_rm_, B_rm_, chol_ip_cross_cov, vecchia_factors_version_,
+					chol_fact_woodbury_preconditioner_, *cross_cov_preconditioner, cross_cov_preconditioner_version,
+					diagonal_approx_inv_preconditioner_, fitc_preconditioner_version_,
+					rhs, num_columns, solutions, NA_or_Inf, cg_max_num_it_, delta_conv, ZERO_RHS_CG_THRESHOLD,
+					run_in_parallel_do_not_report_non_convergence, convergence_params)) {
+					has_NA_or_Inf = std::find(NA_or_Inf.begin(), NA_or_Inf.end(), true) != NA_or_Inf.end();
+					return true;
+				}
+			}
+#endif
+			return false;
+		}
+
+		/*!
+		* \brief Run CGTridiagVIFLaplace_Version_SigmaPlusWinv() for the probe vectors rand_vec_trace_I_ with the operators of
+		*		TryCGVIFLaplaceSigmaPlusWinvVecGPU() on the GPU, if the GPU is used; the solutions are written to SigmaI_plus_W_inv_Z_
+		* \return False if the systems have not been solved on the GPU; they then have to be solved on the CPU
+		*/
+		bool TryCGTridiagVIFLaplaceSigmaPlusWinvGPU([[maybe_unused]] const vec_t& diag_W_inv,
+			[[maybe_unused]] const den_mat_t& chol_ip_cross_cov,
+			[[maybe_unused]] const den_mat_t* cross_cov_preconditioner,
+			[[maybe_unused]] int64_t cross_cov_preconditioner_version,
+			[[maybe_unused]] std::vector<vec_t>& Tdiags,
+			[[maybe_unused]] std::vector<vec_t>& Tsubdiags,
+			[[maybe_unused]] bool& has_NA_or_Inf,
+			[[maybe_unused]] data_size_t num_data,
+			[[maybe_unused]] int cg_max_num_it_tridiag) {
+#ifdef USE_CUDA_GP
+			if (use_gpu_ && cg_preconditioner_type_ == "fitc") {
+				return CGTridiagVIFLaplaceSigmaPlusWinvGPU(cg_device_, diag_W_inv, D_inv_B_rm_, B_rm_, chol_ip_cross_cov, vecchia_factors_version_,
+					chol_fact_woodbury_preconditioner_, *cross_cov_preconditioner, cross_cov_preconditioner_version,
+					diagonal_approx_inv_preconditioner_, fitc_preconditioner_version_,
+					rand_vec_trace_I_, Tdiags, Tsubdiags, SigmaI_plus_W_inv_Z_, has_NA_or_Inf, num_data, num_rand_vec_trace_,
+					cg_max_num_it_tridiag, cg_delta_conv_, cg_convergence_params_);
+			}
+#endif
+			return false;
+		}
+
+		/*!
+		* \brief Solve (Sigma^-1 + W) u = rhs of the VIF approximation as CGFVIFLaplaceVec() with the "vifdu" preconditioner or none
+		*		on the GPU, if the GPU is used. The operators are B_rm_, B_t_D_inv_rm_, D_inv_B_rm_, information_ll_, cross_cov, and
+		*		chol_fact_sigma_woodbury, and the "vifdu" preconditioner consists of W_D_inv_inv and
+		*		chol_fact_sigma_woodbury_woodbury. The other parameters are those of CGFVIFLaplaceVec()
+		* \return False if the system has not been solved on the GPU; it then has to be solved on the CPU
+		*/
+		bool TryCGFVIFLaplaceVecGPU([[maybe_unused]] const chol_den_mat_t& chol_fact_sigma_woodbury,
+			[[maybe_unused]] const den_mat_t* cross_cov,
+			[[maybe_unused]] const vec_t& W_D_inv_inv,
+			[[maybe_unused]] const chol_den_mat_t& chol_fact_sigma_woodbury_woodbury,
+			[[maybe_unused]] const vec_t& rhs,
+			[[maybe_unused]] vec_t& u,
+			[[maybe_unused]] bool& has_NA_or_Inf,
+			[[maybe_unused]] int cg_max_num_it,
+			[[maybe_unused]] bool initialize_to_zero,
+			[[maybe_unused]] double delta_conv,
+			[[maybe_unused]] bool run_in_parallel_do_not_report_non_convergence,
+			[[maybe_unused]] const CGConvergenceParams& convergence_params) {
+#ifdef USE_CUDA_GP
+			if (use_gpu_ && (cg_preconditioner_type_ == "vifdu" || cg_preconditioner_type_ == "none")) {
+				return CGFVIFLaplaceVecGPU(cg_device_, information_ll_, B_rm_, B_t_D_inv_rm_, D_inv_B_rm_, *cross_cov, chol_fact_sigma_woodbury,
+					vecchia_factors_version_, W_D_inv_inv, chol_fact_sigma_woodbury_woodbury, rhs, u, has_NA_or_Inf, cg_max_num_it,
+					initialize_to_zero, delta_conv, ZERO_RHS_CG_THRESHOLD, cg_preconditioner_type_, run_in_parallel_do_not_report_non_convergence,
+					convergence_params);
+			}
+#endif
+			return false;
+		}
+
+		/*!
+		* \brief Several systems (Sigma^-1 + W) u = rhs, each as TryCGFVIFLaplaceVecGPU() with a starting value of 0 and the given
+		*		settings solves it, together on the GPU if it is used
+		* \param[out] solutions Solutions in the first 'num_columns' columns (dim_mode_ x at least num_columns)
+		* \param[out] has_NA_or_Inf True if NA or Inf has occurred in a system
+		* \return False if the systems have not been solved on the GPU; they then have to be solved on the CPU
+		*/
+		bool TryCGFVIFLaplaceVecsGPU([[maybe_unused]] const chol_den_mat_t& chol_fact_sigma_woodbury,
+			[[maybe_unused]] const den_mat_t* cross_cov,
+			[[maybe_unused]] const vec_t& W_D_inv_inv,
+			[[maybe_unused]] const chol_den_mat_t& chol_fact_sigma_woodbury_woodbury,
+			[[maybe_unused]] const den_mat_t& rhs,
+			[[maybe_unused]] int num_columns,
+			[[maybe_unused]] den_mat_t& solutions,
+			[[maybe_unused]] bool& has_NA_or_Inf,
+			[[maybe_unused]] double delta_conv,
+			[[maybe_unused]] bool run_in_parallel_do_not_report_non_convergence,
+			[[maybe_unused]] const CGConvergenceParams& convergence_params) {
+#ifdef USE_CUDA_GP
+			if (use_gpu_ && (cg_preconditioner_type_ == "vifdu" || cg_preconditioner_type_ == "none")) {
+				std::vector<bool> NA_or_Inf;
+				if (CGFVIFLaplaceVecsGPU(cg_device_, information_ll_, B_rm_, B_t_D_inv_rm_, D_inv_B_rm_, *cross_cov, chol_fact_sigma_woodbury,
+					vecchia_factors_version_, W_D_inv_inv, chol_fact_sigma_woodbury_woodbury, rhs, num_columns, solutions, NA_or_Inf,
+					cg_max_num_it_, delta_conv, ZERO_RHS_CG_THRESHOLD, cg_preconditioner_type_, run_in_parallel_do_not_report_non_convergence,
+					convergence_params)) {
+					has_NA_or_Inf = std::find(NA_or_Inf.begin(), NA_or_Inf.end(), true) != NA_or_Inf.end();
+					return true;
+				}
+			}
+#endif
+			return false;
+		}
+
+		/*!
+		* \brief Run CGTridiagVIFLaplace() for the probe vectors rand_vec_trace_I_ with the operators of TryCGFVIFLaplaceVecGPU() on the
+		*		GPU, if the GPU is used; the solutions are written to SigmaI_plus_W_inv_Z_
+		* \return False if the systems have not been solved on the GPU; they then have to be solved on the CPU
+		*/
+		bool TryCGTridiagVIFLaplaceGPU([[maybe_unused]] const chol_den_mat_t& chol_fact_sigma_woodbury,
+			[[maybe_unused]] const den_mat_t* cross_cov,
+			[[maybe_unused]] const vec_t& W_D_inv_inv,
+			[[maybe_unused]] const chol_den_mat_t& chol_fact_sigma_woodbury_woodbury,
+			[[maybe_unused]] std::vector<vec_t>& Tdiags,
+			[[maybe_unused]] std::vector<vec_t>& Tsubdiags,
+			[[maybe_unused]] bool& has_NA_or_Inf,
+			[[maybe_unused]] data_size_t num_data,
+			[[maybe_unused]] int cg_max_num_it_tridiag) {
+#ifdef USE_CUDA_GP
+			if (use_gpu_ && (cg_preconditioner_type_ == "vifdu" || cg_preconditioner_type_ == "none")) {
+				return CGTridiagVIFLaplaceGPU(cg_device_, information_ll_, B_rm_, B_t_D_inv_rm_, D_inv_B_rm_, *cross_cov, chol_fact_sigma_woodbury,
+					vecchia_factors_version_, W_D_inv_inv, chol_fact_sigma_woodbury_woodbury, rand_vec_trace_I_, Tdiags, Tsubdiags,
+					SigmaI_plus_W_inv_Z_, has_NA_or_Inf, num_data, num_rand_vec_trace_, cg_max_num_it_tridiag, cg_delta_conv_,
+					cg_preconditioner_type_, cg_convergence_params_);
+			}
+#endif
+			return false;
+		}
+
+		/*!
+		* \brief The Gram matrix (D^-1 B C)^T diag(s^2) (D^-1 B C) of the Woodbury matrix of the "vifdu" preconditioner on the GPU,
+		*		if the GPU is used, from the operators of TryCGFVIFLaplaceVecGPU(), so that D^-1 B C is not uploaded
+		* \return False if the Gram matrix has not been calculated on the GPU; it then has to be calculated on the CPU
+		*/
+		bool TryVIFDUGramGPU([[maybe_unused]] const chol_den_mat_t& chol_fact_sigma_woodbury,
+			[[maybe_unused]] const den_mat_t* cross_cov,
+			[[maybe_unused]] const vec_t& s,
+			[[maybe_unused]] den_mat_t& gram) {
+#ifdef USE_CUDA_GP
+			if (use_gpu_ && cg_preconditioner_type_ == "vifdu") {
+				const vec_t D_inv_diag = D_inv_rm_.diagonal();
+				return VIFDUGramGPU(cg_device_, B_rm_, B_t_D_inv_rm_, D_inv_B_rm_, *cross_cov, chol_fact_sigma_woodbury,
+					vecchia_factors_version_, D_inv_diag, s, gram);
+			}
+#endif
+			return false;
+		}
+
+		/*!
+		* \brief The Woodbury matrix sigma_woodbury - (D^-1 B C)^T diag(W_D_inv_sqrt^2) (D^-1 B C) of the "vifdu" preconditioner and
+		*		its Cholesky factor, for the cross-covariance C, D^-1 B C in D_inv_B_cross_cov_, and W_D_inv_sqrt = (W + D^-1)^(-1/2)
+		*/
+		void CalcVIFDUWoodbury(const den_mat_t& sigma_woodbury,
+			const den_mat_t* cross_cov,
+			const chol_den_mat_t& chol_fact_sigma_woodbury,
+			const vec_t& W_D_inv_sqrt,
+			bool GPU_use,
+			den_mat_t& sigma_woodbury_woodbury,
+			chol_den_mat_t& chol_fact_sigma_woodbury_woodbury,
+			const char* caller) {
+			den_mat_t gram;
+			if (!TryVIFDUGramGPU(chol_fact_sigma_woodbury, cross_cov, W_D_inv_sqrt, gram)) {
+				const den_mat_t W_D_inv_sqrt_D_inv_B_cross_cov = W_D_inv_sqrt.asDiagonal() * D_inv_B_cross_cov_;
+				GPBoost::matmul_AtDA(W_D_inv_sqrt_D_inv_B_cross_cov, nullptr, gram, GPU_use);
+			}
+			sigma_woodbury_woodbury = sigma_woodbury - gram;
+			chol_fact_sigma_woodbury_woodbury.compute(sigma_woodbury_woodbury);
+			CheckCholeskyFactorization(chol_fact_sigma_woodbury_woodbury, caller);
+		}
+
+		/*!
+		* \brief Solve (Sigma^-1 + Z^T W Z) u = rhs as CGRandomEffectsVec() with the operators SigmaI_plus_ZtWZ_rm_ and its
+		*		preconditioner on the GPU, if the GPU is used
+		* \return False if the system has not been solved on the GPU; it then has to be solved on the CPU
+		*/
+		bool TryCGRandomEffectsVecGPU([[maybe_unused]] const vec_t& rhs,
+			[[maybe_unused]] vec_t& u,
+			[[maybe_unused]] bool& has_NA_or_Inf,
+			[[maybe_unused]] int cg_max_num_it,
+			[[maybe_unused]] double delta_conv,
+			[[maybe_unused]] bool initialize_to_zero,
+			[[maybe_unused]] bool run_in_parallel_do_not_report_non_convergence,
+			[[maybe_unused]] int& num_cg_steps,
+			[[maybe_unused]] const CGConvergenceParams& conv_params) {
+#ifdef USE_CUDA_GP
+			if (use_gpu_) {
+				return CGRandomEffectsVecGPU(cg_device_, SigmaI_plus_ZtWZ_rm_, re_system_version_, rhs, u, has_NA_or_Inf, cg_max_num_it,
+					delta_conv, initialize_to_zero, ZERO_RHS_CG_THRESHOLD, run_in_parallel_do_not_report_non_convergence,
+					cg_preconditioner_type_, L_SigmaI_plus_ZtWZ_rm_, P_SSOR_L_D_sqrt_inv_rm_, SigmaI_plus_ZtWZ_inv_diag_, num_cg_steps,
+					conv_params);
+			}
+#endif
+			return false;
+		}
+
+		/*!
+		* \brief Run CGTridiagRandomEffects() for the probe vectors rand_vec_trace_P_ with the operators of TryCGRandomEffectsVecGPU()
+		*		on the GPU, if the GPU is used; the solutions are written to SigmaI_plus_ZtWZ_inv_RV_
+		* \return False if the systems have not been solved on the GPU; they then have to be solved on the CPU
+		*/
+		bool TryCGTridiagRandomEffectsGPU([[maybe_unused]] std::vector<vec_t>& Tdiags,
+			[[maybe_unused]] std::vector<vec_t>& Tsubdiags,
+			[[maybe_unused]] bool& has_NA_or_Inf,
+			[[maybe_unused]] int cg_max_num_it_tridiag,
+			[[maybe_unused]] int& num_cg_steps) {
+#ifdef USE_CUDA_GP
+			if (use_gpu_) {
+				return CGTridiagRandomEffectsGPU(cg_device_, SigmaI_plus_ZtWZ_rm_, re_system_version_, rand_vec_trace_P_, Tdiags, Tsubdiags,
+					SigmaI_plus_ZtWZ_inv_RV_, has_NA_or_Inf, dim_mode_, num_rand_vec_trace_, cg_max_num_it_tridiag, cg_delta_conv_,
+					cg_preconditioner_type_, L_SigmaI_plus_ZtWZ_rm_, P_SSOR_L_D_sqrt_inv_rm_, SigmaI_plus_ZtWZ_inv_diag_, num_cg_steps,
+					cg_convergence_params_);
+			}
+#endif
+			return false;
+		}
+
+		/*!
+		* \brief Number of systems (Sigma^-1 + W) u = rhs that are solved together on the GPU by SolveVecchiaLaplacePredictionSystems(),
+		*		as many as fit into its free memory, or 0 if the GPU is not used for them
+		*/
+		int NumColumnsCGVecchiaLaplaceGPU() const {
+#ifdef USE_CUDA_GP
+			if (use_gpu_ && cg_preconditioner_type_ == "vadu") {
+				return CGDevice::NumColumnsThatFit(dim_mode_);
+			}
+#endif
+			return 0;
+		}
+
+		/*!
+		* \brief Solve (Sigma^-1 + W) u = rhs for the first 'num_columns' columns of 'rhs' with the settings of the predictions, as
+		*		Inv_SigmaI_plus_ZtWZ_Vecchia_iterative_given_PC() does for one column: together on the GPU if it is used,
+		*		otherwise (or if the GPU fails) in parallel on the CPU
+		* \param rhs Right-hand sides (dim_mode_ x at least num_columns)
+		* \param num_columns Number of systems
+		* \param[out] solutions Solutions in the first 'num_columns' columns (dim_mode_ x at least num_columns)
+		* \param re_comps_cross_cov_cluster_i As for Inv_SigmaI_plus_ZtWZ_Vecchia_iterative_given_PC()
+		* \param[in,out] try_gpu If false, the systems are solved on the CPU. Set to false if the GPU fails, so that the later
+		*		batches of a loop are solved on the CPU without trying the GPU again
+		* \return True if NA or Inf has occurred in a system
+		*/
+		bool SolveVecchiaLaplacePredictionSystems(const den_mat_t& rhs,
+			int num_columns,
+			den_mat_t& solutions,
+			const std::vector<std::shared_ptr<RECompGP<den_mat_t>>>& re_comps_cross_cov_cluster_i,
+			bool& try_gpu) {
+			if (try_gpu && use_gpu_ && cg_preconditioner_type_ == "vadu") {
+#ifdef USE_CUDA_GP
+				std::vector<bool> NA_or_Inf;
+				std::vector<bool> converged;
+				std::vector<int> num_cg_steps;
+				if (CGVecchiaLaplaceVecsGPU(cg_device_, information_ll_, B_rm_, B_t_D_inv_rm_, vecchia_factors_version_,
+					D_inv_plus_W_B_rm_, vadu_preconditioner_version_, rhs, num_columns, solutions, NA_or_Inf, cg_max_num_it_,
+					cg_delta_conv_pred_, ZERO_RHS_CG_THRESHOLD, cg_convergence_params_pred_, num_cg_steps, converged)) {
+					bool has_NA_or_Inf = false;
+					for (int k = 0; k < num_columns; ++k) {
+						RecordCGRun(num_cg_steps[k], converged[k], NA_or_Inf[k], false);
+						has_NA_or_Inf = has_NA_or_Inf || NA_or_Inf[k];
+					}
+					return has_NA_or_Inf;
+				}
+#endif
+				try_gpu = false;
+			}
+			bool has_NA_or_Inf = false;
+#pragma omp parallel for schedule(static) reduction(||:has_NA_or_Inf)
+			for (int k = 0; k < num_columns; ++k) {
+				const vec_t rhs_k = rhs.col(k);
+				vec_t solution(dim_mode_);
+				bool has_NA_or_Inf_k = false;
+				Inv_SigmaI_plus_ZtWZ_Vecchia_iterative_given_PC(cg_max_num_it_, re_comps_cross_cov_cluster_i, rhs_k, solution, true,
+					has_NA_or_Inf_k, /*for_prediction=*/true);
+				solutions.col(k) = solution;
+				has_NA_or_Inf = has_NA_or_Inf || has_NA_or_Inf_k;
+			}
+			return has_NA_or_Inf;
 		}
 
 		/*! \brief Reset the statistics of 'RecordCGRun()' */
@@ -1995,12 +2726,11 @@ namespace GPBoost {
 				}
 				if (IsZeroInflatedCount()) {
 					double sw = 0., avg_zero = 0.;
-#pragma omp parallel for schedule(static) reduction(+:sw, avg_zero)
-					for (data_size_t i = 0; i < num_data; ++i) {
+					ParallelSum(num_data, [&](data_size_t i, double& sw, double& avg_zero) {
 						const double w = has_weights_ ? weights_[i] : 1.0;
 						if (y_data[i] <= 0.) avg_zero += w;
 						sw += w;
-					}
+					}, sw, avg_zero);
 					avg_zero /= sw;
 					if (TwoNumbersAreEqual<double>(avg_zero, 1.)) {
 						Log::REFatal("Only 0's in the response variable 'y' but used likelihood = '%s' ", likelihood_type_.c_str());
@@ -2029,14 +2759,13 @@ namespace GPBoost {
 					}
 				}
 				double sw = 0., avg_zero = 0.;
-#pragma omp parallel for schedule(static) reduction(+:sw, avg_zero)
-				for (data_size_t i = 0; i < num_data; ++i) {
+				ParallelSum(num_data, [&](data_size_t i, double& sw, double& avg_zero) {
 					const double w = has_weights_ ? weights_[i] : 1.0;
 					if (y_data[i] <= 0.) {
 						avg_zero += w;
 					}
 					sw += w;
-				}
+				}, sw, avg_zero);
 				avg_zero /= sw;
 				if (GPBoost::IsZero<double>(avg_zero)) {
 					Log::REWarning("No 0's in the response variable 'y' but used likelihood = '%s ", likelihood_type_.c_str());
@@ -2060,8 +2789,7 @@ namespace GPBoost {
 					}
 				}
 				double sw = 0., avg_zero = 0., avg_one = 0.;
-#pragma omp parallel for schedule(static) reduction(+:sw, avg_zero, avg_one)
-				for (data_size_t i = 0; i < num_data; ++i) {
+				ParallelSum(num_data, [&](data_size_t i, double& sw, double& avg_zero, double& avg_one) {
 					const double w = has_weights_ ? weights_[i] : 1.0;
 					if (y_data[i] <= 0.) {
 						avg_zero += w;
@@ -2070,7 +2798,7 @@ namespace GPBoost {
 						avg_one += w;
 					}
 					sw += w;
-				}
+				}, sw, avg_zero, avg_one);
 				avg_zero /= sw;
 				avg_one /= sw;
 				if (TwoNumbersAreEqual<double>(avg_zero, 1.)) {
@@ -2129,12 +2857,11 @@ namespace GPBoost {
 		* \brief Should there be an intercept or not (might raise a warning)
 		* \param y_data Response variable data
 		* \param num_data Number of data points
-		* \param rand_eff_var Variance of random effects
-		* \param fixed_effects Additional fixed effects that are added to the linear predictor (= offset)
+		* \param fixed_effects Additional fixed effects that are added to the linear predictor (= offset) (can be nullptr)
+		* \param weights Weights of all data points (if nullptr, the weights of this object are used)
 		*/
 		bool ShouldHaveIntercept(const double* y_data,
 			const data_size_t num_data,
-			double rand_eff_var,
 			const double* fixed_effects,
 			const double* weights = nullptr) const;
 
@@ -2151,7 +2878,29 @@ namespace GPBoost {
 			const double* weights = nullptr);
 
 		/*!
-		* \brief Determine constants C_mu and C_sigma2 used for checking whether step sizes for linear regression coefficients are clearly too large
+		* \brief Limit initial values of additional likelihood parameters that come from an auxiliary model without the random
+		*		effects (see 'InitCoefAuxParsFromIidModel' in re_model.cpp). This model attributes the variability of the random
+		*		effects to the likelihood, and the sum of Gaussian random effects and heavy-tailed errors is closer to a normal
+		*		distribution than the errors. The degrees of freedom of a "t" likelihood of this model can thus be very large, and
+		*		there, the likelihood hardly depends on them and the optimization does not leave this region. Similarly, multiplicative
+		*		random effects add variance proportional to mu^2, so the power of a Tweedie likelihood of this model can be close to
+		*		its upper bound, where the likelihood hardly depends on the transformed power and the optimization does not leave this region
+		* \param[out] aux_pars Additional likelihood parameters (on the scale of 'aux_pars_')
+		*/
+		void LimitInitialAuxParsFromModelWithoutRandomEffects(double* aux_pars) const {
+			if (likelihood_type_ == "t" && estimate_df_t_) {
+				aux_pars[1] = std::min(aux_pars[1], MAX_INITIAL_DF_T_);
+			}
+			else if (IsTweedieEstimatedPower()) {
+				// The transformed power is (p - lower) / (upper - p), see 'TransformAuxPars'
+				const double max_transformed_power = (MAX_INITIAL_POWER_TWEEDIE_ - TWEEDIE_POWER_LOWER_) / (TWEEDIE_POWER_UPPER_ - MAX_INITIAL_POWER_TWEEDIE_);
+				aux_pars[TweediePowerIndex()] = std::min(aux_pars[TweediePowerIndex()], max_transformed_power);
+			}
+		}
+
+		/*!
+		* \brief Determine constants C_mu and C_sigma2 used for checking whether step sizes for linear regression coefficients are clearly too large.
+		*		They concern the first set of fixed effects, see 'FixedEffectsSetIsLogScaleParameter' for the other sets
 		* \param y_data Response variable data
 		* \param num_data Number of data points
 		* \param fixed_effects Additional fixed effects that are added to the linear predictor (= offset)
@@ -2164,6 +2913,43 @@ namespace GPBoost {
 			double& C_mu,
 			double& C_sigma2,
 			const double* weights = nullptr) const;
+
+		/*!
+		* \brief Weighted mean and variance of 'value(i)' over the data points i with 'include(i)'. The variance is calculated
+		*		from the deviations from the mean: E[x^2] - E[x]^2 cancels when the mean is large relative to the spread
+		* \param num_data Number of data points
+		* \param weights Weights (nullptr if there are none)
+		* \param value Function that returns the value of data point i
+		* \param include Function that returns true if data point i is included
+		* \param[out] mean Weighted mean
+		* \param[out] var Weighted variance
+		*/
+		template <typename F_value, typename F_include>
+		void WeightedMeanAndVariance(const data_size_t num_data,
+			const double* weights,
+			F_value value,
+			F_include include,
+			double& mean,
+			double& var) const {
+			double sum_w = 0., sum_w_x = 0.;
+			ParallelSum(num_data, [&](data_size_t i, double& sum_w, double& sum_w_x) {
+				if (include(i)) {
+					const double w = (weights == nullptr) ? 1. : weights[i];
+					sum_w += w;
+					sum_w_x += w * value(i);
+				}
+			}, sum_w, sum_w_x);
+			mean = sum_w_x / sum_w;
+			double sum_w_dev2 = 0.;
+			ParallelSum(num_data, [&](data_size_t i, double& sum_w_dev2) {
+				if (include(i)) {
+					const double w = (weights == nullptr) ? 1. : weights[i];
+					const double dev = value(i) - mean;
+					sum_w_dev2 += w * dev * dev;
+				}
+			}, sum_w_dev2);
+			var = sum_w_dev2 / sum_w;
+		}
 
 		/*!
 		* \brief Returns the number of additional parameters
@@ -2213,6 +2999,11 @@ namespace GPBoost {
 			return(aux_pars_have_been_set_);
 		}
 
+		/*! \brief Set whether the auxiliary parameters count as set, e.g., when default values that have been changed temporarily are restored */
+		void SetAuxParsHaveBeenSet(bool aux_pars_have_been_set) {
+			aux_pars_have_been_set_ = aux_pars_have_been_set;
+		}
+
 		/*!
 		* \brief Find the mode of the posterior of the latent random effects using Newton's method and calculate the approximative marginal log-likelihood..
 		*       Calculations are done using a numerically stable variant based on factorizing ("inverting") B = (Id + Wsqrt * Z*Sigma*Zt * Wsqrt).
@@ -2260,6 +3051,69 @@ namespace GPBoost {
 			const bool first_update,
 			bool calc_mll,
 			double& approx_marginal_ll);
+
+		/*!
+		* \brief If Z has few nonzero entries per observation (e.g., grouped random effects), determine the sparsity pattern
+		*		of Sigma^-1 + Z^T W Z and, for every entry, the contributions Z^T(k, i) W_i Z(i, l) of the observations i, so
+		*		that no sparse matrix product has to be calculated in every iteration of the mode finding. They are determined
+		*		again only if the sparsity pattern of Sigma^-1 or the matrix Z has changed
+		* \param SigmaI Inverse covariance matrix of the random effects
+		*/
+		void UpdatePatternSigmaIPlusZtWZ(const sp_mat_t& SigmaI);
+
+		/*!
+		* \brief Values of Sigma^-1 + Z^T W Z with W = 'information_ll_' from the contributions of
+		*		'UpdatePatternSigmaIPlusZtWZ()', in the order of the entries of 'SigmaI_plus_ZtWZ_pattern_' or, if 'row_major',
+		*		of its row-major storage. The contributions are summed in the order of the observations, as in the sparse
+		*		matrix product, which gives the same result
+		* \param SigmaI Inverse covariance matrix of the random effects
+		* \param row_major If true, the values are in the order of the row-major storage
+		* \param[out] values Values of Sigma^-1 + Z^T W Z (as many as 'SigmaI_plus_ZtWZ_pattern_' has nonzero entries)
+		*/
+		void SumContributionsSigmaIPlusZtWZ(const sp_mat_t& SigmaI,
+			bool row_major,
+			double* values);
+
+		/*!
+		* \brief Calculate Sigma^-1 + Z^T W Z with W = 'information_ll_'
+		* \param SigmaI Inverse covariance matrix of the random effects
+		* \param[out] SigmaI_plus_ZtWZ Sigma^-1 + Z^T W Z
+		*/
+		void CalcSigmaIPlusZtWZ(const sp_mat_t& SigmaI,
+			sp_mat_t& SigmaI_plus_ZtWZ);
+
+		/*!
+		* \brief Calculate Sigma^-1 + Z^T W Z with W = 'information_ll_' in 'SigmaI_plus_ZtWZ_rm_'. With the contributions of
+		*		'UpdatePatternSigmaIPlusZtWZ()', only its values are calculated, and its sparsity pattern is kept
+		* \param SigmaI Inverse covariance matrix of the random effects
+		*/
+		void CalcSigmaIPlusZtWZRowMajor(const sp_mat_t& SigmaI);
+
+		/*! \brief 'SigmaI_plus_ZtWZ_rm_' with the sparsity pattern of 'SigmaI_plus_ZtWZ_pattern_', if that has changed */
+		void UpdateRowMajorPatternSigmaIPlusZtWZ();
+
+		/*!
+		* \brief Calculate the SSOR preconditioner P = L D^-1 L^T of 'SigmaI_plus_ZtWZ_rm_', with L its lower triangle and D its
+		*		diagonal: 'P_SSOR_D_inv_' = D^-1 and 'P_SSOR_L_D_sqrt_inv_rm_' = L D^(-1/2). The sparsity pattern of the latter
+		*		is kept as long as that of 'SigmaI_plus_ZtWZ_rm_' does not change
+		*/
+		void CalcSSORPreconditionerSigmaIPlusZtWZ();
+
+		/*!
+		* \brief The sparsity pattern of 'P_SSOR_L_D_sqrt_inv_rm_' (the lower triangle of 'SigmaI_plus_ZtWZ_rm_') and the positions
+		*		'P_SSOR_diag_pos_' of the diagonal in the rows of 'SigmaI_plus_ZtWZ_rm_', if the pattern of the latter has changed
+		*/
+		void UpdatePatternSSORPreconditioner();
+
+		/*!
+		* \brief Calculate Sigma^-1 + Z^T W Z in 'SigmaI_plus_ZtWZ_rm_' and its 'ssor' preconditioner on the GPU, with the values
+		*		of 'CalcSigmaIPlusZtWZRowMajor()' and 'CalcSSORPreconditionerSigmaIPlusZtWZ()'. The GPU keeps them for its conjugate
+		*		gradient algorithms with the version 're_system_version_', and they are copied to the host
+		* \param SigmaI Inverse covariance matrix of the random effects
+		* \return False if they have not been calculated on the GPU (no GPU, another preconditioner, no contributions of
+		*		'UpdatePatternSigmaIPlusZtWZ()', or a failure); they then have to be calculated on the CPU
+		*/
+		bool CalcSigmaIPlusZtWZAndSSORPreconditionerGPU(const sp_mat_t& SigmaI);
 
 		/*!
 		* \brief Find the mode of the posterior of the latent random effects using Newton's method and calculate the approximative marginal log-likelihood.
@@ -2911,6 +3765,8 @@ namespace GPBoost {
 		* \param sample_posterior If true, posterior samples are generated
 		* \param num_post_samples Number of posterior samples
 		* \param post_samples_id Sample from posterior without the mean, the mean is added at then end
+		* \param base_seed Random number generator seed for the posterior samples
+		* \param run_id Counter for seeding, increased by one if posterior samples are drawn
 		* \param pred_mean[out] Predictive mean
 		* \param pred_cov[out] Predictive covariance matrix
 		* \param pred_var[out] Predictive variances
@@ -2943,6 +3799,8 @@ namespace GPBoost {
 			bool sample_posterior,
 			int num_post_samples,
 			den_mat_t& post_samples_id,
+			int base_seed,
+			uint64_t& run_id,
 			vec_t& pred_mean,
 			den_mat_t& pred_cov,
 			vec_t& pred_var,
@@ -2969,6 +3827,8 @@ namespace GPBoost {
 		* \param sample_posterior If true, posterior samples are generated
 		* \param num_post_samples Number of posterior samples
 		* \param post_samples_id Sample from posterior without the mean, the mean is added at then end
+		* \param base_seed Random number generator seed for the posterior samples
+		* \param run_id Counter for seeding, increased by one if posterior samples are drawn
 		* \param pred_mean[out] Predictive mean
 		* \param pred_cov[out] Predictive covariance matrix
 		* \param pred_var[out] Predictive variances
@@ -2989,6 +3849,8 @@ namespace GPBoost {
 			bool sample_posterior,
 			int num_post_samples,
 			den_mat_t& post_samples_id,
+			int base_seed,
+			uint64_t& run_id,
 			vec_t& pred_mean,
 			den_mat_t& pred_cov,
 			vec_t& pred_var,
@@ -3183,17 +4045,14 @@ namespace GPBoost {
 		/*!
 		* \brief Calculate test negative log-likelihood using adaptive GH quadrature
 		* \param y_test Test response variable
-		* \param pred_mean Predictive mean of latent random effects
-		* \param pred_var Predictive variances of latent random effects
+		* \param pred_mean Predictive means of the location parameter blocks (num_data x num_sets_fixed_effects_, column-major)
+		* \param pred_var Predictive variances of the location parameter blocks (num_data x num_sets_fixed_effects_, column-major)
 		* \param num_data Number of data points
-		* \param extra_location_par Values of the additional fixed-effects-only location parameter blocks at the test points
-		*		(num_data x (num_sets_fixed_effects_ - 1), column-major; only for likelihoods with such blocks, see 'SupportsTestLogLikExtraBlocks')
 		*/
 		inline double TestNegLogLikelihoodAdaptiveGHQuadrature(const label_t* y_test,
 			const double* pred_mean,
 			const double* pred_var,
-			const data_size_t num_data,
-			const double* extra_location_par = nullptr) const;
+			const data_size_t num_data) const;
 
 		/*!
 		* \brief Find the mode of the integrand p(y | x) * N(x; pred_mean, pred_var) of the adaptive GH quadrature, starting from the
@@ -3233,14 +4092,104 @@ namespace GPBoost {
 			bool& evaluation_failure) const;
 
 		/*!
+		* \brief Logarithm of the integral of p(y | x) * N(x; pred_mean, pred_var) over x using adaptive GH quadrature with nodes
+		*		around the mode of the integrand, or log p(y | pred_mean) if pred_var is zero
+		* \param log_dens Log-density log p(y | x) as a function of x
+		* \param first_deriv Its first derivative wrt x
+		* \param information Its negative second derivative wrt x
+		* \param pred_mean Predictive mean
+		* \param pred_var Predictive variance
+		* \param[out] evaluation_failure True if the log-density is NaN or +inf at a node (a numerical failure)
+		*/
+		template <typename LogDens, typename FirstDeriv, typename Information>
+		inline double LogPredictiveDensityAdaptiveGHQuadrature(LogDens log_dens,
+			FirstDeriv first_deriv,
+			Information information,
+			double pred_mean,
+			double pred_var,
+			bool& evaluation_failure) const;
+
+		/*!
 		* \brief Calculate the test negative log-likelihood using adaptive GH quadrature for likelihoods with additional
 		*		fixed-effects-only location parameter blocks, see 'TestNegLogLikelihoodAdaptiveGHQuadrature'
 		*/
 		inline double TestNegLogLikelihoodAdaptiveGHQuadratureExtraBlocks(const label_t* y_test,
 			const double* pred_mean,
 			const double* pred_var,
-			const data_size_t num_data,
-			const double* extra_location_par) const;
+			const data_size_t num_data) const;
+
+		/*!
+		* \brief Calculate the test negative log-likelihood for 'gaussian_heteroscedastic_fixed_and_random', see
+		*		'TestNegLogLikelihoodAdaptiveGHQuadrature'. The mean f and the log-variance g are independent under the
+		*		(Fisher-)Laplace approximation. The integral over f is N(y; mean of f, variance of f + exp(g)), and the one over g
+		*		is calculated in 'LogPredictiveDensityGaussianHeteroscedastic'
+		*/
+		inline double TestNegLogLikelihoodGaussianHeteroscedasticFixedAndRandom(const label_t* y_test,
+			const double* pred_mean,
+			const double* pred_var,
+			const data_size_t num_data) const;
+
+		/*!
+		* \brief Logarithm of the integral of N(y; mean of f, var_mean + exp(g)) * N(g; mean_g, var_g) over the log-variance g, using
+		*		adaptive GH quadrature if the log integrand is concave where the integrand is not negligible, and adaptive
+		*		Gauss-Kronrod quadrature otherwise (e.g., if the integrand has two modes)
+		* \param resid2 Squared difference between y and the predictive mean of f
+		* \param var_mean Predictive variance of f
+		* \param mean_g Predictive mean of g
+		* \param var_g Predictive variance of g
+		* \param[out] evaluation_failure True if the integrand is NaN or +inf at a node (a numerical failure)
+		*/
+		inline double LogPredictiveDensityGaussianHeteroscedastic(double resid2,
+			double var_mean,
+			double mean_g,
+			double var_g,
+			bool& evaluation_failure) const;
+
+		/*!
+		* \brief Find the modes of the log integrand of 'LogPredictiveDensityGaussianHeteroscedastic' as a function of g and the
+		*		boundaries of the interval where it is convex, if it is not concave
+		* \param resid2 Squared difference between y and the predictive mean of f
+		* \param var_mean Predictive variance of f
+		* \param mean_g Predictive mean of g
+		* \param var_g Predictive variance of g (positive)
+		* \param first_deriv First derivative of log N(y; mean of f, var_mean + exp(g)) wrt g
+		* \param[out] modes The one or two modes (in increasing order)
+		* \param[out] points The boundaries of the interval where the log integrand is convex, followed by the minimum between the
+		*		modes if there are two
+		* \return False if the log integrand is concave or its derivative is not finite (then, the outputs are not used)
+		*/
+		template <typename FirstDeriv>
+		inline bool FindCriticalPointsIntegrandGaussianHeteroscedastic(double resid2,
+			double var_mean,
+			double mean_g,
+			double var_g,
+			FirstDeriv first_deriv,
+			std::vector<double>& modes,
+			std::vector<double>& points) const;
+
+		/*!
+		* \brief Logarithm of the integral of exp(log_integrand(x)) over [breakpoints.front(), breakpoints.back()] using adaptive
+		*		Gauss-Kronrod (7-15) quadrature: starting with the intervals between the breakpoints, the interval with the largest
+		*		error estimate is bisected until the sum of the error estimates is at most 1e-10 times the integral
+		* \param log_integrand Logarithm of the integrand
+		* \param breakpoints Sorted breakpoints (e.g., the modes of the integrand)
+		* \param log_scale Logarithm of a value of the order of the largest value of the integrand (e.g., at the largest mode)
+		* \param[out] evaluation_failure True if log_integrand is NaN or +inf at a node (a numerical failure)
+		* \return Logarithm of the integral (NaN if evaluation_failure)
+		*/
+		template <typename LogIntegrand>
+		inline double LogIntegralAdaptiveGaussKronrod(LogIntegrand log_integrand,
+			const std::vector<double>& breakpoints,
+			double log_scale,
+			bool& evaluation_failure) const;
+
+		/*!
+		* \brief Root of a function on [lower, upper] using bisection, where the function has different signs at lower and upper
+		*/
+		template <typename Function>
+		static double RootBisection(Function function,
+			double lower,
+			double upper);
 
 		static string_t ParseLikelihoodAlias(const string_t& likelihood) {
 			if (likelihood == string_t("binary_probit")) {
@@ -3525,11 +4474,10 @@ namespace GPBoost {
 		template <class Kernel>
 		double SumOverSamplesWeighted(Kernel kernel) const {
 			double sum_kernel = 0.;
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:sum_kernel)
-			for (data_size_t i = 0; i < num_data_; ++i) {
+			ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& sum_kernel) {
 				const double w = has_weights_ ? weights_[i] : 1.0;
 				sum_kernel += w * kernel(i);
-			}
+			}, sum_kernel);
 			return sum_kernel;
 		}//end SumOverSamplesWeighted
 
@@ -3651,10 +4599,10 @@ namespace GPBoost {
 			}
 			else if (IsTweedieVaryingDispersion()) {
 				const double p = GetTweediePower();
-				double ll = EvaluateTweedieLocationQuantity(TweedieLocationQuantity::kCanonical, y, loc_eta, extra[0], p);
+				double ll = EvaluateTweedieDevianceTerm(y, loc_eta, extra[0], p, false).value;
 				if (incl_norm_const) {
 					thread_local TweedieSpecialFunctionCache cache;
-					const auto res = EvaluateTweedieLogNormalizer(y, extra[0], p, 0., 0., TweedieDerivativeOrder::kValue, false, 1000000, &cache);
+					const auto res = EvaluateTweedieLogNormalizer(y, extra[0], p, 0., TweedieDerivativeOrder::kValue, false, 1000000, &cache);
 					ll = res.converged ? ll + res.log_a : std::numeric_limits<double>::quiet_NaN();
 				}
 				return ll;
@@ -3716,104 +4664,94 @@ namespace GPBoost {
 			if (!aux_normalizing_constant_has_been_calculated_) {
 				if (likelihood_type_ == "gamma") {
 					double log_aux_normalizing_constant = 0.;
-#pragma omp parallel for schedule(static) reduction(+:log_aux_normalizing_constant)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& log_aux_normalizing_constant) {
 						const double w = has_weights_ ? weights_[i] : 1.0;
 						log_aux_normalizing_constant += w * AuxQuantLogNormalizingConstantGammaOneSample(y_data[i]);
-					}
+					}, log_aux_normalizing_constant);
 					aux_log_normalizing_constant_ = log_aux_normalizing_constant;
 				}
 				else if (likelihood_type_ == "negative_binomial") {
 					double log_aux_normalizing_constant = 0.;
-#pragma omp parallel for schedule(static) reduction(+:log_aux_normalizing_constant)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& log_aux_normalizing_constant) {
 						const double w = has_weights_ ? weights_[i] : 1.0;
 						log_aux_normalizing_constant += w * AuxQuantLogNormalizingConstantNegBinOneSample(y_data_int[i]);
-					}
+					}, log_aux_normalizing_constant);
 					aux_log_normalizing_constant_ = log_aux_normalizing_constant;
 				}
 				else if (likelihood_type_ == "negative_binomial_1") {
 					double log_aux_normalizing_constant = 0.;
-#pragma omp parallel for schedule(static) reduction(+:log_aux_normalizing_constant)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& log_aux_normalizing_constant) {
 						const double w = has_weights_ ? weights_[i] : 1.0;
 						log_aux_normalizing_constant += w * AuxQuantLogNormalizingConstantNegBin1OneSample(y_data_int[i]);
-					}
+					}, log_aux_normalizing_constant);
 					aux_log_normalizing_constant_ = log_aux_normalizing_constant;
 				}
 				else if (IsZeroInflatedCount()) {
 					double log_aux_normalizing_constant = 0.;// -sum_i w_i * log(y_i!) (count-component factorial term)
-#pragma omp parallel for schedule(static) reduction(+:log_aux_normalizing_constant)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& log_aux_normalizing_constant) {
 						const double w = has_weights_ ? weights_[i] : 1.0;
 						log_aux_normalizing_constant += w * (-std::lgamma((double)y_data_int[i] + 1.));
-					}
+					}, log_aux_normalizing_constant);
 					aux_log_normalizing_constant_ = log_aux_normalizing_constant;
 				}
 				else if (likelihood_type_ == "binomial_probit" || likelihood_type_ == "binomial_logit" || likelihood_type_ == "beta_binomial") {
 					CHECK(has_weights_);
 					double log_aux_normalizing_constant = 0.;
-#pragma omp parallel for schedule(static) reduction(+:log_aux_normalizing_constant)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& log_aux_normalizing_constant) {
 						const double w = weights_[i];// w = n = y
 						const double k = w * y_data[i];// y = k / n
 						log_aux_normalizing_constant += std::lgamma(w + 1.) - std::lgamma(k + 1.) - std::lgamma(w - k + 1.);
-					}
+					}, log_aux_normalizing_constant);
 					aux_log_normalizing_constant_ = log_aux_normalizing_constant;
 				}
 				else if (likelihood_type_ == "lognormal") {
 					double log_aux_normalizing_constant = 0.;
-#pragma omp parallel for schedule(static) reduction(+:log_aux_normalizing_constant)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& log_aux_normalizing_constant) {
 						const double w = has_weights_ ? weights_[i] : 1.0;
 						log_aux_normalizing_constant -= w * std::log(y_data[i]);
-					}
+					}, log_aux_normalizing_constant);
 					aux_log_normalizing_constant_ = log_aux_normalizing_constant;
 				}
 				else if (likelihood_type_ == "hurdle_lognormal") {
 					double log_aux_normalizing_constant = 0.;// -sum_{y>0} w * log(y)
-#pragma omp parallel for schedule(static) reduction(+:log_aux_normalizing_constant)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& log_aux_normalizing_constant) {
 						if (y_data[i] > 0.) {
 							const double w = has_weights_ ? weights_[i] : 1.0;
 							log_aux_normalizing_constant -= w * std::log(y_data[i]);
 						}
-					}
+					}, log_aux_normalizing_constant);
 					aux_log_normalizing_constant_ = log_aux_normalizing_constant;
 				}
 				else if (likelihood_type_ == "hurdle_gamma") {
 					double log_aux_normalizing_constant = 0.0;
-#pragma omp parallel for schedule(static) reduction(+:log_aux_normalizing_constant)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& log_aux_normalizing_constant) {
 						if (y_data[i] > 0.0) {
 							const double w = has_weights_ ? weights_[i] : 1.0;
 							log_aux_normalizing_constant += w * std::log(y_data[i]);
 						}
-					}
+					}, log_aux_normalizing_constant);
 					aux_log_normalizing_constant_ = log_aux_normalizing_constant;
 				}
 				else if (IsZeroCensPowNorm()) {
 					double s_logy_pos = 0.0;
-#pragma omp parallel for schedule(static) reduction(+:s_logy_pos)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& s_logy_pos) {
 						const double yi = y_data[i];
 						if (yi > 0.0) {
 							const double w = has_weights_ ? weights_[i] : 1.0;
 							s_logy_pos += w * std::log(yi);
 						}
-					}
+					}, s_logy_pos);
 					aux_log_normalizing_constant_ = s_logy_pos;
 				}
 				else if (likelihood_type_ == "zoctn") {
 					double log_aux_normalizing_constant = 0.0;
-#pragma omp parallel for schedule(static) reduction(+:log_aux_normalizing_constant)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& log_aux_normalizing_constant) {
 						const double yi = y_data[i];
 						if (yi > 0.0 && yi < 1.0) {
 							const double w = has_weights_ ? weights_[i] : 1.0;
 							log_aux_normalizing_constant += w * (-std::log(yi) - std::log1p(-yi));
 						}
-					}
+					}, log_aux_normalizing_constant);
 					aux_log_normalizing_constant_ = log_aux_normalizing_constant;
 				}
 				else if (IsHurdleRegression()) {
@@ -3821,10 +4759,9 @@ namespace GPBoost {
 					double c = 0.;
 					if (base == "hurdle_gamma" || base == "hurdle_lognormal") {
 						const double sgn = (base == "hurdle_gamma") ? 1. : -1.;// +log(y) for gamma, -log(y) for lognormal (over positive observations)
-#pragma omp parallel for schedule(static) reduction(+:c)
-						for (data_size_t i = 0; i < num_data_; ++i) {
+						ParallelSum(num_data_, [&](data_size_t i, double& c) {
 							if (y_data[i] > 0.) { const double w = has_weights_ ? weights_[i] : 1.0; c += sgn * w * std::log(y_data[i]); }
-						}
+						}, c);
 					}
 					aux_log_normalizing_constant_ = c;// 0 for EGPD bases (EvaluateEGPD returns the complete density)
 				}
@@ -3872,8 +4809,9 @@ namespace GPBoost {
 					const string_t base = HurdleRegressionBaseType();
 					if (base == "hurdle_gamma" || base == "hurdle_lognormal") {
 						double w_pos = 0.;
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:w_pos)
-						for (data_size_t i = 0; i < num_data_; ++i) { if (y_data[i] > 0.) w_pos += has_weights_ ? weights_[i] : 1.0; }
+						ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& w_pos) {
+							if (y_data[i] > 0.) w_pos += has_weights_ ? weights_[i] : 1.0;
+						}, w_pos);
 						if (base == "hurdle_gamma") log_normalizing_constant_ = w_pos * (aux_pars_[0] * std::log(aux_pars_[0]) - std::lgamma(aux_pars_[0])) + (aux_pars_[0] - 1.) * aux_log_normalizing_constant_;
 						else log_normalizing_constant_ = w_pos * (-M_LOGSQRT2PI - 0.5 * std::log(aux_pars_[0])) + aux_log_normalizing_constant_;
 					}
@@ -3887,11 +4825,10 @@ namespace GPBoost {
 						const double p0 = aux_pars_original_[0];
 						const double log_q = std::log1p(-p0), log_p0 = std::log(p0);
 						double w_pos = 0., w_zero = 0.;
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:w_pos, w_zero)
-						for (data_size_t i = 0; i < num_data_; ++i) {
+						ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& w_pos, double& w_zero) {
 							const double w = has_weights_ ? weights_[i] : 1.0;
 							if (y_data[i] > 0.) w_pos += w; else w_zero += w;
-						}
+						}, w_pos, w_zero);
 						log_normalizing_constant_ = w_zero * log_p0 + w_pos * log_q;
 					}
 					else log_normalizing_constant_ = 0.;
@@ -3901,11 +4838,10 @@ namespace GPBoost {
 					const double p0 = aux_pars_original_[num_aux_pars_ - 1];
 					const double log_q = std::log1p(-p0), log_p0 = std::log(p0);
 					double w_pos = 0., w_zero = 0.;
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:w_pos, w_zero)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& w_pos, double& w_zero) {
 						const double w = has_weights_ ? weights_[i] : 1.0;
 						if (y_data[i] > 0.) w_pos += w; else w_zero += w;
-					}
+					}, w_pos, w_zero);
 					log_normalizing_constant_ = w_zero * log_p0 + w_pos * log_q;
 				}
 				else if (likelihood_type_ == "poisson") {
@@ -3930,10 +4866,9 @@ namespace GPBoost {
 					bool evaluation_failure = false;
 					data_size_t fail_index = 0;
 					// Each thread uses its own persistent special-function cache (thread_local => reused across calls, e.g. when only phi changes).
-#pragma omp parallel for schedule(static) reduction(+:sum_a,sum_rho,sum_theta) if (num_data_ >= 128)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& sum_a, double& sum_rho, double& sum_theta) {
 						const double w = has_weights_ ? weights_[i] : 1.;
-						if (w == 0.) continue;
+						if (w == 0.) return;
 						thread_local TweedieSpecialFunctionCache cache;
 						const auto res = EvaluateTweedieNormalizerOneObs(y_data[i], i, log_phi, p, transform, TweedieDerivativeOrder::kFirst, &cache);
 						if (!res.converged || !std::isfinite(res.log_a) || !std::isfinite(res.d_rho) || !std::isfinite(res.d_theta)) {
@@ -3948,7 +4883,7 @@ namespace GPBoost {
 							sum_rho += w * res.d_rho;
 							sum_theta += w * res.d_theta;
 						}
-					}
+					}, sum_a, sum_rho, sum_theta);
 					if (evaluation_failure) {
 						Log::REDebug("The Tweedie density could not be evaluated for y = %g, phi = %g, p = %g ", y_data[fail_index], phi, p);
 						sum_a = sum_rho = sum_theta = std::numeric_limits<double>::quiet_NaN();
@@ -3971,11 +4906,10 @@ namespace GPBoost {
 					// the y=0 mixture log D = log(pi + q*f0) is location-dependent and handled in the per-sample log-likelihood.
 					const double log_q = std::log1p(-aux_pars_original_[0]);
 					double w_pos = 0.;
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:w_pos)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& w_pos) {
 						const double w = has_weights_ ? weights_[i] : 1.0;
 						if (y_data_int[i] > 0) w_pos += w;
-					}
+					}, w_pos);
 					log_normalizing_constant_ = w_pos * log_q + aux_log_normalizing_constant_;
 				}
 				else if (IsZeroInflatedCountRegression()) {
@@ -3985,10 +4919,9 @@ namespace GPBoost {
 						const double kappa = aux_pars_[0];
 						const double kappa_term = kappa * std::log(kappa) - std::lgamma(kappa);
 						double c = 0.;
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:c)
-						for (data_size_t i = 0; i < num_data_; ++i) {
+						ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& c) {
 							if (y_data_int[i] > 0) { const double w = has_weights_ ? weights_[i] : 1.0; c += w * (std::lgamma((double)y_data_int[i] + kappa) - std::lgamma((double)y_data_int[i] + 1.) + kappa_term); }
-						}
+						}, c);
 						log_normalizing_constant_ = c;
 					}
 					else if (base == "zero_inflated_negative_binomial_1") {
@@ -4005,24 +4938,22 @@ namespace GPBoost {
 					const double log_q = std::log1p(-aux_pars_original_[1]);
 					const double kappa_term = kappa * std::log(kappa) - std::lgamma(kappa);
 					double c = 0.;
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:c)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& c) {
 						if (y_data_int[i] > 0) {
 							const double w = has_weights_ ? weights_[i] : 1.0;
 							c += w * (std::lgamma((double)y_data_int[i] + kappa) - std::lgamma((double)y_data_int[i] + 1.) + kappa_term + log_q);
 						}
-					}
+					}, c);
 					log_normalizing_constant_ = c;
 				}
 				else if (likelihood_type_ == "zero_inflated_negative_binomial_1") {
 					// NB1 one-sample normalizer at y=0 equals 0, so the base sum over all data equals the sum over y>0. Add w_pos*log(q).
 					const double log_q = std::log1p(-aux_pars_original_[1]);
 					double w_pos = 0.;
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:w_pos)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& w_pos) {
 						const double w = has_weights_ ? weights_[i] : 1.0;
 						if (y_data_int[i] > 0) w_pos += w;
-					}
+					}, w_pos);
 					log_normalizing_constant_ = w_pos * log_q + LogNormalizingConstantNegBin1(y_data_int);
 				}
 				else if (likelihood_type_ == "beta") {
@@ -4053,35 +4984,32 @@ namespace GPBoost {
 					const double p0 = aux_pars_original_[1];
 					const double log_q = std::log1p(-p0), log_p0 = std::log(p0);
 					double w_pos = 0., w_zero = 0.;
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:w_pos, w_zero)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& w_pos, double& w_zero) {
 						const double w = has_weights_ ? weights_[i] : 1.0;
 						if (y_data[i] > 0.) w_pos += w; else w_zero += w;
-					}
+					}, w_pos, w_zero);
 					log_normalizing_constant_ = w_zero * log_p0 + w_pos * (log_q - M_LOGSQRT2PI - 0.5 * std::log(aux_pars_[0])) + aux_log_normalizing_constant_;
 				}
 				else if (likelihood_type_ == "hurdle_gamma") {
 					const double q = 1 - aux_pars_original_[1];// = 1 - p0
 					const double log_q = std::log(q);
 					double w_pos = 0.0, w_zero = 0.0;
-#pragma omp parallel for schedule(static) reduction(+:w_pos,w_zero)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& w_pos, double& w_zero) {
 						const double w = has_weights_ ? weights_[i] : 1.0;
 						if (y_data[i] > 0.0) w_pos += w;
 						else                 w_zero += w;
-					}
+					}, w_pos, w_zero);
 					log_normalizing_constant_ = w_zero * std::log(1.0 - q) + w_pos * (log_q + aux_pars_[0] * std::log(aux_pars_[0]) - std::lgamma(aux_pars_[0])) +
 						(aux_pars_[0] - 1.0) * aux_log_normalizing_constant_;
 				}
 				else if (likelihood_type_ == "zero_censored_power_transformed_normal") {
 					double w_pos = 0.0;
-#pragma omp parallel for schedule(static) reduction(+:w_pos)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& w_pos) {
 						if (y_data[i] > 0.0) {
 							const double w = has_weights_ ? weights_[i] : 1.0;
 							w_pos += w;
 						}
-					}
+					}, w_pos);
 					log_normalizing_constant_ = w_pos * (-std::log(aux_pars_[1]) - std::log(aux_pars_[0]) - M_LOGSQRT2PI);// Per positive y: -log(lambda) -log(sigma) - 0.5*log(2*pi)
 					log_normalizing_constant_ += ((1.0 / aux_pars_[1]) - 1.0) * aux_log_normalizing_constant_;// Add the Jacobian term: (1/lambda - 1) * sum_{y>0} w * log(y)
 				}
@@ -4089,13 +5017,12 @@ namespace GPBoost {
 					// As above, but -log(sigma_i) = -location_par2_i depends on the location parameter and is therefore part
 					// of the per-sample log-likelihood instead of this constant
 					double w_pos = 0.0;
-#pragma omp parallel for schedule(static) reduction(+:w_pos)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& w_pos) {
 						if (y_data[i] > 0.0) {
 							const double w = has_weights_ ? weights_[i] : 1.0;
 							w_pos += w;
 						}
-					}
+					}, w_pos);
 					log_normalizing_constant_ = w_pos * (-std::log(aux_pars_[0]) - M_LOGSQRT2PI);// Per positive y: -log(lambda) - 0.5*log(2*pi)
 					log_normalizing_constant_ += ((1.0 / aux_pars_[0]) - 1.0) * aux_log_normalizing_constant_;// Jacobian term: (1/lambda - 1) * sum_{y>0} w * log(y)
 				}
@@ -4105,8 +5032,7 @@ namespace GPBoost {
 					const double b = aux_pars_[2];
 					double csum = 0.0;
 					double w_pos = 0.0;
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:csum, w_pos)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& csum, double& w_pos) {
 						const double yi = y_data[i];
 						if (yi > 0.0 && yi < 1.0) {
 							const double w = has_weights_ ? weights_[i] : 1.0;
@@ -4116,20 +5042,19 @@ namespace GPBoost {
 							const double log_x1mx = std::log(x) + std::log1p(-x);
 							csum += w * log_x1mx;
 						}
-					}
+					}, csum, w_pos);
 					log_normalizing_constant_ = csum + w_pos * (-std::log(sigma) - std::log(b) - M_LOGSQRT2PI) +
 						aux_log_normalizing_constant_;
 				}
 				else if (likelihood_type_ == "zero_one_censored_transformed_beta") {
 					double w_int = 0.0;
-#pragma omp parallel for schedule(static) reduction(+:w_int)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& w_int) {
 						const double yi = y_data[i];
 						if (yi > 0.0 && yi < 1.0) {
 							const double w = has_weights_ ? weights_[i] : 1.0;
 							w_int += w;
 						}
-					}
+					}, w_int);
 					log_normalizing_constant_ = -w_int * std::log(1.0 + 2.0 * aux_pars_[1]);
 				}
 				else if (likelihood_type_ == "zero_one_censored_shifted_gamma") {
@@ -4137,15 +5062,14 @@ namespace GPBoost {
 					const double xi = aux_pars_[1];
 					double s_log_yxi_int = 0.0;
 					double w_int = 0.0;
-#pragma omp parallel for schedule(static) reduction(+:s_log_yxi_int,w_int)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					ParallelSum(num_data_, [&](data_size_t i, double& s_log_yxi_int, double& w_int) {
 						const double yi = y_data[i];
 						if (yi > 0.0 && yi < 1.0) {
 							const double w = has_weights_ ? weights_[i] : 1.0;
 							s_log_yxi_int += w * std::log(yi + xi);
 							w_int += w;
 						}
-					}
+					}, s_log_yxi_int, w_int);
 					log_normalizing_constant_ = (k - 1.0) * s_log_yxi_int - w_int * std::lgamma(k);
 				}
 				else if (IsZeroCensShiftedGamma()) {
@@ -4157,15 +5081,14 @@ namespace GPBoost {
 						const double xi = aux_pars_[1];
 						double s_log_yxi_pos = 0.0;
 						double w_pos = 0.0;
-#pragma omp parallel for schedule(static) reduction(+:s_log_yxi_pos,w_pos)
-						for (data_size_t i = 0; i < num_data_; ++i) {
+						ParallelSum(num_data_, [&](data_size_t i, double& s_log_yxi_pos, double& w_pos) {
 							const double yi = y_data[i];
 							if (yi > 0.0) {
 								const double w = has_weights_ ? weights_[i] : 1.0;
 								s_log_yxi_pos += w * std::log(yi + xi);
 								w_pos += w;
 							}
-						}
+						}, s_log_yxi_pos, w_pos);
 						log_normalizing_constant_ = (k - 1.0) * s_log_yxi_pos - w_pos * std::lgamma(k);
 					}
 				}//end zero-censored shifted gamma variants
@@ -4244,12 +5167,11 @@ namespace GPBoost {
 		inline double LogLikTweedie(double y, double eta, bool incl_norm_const) const {
 			const double phi = aux_pars_[0];
 			const double p = GetTweediePower();
-			double ll = EvaluateTweedieLocationQuantity(TweedieLocationQuantity::kCanonical, y, eta, std::log(phi), p);
+			double ll = EvaluateTweedieDevianceTerm(y, eta, std::log(phi), p, false).value;
 			if (incl_norm_const) {
 				// The marginal density of y (also for the joint variants, since this is used for new data without the number of events)
-				const auto transform = GetTweediePowerTransform();
 				thread_local TweedieSpecialFunctionCache cache;
-				const auto res = EvaluateTweedieLogNormalizer(y, std::log(phi), p, transform.dp_dtheta, transform.d2p_dtheta2, TweedieDerivativeOrder::kValue, false, 1000000, &cache);
+				const auto res = EvaluateTweedieLogNormalizer(y, std::log(phi), p, 0., TweedieDerivativeOrder::kValue, false, 1000000, &cache);
 				if (!res.converged) return std::numeric_limits<double>::quiet_NaN();
 				ll += res.log_a;
 			}
@@ -4323,14 +5245,13 @@ namespace GPBoost {
 			double ll = 0.;
 			if (IsEGPDLikelihood() || IsHurdleEGPD()) {
 				const bool hurdle = IsHurdleEGPD();
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:ll)
-				for (data_size_t i = 0; i < num_data_; ++i) {
+				ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& ll) {
 					const double w = has_weights_ ? weights_[i] : 1.;
-					if (w == 0.) continue;
-					if (hurdle && y_data[i] <= 0.) continue;// point mass log(p0) is in the normalizing constant
+					if (w == 0.) return;
+					if (hurdle && y_data[i] <= 0.) return;// point mass log(p0) is in the normalizing constant
 					const auto result = EvaluateEGPD(y_data[i], location_par[i]);
 					ll += result.status == EGPDEvalStatus::kValid ? w * result.log_likelihood : -std::numeric_limits<double>::infinity();
-				}
+				}, ll);
 			}
 			else if (likelihood_type_ == "binomial_probit" || likelihood_type_ == "quasi_bernoulli_probit") {
 				ll += SumOverSamplesWeighted([&](data_size_t i) { return LogLikBinomialProbit(y_data[i], location_par[i]); });
@@ -4340,10 +5261,9 @@ namespace GPBoost {
 			}
 			else if (likelihood_type_ == "beta_binomial") {
 				CHECK(has_weights_);
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:ll)
-				for (data_size_t i = 0; i < num_data_; ++i) {
+				ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& ll) {
 					ll += LogLikBetaBinomial(y_data[i], location_par[i], weights_[i]);
-				}
+				}, ll);
 			}
 			else if (IsGaussianHeteroscedastic()) {
 				ll += SumOverSamplesWeighted([&](data_size_t i) { return LogLikGaussianHeteroscedastic(y_data[i], location_par[i], location_par[i + num_data_], false); });
@@ -4375,7 +5295,7 @@ namespace GPBoost {
 			else if (IsTweedieVaryingDispersion()) {
 				UpdateTweedieVaryingDispersionNormalizer(y_data, location_par);
 				const double p = GetTweediePower();
-				ll += SumOverSamplesWeighted([&](data_size_t i) { return EvaluateTweedieLocationQuantity(TweedieLocationQuantity::kCanonical, y_data[i], location_par[i], location_par[i + num_data_], p); });
+				ll += SumOverSamplesWeighted([&](data_size_t i) { return EvaluateTweedieDevianceTerm(y_data[i], location_par[i], location_par[i + num_data_], p, false).value; });
 				ll += tweedie_vd_sum_log_a_;
 			}
 			else if (!VisitLogLikKernel(y_data, y_data_int, location_par, false,
@@ -5143,9 +6063,7 @@ namespace GPBoost {
 		inline double SecondDerivNegLogLikZeroCensPowNormHetero(double y, double loc_eta, double loc_zeta) const {
 			const double sigma = std::exp(loc_zeta);
 			if (y <= 0.0) {
-				const double a0 = -loc_eta / sigma;
-				const double r = GPBoost::InvMillsRatioNormalPhi(a0);
-				return (1.0 / (sigma * sigma)) * r * (a0 + r);
+				return (1.0 / (sigma * sigma)) * GPBoost::NegSecondDerivNormalLogCDF(-loc_eta / sigma);
 			}
 			return 1.0 / (sigma * sigma);
 		}
@@ -5156,9 +6074,7 @@ namespace GPBoost {
 				return 0.0;// the information 1 / sigma^2 does not depend on eta for positive observations
 			}
 			const double sigma = std::exp(loc_zeta);
-			const double a0 = -loc_eta / sigma;
-			const double r = GPBoost::InvMillsRatioNormalPhi(a0);
-			return (r / (sigma * sigma * sigma)) * ((a0 + r) * (a0 + 2.0 * r) - 1.0);
+			return GPBoost::ThirdDerivNormalLogCDF(-loc_eta / sigma) / (sigma * sigma * sigma);
 		}
 
 		/*!
@@ -5174,9 +6090,10 @@ namespace GPBoost {
 			if (y <= 0.0) {
 				const double a0 = -loc_eta / sigma;
 				const double r = GPBoost::InvMillsRatioNormalPhi(a0);
+				const double neg_second_deriv = GPBoost::NegSecondDerivNormalLogCDF(a0);// r * (a0 + r)
 				dZeta = r * loc_eta / sigma;
-				lEtaZeta = r * (1.0 + ((a0 + r) * loc_eta) / sigma) / sigma;
-				dJetadZeta = r * ((loc_eta * (1.0 - (a0 + r) * (a0 + 2.0 * r))) / (sigma * sigma * sigma) - 2.0 * (a0 + r) / (sigma * sigma));
+				lEtaZeta = r / sigma + neg_second_deriv * loc_eta / (sigma * sigma);
+				dJetadZeta = -loc_eta * GPBoost::ThirdDerivNormalLogCDF(a0) / (sigma * sigma * sigma) - 2.0 * neg_second_deriv / (sigma * sigma);
 			}
 			else {
 				const double u = std::exp((1.0 / aux_pars_[0]) * std::log(y));
@@ -6343,27 +7260,21 @@ namespace GPBoost {
 
 		inline double SecondDerivNegLogLikBernoulliProbit(int y, double location_par) const {
 			if (y == 0) {
-				const double pdf_div_omcdf = GPBoost::InvMillsRatioNormalOneMinusPhi(location_par);//phi(x) / (1 - Phi(x))
-				return -pdf_div_omcdf * (location_par - pdf_div_omcdf);
+				return GPBoost::NegSecondDerivNormalLogCDF(-location_par);// log(1 - Phi(x)) = log(Phi(-x))
 			}
 			else {
-				const double pdf_div_cdf = GPBoost::InvMillsRatioNormalPhi(location_par);//phi(x) / Phi(x)
-				return pdf_div_cdf * (location_par + pdf_div_cdf);
+				return GPBoost::NegSecondDerivNormalLogCDF(location_par);
 			}
 		}
 
 		inline double SecondDerivNegLogLikBinomialProbit(double y, double location_par) const {
 			if (y == 0.0) {
-				const double pdf_div_omcdf = GPBoost::InvMillsRatioNormalOneMinusPhi(location_par);//phi(x) / (1 - Phi(x))
-				return -pdf_div_omcdf * (location_par - pdf_div_omcdf);
+				return GPBoost::NegSecondDerivNormalLogCDF(-location_par);// log(1 - Phi(x)) = log(Phi(-x))
 			}
 			if (y == 1.0) {
-				const double pdf_div_cdf = GPBoost::InvMillsRatioNormalPhi(location_par);//phi(x) / Phi(x)
-				return pdf_div_cdf * (location_par + pdf_div_cdf);
+				return GPBoost::NegSecondDerivNormalLogCDF(location_par);
 			}
-			const double pdf_div_cdf = GPBoost::InvMillsRatioNormalPhi(location_par);//phi(x) / Phi(x)
-			const double pdf_div_omcdf = GPBoost::InvMillsRatioNormalOneMinusPhi(location_par);//phi(x) / (1 - Phi(x))
-			return y * pdf_div_cdf * (location_par + pdf_div_cdf) + (1.0 - y) * -pdf_div_omcdf * (location_par - pdf_div_omcdf);
+			return y * GPBoost::NegSecondDerivNormalLogCDF(location_par) + (1.0 - y) * GPBoost::NegSecondDerivNormalLogCDF(-location_par);
 		}
 
 		inline double SecondDerivNegLogLikBernoulliLogit(double location_par) const {
@@ -6472,9 +7383,7 @@ namespace GPBoost {
 			const double sigma = aux_pars_[0];
 			if (y <= 0.0) {
 				// Negative second derivative for zeros = - d^2/dmu^2 log Phi(-mu/sigma) = (1/sigma^2) * r * (a0 + r),  r = phi(a0)/Phi(a0), a0 = -mu/sigma
-				const double a0 = -location_par / sigma;
-				const double r = GPBoost::InvMillsRatioNormalPhi(a0);
-				return (1.0 / (sigma * sigma)) * r * (a0 + r);
+				return (1.0 / (sigma * sigma)) * GPBoost::NegSecondDerivNormalLogCDF(-location_par / sigma);
 			}
 			else {
 				return 1.0 / (sigma * sigma);
@@ -6484,14 +7393,11 @@ namespace GPBoost {
 		inline double SecondDerivNegLogLikZeroOneCensTransfNorm(double y, double location_par) const {
 			const double sigma = aux_pars_[0];
 			if (y <= 0.0) {
-				const double a0 = -location_par / sigma;
-				const double r = GPBoost::InvMillsRatioNormalPhi(a0);
-				return (1.0 / (sigma * sigma)) * r * (a0 + r);
+				return (1.0 / (sigma * sigma)) * GPBoost::NegSecondDerivNormalLogCDF(-location_par / sigma);
 			}
 			else if (y >= 1.0) {
 				const double v = (1.0 - location_par) / sigma;
-				const double r2 = GPBoost::InvMillsRatioNormalOneMinusPhi(v);
-				return (1.0 / (sigma * sigma)) * r2 * (r2 - v);
+				return (1.0 / (sigma * sigma)) * GPBoost::NegSecondDerivNormalLogCDF(-v);// r2 * (r2 - v), r2 = phi(v) / (1 - Phi(v))
 			}
 			else {
 				return 1.0 / (sigma * sigma);
@@ -6836,14 +7742,11 @@ namespace GPBoost {
 					for (data_size_t i = 0; i < num_data_; ++i) {
 						const double w = has_weights_ ? weights_[i] : 1.0;
 						const double x = location_par[i];
-						const double x2 = x * x;
 						if (y_data_int[i] == 0) {
-							const double pdf_div_omcdf = GPBoost::InvMillsRatioNormalOneMinusPhi(x);//phi(x) / (1 - Phi(x))
-							deriv_information_diag_loc_par[i] = w * (-pdf_div_omcdf * (1.0 - x2 + pdf_div_omcdf * (3.0 * x - 2.0 * pdf_div_omcdf)));
+							deriv_information_diag_loc_par[i] = w * GPBoost::ThirdDerivNormalLogCDF(-x);// log(1 - Phi(x)) = log(Phi(-x))
 						}
 						else {
-							const double pdf_div_cdf = GPBoost::InvMillsRatioNormalPhi(x);//phi(x) / Phi(x)
-							deriv_information_diag_loc_par[i] = w * (-pdf_div_cdf * (x2 - 1.0 + pdf_div_cdf * (3.0 * x + 2.0 * pdf_div_cdf)));
+							deriv_information_diag_loc_par[i] = -w * GPBoost::ThirdDerivNormalLogCDF(x);
 						}
 					}
 				}
@@ -6864,20 +7767,15 @@ namespace GPBoost {
 					for (data_size_t i = 0; i < num_data_; ++i) {
 						const double w = has_weights_ ? weights_[i] : 1.0;
 						const double x = location_par[i];
-						const double x2 = x * x;
 						if (y_data[i] == 0.) {
-							const double pdf_div_omcdf = GPBoost::InvMillsRatioNormalOneMinusPhi(x);//phi(x) / (1 - Phi(x))
-							deriv_information_diag_loc_par[i] = w * (-pdf_div_omcdf * (1.0 - x2 + pdf_div_omcdf * (3.0 * x - 2.0 * pdf_div_omcdf)));
+							deriv_information_diag_loc_par[i] = w * GPBoost::ThirdDerivNormalLogCDF(-x);// log(1 - Phi(x)) = log(Phi(-x))
 						}
 						else if (y_data[i] == 1.) {
-							const double pdf_div_cdf = GPBoost::InvMillsRatioNormalPhi(x);//phi(x) / Phi(x)
-							deriv_information_diag_loc_par[i] = w * (-pdf_div_cdf * (x2 - 1.0 + pdf_div_cdf * (3.0 * x + 2.0 * pdf_div_cdf)));
+							deriv_information_diag_loc_par[i] = -w * GPBoost::ThirdDerivNormalLogCDF(x);
 						}
 						else {
-							const double pdf_div_cdf = GPBoost::InvMillsRatioNormalPhi(x);//phi(x) / Phi(x)
-							const double pdf_div_omcdf = GPBoost::InvMillsRatioNormalOneMinusPhi(x);//phi(x) / (1 - Phi(x))
-							deriv_information_diag_loc_par[i] = w * (y_data[i] * (-pdf_div_cdf * (x2 - 1.0 + pdf_div_cdf * (3.0 * x + 2.0 * pdf_div_cdf))) +
-								(1.0 - y_data[i]) * (-pdf_div_omcdf * (1.0 - x2 + pdf_div_omcdf * (3.0 * x - 2 * pdf_div_omcdf))));
+							deriv_information_diag_loc_par[i] = w * (-y_data[i] * GPBoost::ThirdDerivNormalLogCDF(x) +
+								(1.0 - y_data[i]) * GPBoost::ThirdDerivNormalLogCDF(-x));
 						}
 					}
 				}
@@ -7031,10 +7929,8 @@ namespace GPBoost {
 						const double mu = location_par[i];
 						if (y_data[i] <= 0.0) {
 							// info(mu) = (1/sigma^2) * r * (a0 + r),  a0 = -mu/sigma, r = phi(a0)/Phi(a0)
-							// d/dmu info(mu) = (r/sigma^3) * ( (a0 + r)*(a0 + 2r) - 1 )
-							const double a0 = -mu / sigma;
-							const double r = GPBoost::InvMillsRatioNormalPhi(a0);
-							deriv_information_diag_loc_par[i] = w * (r / (sigma * sigma * sigma)) * ((a0 + r) * (a0 + 2.0 * r) - 1.0);
+							// d/dmu info(mu) = (r/sigma^3) * ( (a0 + r)*(a0 + 2r) - 1 ) = (d^3/da0^3 log Phi(a0)) / sigma^3
+							deriv_information_diag_loc_par[i] = w * GPBoost::ThirdDerivNormalLogCDF(-mu / sigma) / (sigma * sigma * sigma);
 						}
 						else {
 							deriv_information_diag_loc_par[i] = 0.0;
@@ -7064,18 +7960,14 @@ namespace GPBoost {
 						const double mu = location_par[i];
 						if (y_data[i] <= 0.0) {
 							// info(mu) = (1/s^2) * r * (a0 + r),  a0 = -mu/s, r = phi(a0)/Phi(a0)
-							// d/dmu info(mu) = (r/s^3) * ( (a0 + r)*(a0 + 2r) - 1 )
-							const double a0 = -mu / s;
-							const double r = GPBoost::InvMillsRatioNormalPhi(a0);
-							deriv_information_diag_loc_par[i] = w * (r / (s * s * s)) * ((a0 + r) * (a0 + 2.0 * r) - 1.0);
+							// d/dmu info(mu) = (r/s^3) * ( (a0 + r)*(a0 + 2r) - 1 ) = (d^3/da0^3 log Phi(a0)) / s^3
+							deriv_information_diag_loc_par[i] = w * GPBoost::ThirdDerivNormalLogCDF(-mu / s) / (s * s * s);
 						}
 						else if (y_data[i] >= 1.0) {
 							// info(mu) = (1/s^2) * r2 * (r2 - v),  v = (1-mu)/s, r2 = phi(v)/(1-Phi(v))
-							// d/dmu info(mu) = (r2/s^3) * (1 - v^2 + 3*v*r2 - 2*r2^2)
+							// d/dmu info(mu) = (r2/s^3) * (1 - v^2 + 3*v*r2 - 2*r2^2) = -(d^3/dx^3 log Phi(x) at x = -v) / s^3
 							const double v = (1.0 - mu) / s;
-							const double r2 = GPBoost::InvMillsRatioNormalOneMinusPhi(v);
-							const double term = 1.0 - v * v + 3.0 * v * r2 - 2.0 * r2 * r2;
-							deriv_information_diag_loc_par[i] = w * (r2 / (s * s * s)) * term;
+							deriv_information_diag_loc_par[i] = -w * GPBoost::ThirdDerivNormalLogCDF(-v) / (s * s * s);
 						}
 						else {
 							deriv_information_diag_loc_par[i] = 0.0;// 0 < y < 1: info(mu) = 1/s^2 (constant in mu) -> derivative 0
@@ -7337,17 +8229,36 @@ namespace GPBoost {
 		template <class T_mat_1, typename std::enable_if <std::is_same<sp_mat_t, T_mat_1>::value ||
 			std::is_same<sp_mat_rm_t, T_mat_1>::value>::type* = nullptr >
 		void CalcChol(T_chol& chol_fact, const T_mat_1& psi, bool& chol_fact_pattern_analyzed) {
-			if (!chol_fact_pattern_analyzed) {
-				chol_fact.analyzePattern(psi);
-				chol_fact_pattern_analyzed = true;
-			}
-			chol_fact.factorize(psi);
+			TryCalcChol<T_mat_1>(chol_fact, psi, chol_fact_pattern_analyzed);
 			CheckCholeskyFactorization(chol_fact, "CalcChol");
 		}
 		template <class T_mat_1, typename std::enable_if <std::is_same<den_mat_t, T_mat_1>::value>::type* = nullptr  >
-		void CalcChol(T_chol& chol_fact, const T_mat_1& psi, bool&) {
-			chol_fact.compute(psi);
+		void CalcChol(T_chol& chol_fact, const T_mat_1& psi, bool& chol_fact_pattern_analyzed) {
+			TryCalcChol<T_mat_1>(chol_fact, psi, chol_fact_pattern_analyzed);
 			CheckCholeskyFactorization(chol_fact, "CalcChol");
+		}
+
+		/*!
+		* \brief Cholesky factorization as in 'CalcChol', but a failure is reported by the return value instead of an error
+		* \return False if the factorization has failed (the matrix is not positive definite or contains non-finite values)
+		*/
+		template <class T_mat_1, typename std::enable_if <std::is_same<sp_mat_t, T_mat_1>::value ||
+			std::is_same<sp_mat_rm_t, T_mat_1>::value>::type* = nullptr >
+		bool TryCalcChol(T_chol& chol_fact, const T_mat_1& psi, bool& chol_fact_pattern_analyzed) {
+			if (!chol_fact_pattern_analyzed) {
+				GPB_PHASE_TIMER("sparse_chol_analyze");
+				chol_fact.analyzePattern(psi);
+				chol_fact_pattern_analyzed = true;
+			}
+			GPB_EXPORT_SPARSE_MATRIX("sparse_chol_likelihood", psi);
+			GPB_PHASE_TIMER("sparse_chol_factorize");
+			chol_fact.factorize(psi);
+			return chol_fact.info() == Eigen::Success;
+		}
+		template <class T_mat_1, typename std::enable_if <std::is_same<den_mat_t, T_mat_1>::value>::type* = nullptr  >
+		bool TryCalcChol(T_chol& chol_fact, const T_mat_1& psi, bool&) {
+			chol_fact.compute(psi);
+			return chol_fact.info() == Eigen::Success;
 		}
 
 		// Initialize location parameter of log-likelihood for calculation of approx. marginal log-likelihood (objective function)
@@ -7630,7 +8541,224 @@ namespace GPBoost {
 			return HasNegativeValueInformationLogLik();
 		}
 
-		void LogFatalWithPotentialFisherLaplaceHint(const char* caller, const char* message) const {
+		/*!
+		* \brief True if the preconditioner of the iterative methods is formulated with W^-1, i.e., if the conjugate gradient
+		*		algorithm and the stochastic Lanczos quadrature work with W^-1 + Sigma instead of Sigma^-1 + W. These are the
+		*		'pivoted_cholesky', 'fitc', and 'vecchia_response' preconditioners. They require a positive W: W^-1 does not
+		*		exist if W has zeros, and if W has k negative entries, W^-1 + Sigma has k negative eigenvalues, also when
+		*		Sigma^-1 + W is positive definite. All other preconditioners ('vadu', 'vifdu', 'incomplete_cholesky', 'ssor',
+		*		'diagonal', 'none') work with Sigma^-1 + W (or Sigma^-1 + Z^T W Z), which only has to be positive definite,
+		*		and they allow negative or zero entries of W
+		*/
+		bool PreconditionerRequiresPositiveInformation() const {
+			return cg_preconditioner_type_ == "pivoted_cholesky" || cg_preconditioner_type_ == "fitc" || cg_preconditioner_type_ == "vecchia_response";
+		}
+
+		/*! \brief Error message for negative values of W with a preconditioner that requires a positive W, see 'PreconditionerRequiresPositiveInformation()' */
+		string_t MessageNegativeInformationPreconditioner() const {
+			return "Negative values found in W (the diagonal Hessian or Fisher information of the negative log-likelihood). The '" +
+				cg_preconditioner_type_ + "' preconditioner is based on W^(-1) and requires W to be positive. The other preconditioners "
+				"(e.g., 'vadu' and 'vifdu') allow negative values ";
+		}
+
+		/*!
+		* \brief True if W has values whose inverse is not finite, i.e., zeros or values below about 1e-308. W of a censored observation
+		*		underflows if the censoring point lies far in the tail of the distribution of the latent variable, e.g., for the
+		*		'zero_censored_power_transformed_normal' likelihood with a small sigma. The preconditioners that are based on W^(-1)
+		*		(see 'PreconditionerRequiresPositiveInformation()') cannot be used then
+		*/
+		bool InformationLogLikHasNonInvertibleValue() const {
+			return !(information_ll_.array().inverse().isFinite().all());
+		}
+
+		/*! \brief Error message for values of W whose inverse is not finite with a preconditioner that is based on W^(-1), see 'InformationLogLikHasNonInvertibleValue()' */
+		string_t MessageNonInvertibleInformationPreconditioner() const {
+			return "W (the diagonal Hessian or Fisher information of the negative log-likelihood) has values whose inverse is not finite, e.g., "
+				"for censored observations whose censoring point lies far in the tail of the latent distribution. The '" + cg_preconditioner_type_ +
+				"' preconditioner is based on W^(-1) and cannot be used then. Try the 'vadu' preconditioner or the Cholesky decomposition ";
+		}
+
+		/*!
+		* \brief Diagonal matrix W of preconditioners that are calculated from Sigma^-1 + W (or Sigma^-1 + Z^T W Z) and W, i.e.,
+		*		of the 'vadu' preconditioner P = B^T (D^-1 + W) B, the 'vifdu' preconditioner, and the zero fill-in incomplete
+		*		Cholesky factorizations. This is the information unless it has negative values (observed Hessian). P then has
+		*		to be based on a nonnegative W, such that it is positive definite: the preconditioned conjugate gradient
+		*		algorithm and the stochastic Lanczos quadrature only require P to be positive definite, and, e.g., log|P| =
+		*		log|D^-1 + W| is known exactly. This W is the information that was used for finding the mode (e.g., the Fisher
+		*		information of a '_fisher_laplace_combined' likelihood) if it is available and nonnegative, and otherwise the
+		*		information with its negative entries set to zero. The latter is less smooth and, for the t likelihood and the
+		*		'vadu' preconditioner, resulted in condition numbers of P^-1 (Sigma^-1 + W) that were larger by factors between
+		*		6 and 110. All quantities that involve P (solves, random vectors with covariance P, control variates) use this W
+		*/
+		vec_t InformationForPreconditioner() const {
+			if (!HasNegativeValueInformationLogLik()) {
+				return information_ll_;
+			}
+			if (information_ll_mode_finding_.size() == information_ll_.size() && (information_ll_mode_finding_.array() >= 0.).all()) {
+				return information_ll_mode_finding_;
+			}
+			return information_ll_.cwiseMax(0.);
+		}
+
+		/*!
+		* \brief True if a vector has a non-positive or non-finite entry. For the diagonal of Sigma^-1 + W, this shows that the
+		*		matrix is not positive definite, which is a necessary condition that can be checked cheaply when W has negative
+		*		values (observed Hessian)
+		*/
+		static bool HasNonPositiveOrNonFiniteValue(const vec_t& v) {
+			return (v.array() <= 0.).any() || !v.allFinite();
+		}
+
+		/*!
+		* \brief True if a diagonal entry of Sigma^-1 + W = B^T D^-1 B + W of a Vecchia approximation is not positive, i.e., if the
+		*		matrix is not positive definite. This is only checked when W has negative values (observed Hessian)
+		*/
+		bool SigmaIPlusWVecchiaHasNonPositiveDiagonal() const {
+			if (!HasNegativeValueInformationLogLik()) {
+				return false;
+			}
+			// 'D_inv_rm_.diagonal()' is copied, since a sparse-dense product would access its coefficients by reference
+			const vec_t D_inv_diag = D_inv_rm_.diagonal();
+			return HasNonPositiveOrNonFiniteValue(sp_mat_rm_t(B_rm_.cwiseAbs2()).transpose() * D_inv_diag + information_ll_);
+		}
+
+		/*!
+		* \brief Set negative values of a simulation-based estimate of the diagonal of a positive semidefinite matrix, e.g., of the
+		*		part A (Sigma^-1 + W)^-1 A^T of the predictive variances, to zero. If W has negative values (observed Hessian), the
+		*		estimate is the difference of two sample variances and can be negative for a small number of simulations
+		* \param[in,out] var_est Estimated diagonal
+		* \param caller Name of the calling function
+		*/
+		void SetNegativeVarianceEstimatesToZero(vec_t& var_est,
+			const char* caller) const {
+			const int num_negative = (int)(var_est.array() < 0.).count();
+			if (num_negative > 0) {
+				var_est = var_est.cwiseMax(0.);
+				Log::REWarning("%s: %d of %d simulation-based estimates of predictive variances were negative and have been set to zero. "
+					"These estimates are differences of two sample variances since the Hessian of the negative log-likelihood has "
+					"negative values. Consider increasing 'nsim_var_pred' ", caller, num_negative, (int)var_est.size());
+			}
+		}//end SetNegativeVarianceEstimatesToZero
+
+		/*!
+		* \brief Simulation-based estimate C = (Y_1 Y_1^T - Y_2 Y_2^T) / nsim of a positive semidefinite matrix, e.g., of the part
+		*		A (Sigma^-1 + W)^-1 A^T of a predictive covariance matrix if W has negative values (observed Hessian), projected
+		*		onto the positive semidefinite matrices. The estimate is the difference of two sample covariance matrices and is
+		*		usually not positive semidefinite. Its negative eigenvalues are set to zero, which gives the closest positive
+		*		semidefinite matrix in the Frobenius norm. C has rank at most 2 nsim. If it has more rows, the eigendecomposition
+		*		is calculated in the column space of Y = [Y_1, Y_2]: with Y = Q R and S = diag(I, -I), C = Q (R S R^T) Q^T / nsim,
+		*		and only R S R^T has to be decomposed. A warning is given if diagonal entries of C are negative, see
+		*		'SetNegativeVarianceEstimatesToZero()'
+		* \param sim_pos Simulated vectors Y_1 (in the columns)
+		* \param sim_neg Simulated vectors Y_2 (in the columns), with the same dimensions as 'sim_pos'
+		* \param[out] cov_est Projected estimate
+		* \param caller Name of the calling function
+		*/
+		void CovarianceEstimateDifferenceProjectedOnPSD(const den_mat_t& sim_pos,
+			const den_mat_t& sim_neg,
+			den_mat_t& cov_est,
+			const char* caller) const {
+			CHECK(sim_pos.rows() == sim_neg.rows() && sim_pos.cols() == sim_neg.cols());
+			const int dim = (int)sim_pos.rows();
+			const int nsim = (int)sim_pos.cols();
+			const int num_negative_diag = (int)((sim_pos.rowwise().squaredNorm() - sim_neg.rowwise().squaredNorm()).array() < 0.).count();
+			if (dim <= 2 * nsim) {
+				cov_est = (sim_pos * sim_pos.transpose() - sim_neg * sim_neg.transpose()) / (double)nsim;
+				Eigen::SelfAdjointEigenSolver<den_mat_t> eigen_solver(cov_est);
+				if (eigen_solver.info() == Eigen::Success && eigen_solver.eigenvalues().minCoeff() < 0.) {
+					cov_est = eigen_solver.eigenvectors() * eigen_solver.eigenvalues().cwiseMax(0.).asDiagonal() * eigen_solver.eigenvectors().transpose();
+				}
+			}
+			else {
+				den_mat_t Y(dim, 2 * nsim);
+				Y << sim_pos, sim_neg;
+				Eigen::HouseholderQR<den_mat_t> qr(Y);
+				const den_mat_t R = qr.matrixQR().topRows(2 * nsim).triangularView<Eigen::Upper>();
+				den_mat_t R_S = R;
+				R_S.rightCols(nsim) *= -1.;
+				const den_mat_t R_S_Rt = R_S * R.transpose() / (double)nsim;
+				Eigen::SelfAdjointEigenSolver<den_mat_t> eigen_solver(R_S_Rt);
+				if (eigen_solver.info() != Eigen::Success) {
+					Log::REFatal("%s: The eigendecomposition for the simulation-based estimate of the predictive covariance matrix failed ", caller);
+				}
+				// Eigenvectors of C with positive eigenvalues, scaled with the square roots of the eigenvalues
+				const vec_t eigenvalues_pos = eigen_solver.eigenvalues().cwiseMax(0.);
+				const den_mat_t Q = qr.householderQ() * den_mat_t::Identity(dim, 2 * nsim);
+				const den_mat_t Q_V_sqrt_lambda = Q * (eigen_solver.eigenvectors() * eigenvalues_pos.cwiseSqrt().asDiagonal());
+				cov_est = Q_V_sqrt_lambda * Q_V_sqrt_lambda.transpose();
+			}
+			if (num_negative_diag > 0) {
+				Log::REWarning("%s: %d of %d simulation-based estimates of predictive variances were negative, and the estimated "
+					"predictive covariance matrix has been projected onto the positive semidefinite matrices. These estimates are "
+					"differences of two sample covariances since the Hessian of the negative log-likelihood has negative values. "
+					"Consider increasing 'nsim_var_pred' ", caller, num_negative_diag, dim);
+			}
+		}//end CovarianceEstimateDifferenceProjectedOnPSD
+
+		/*!
+		* \brief Message for a matrix Sigma^-1 + W (or Sigma^-1 + Z^T W Z) that the conjugate gradient algorithm has found not to be
+		*		positive definite. This is checked when W has negative values (observed Hessian)
+		*/
+		static const char* MessageNotPositiveDefiniteCG() {
+			return "Sigma^(-1) + W is not positive definite: the conjugate gradient algorithm has found a direction of non-positive "
+				"curvature or non-finite values. W (the Hessian of the negative log-likelihood) has negative values, and the mode "
+				"is then not necessarily a local maximum of the approximate posterior ";
+		}
+
+		/*!
+		* \brief Standard normal random vector of length 'dim_mode_' for checking with the conjugate gradient algorithm whether
+		*		Sigma^-1 + W is positive definite. It is generated with its own random number generator with a fixed seed, so
+		*		that the other random vectors (e.g., of the stochastic Lanczos quadrature) do not change
+		*/
+		vec_t RandomVectorPositiveDefinitenessCheck() const {
+			RNG_t rng(seed_rand_vec_trace_);
+			std::normal_distribution<double> ndist(0., 1.);
+			vec_t rand_vec(dim_mode_);
+			for (int i = 0; i < dim_mode_; ++i) {
+				rand_vec[i] = ndist(rng);
+			}
+			return rand_vec;
+		}
+
+		/*!
+		* \brief Handle NA or Inf found by the conjugate gradient algorithm when simulating predictive (co-)variances or posterior
+		*		samples. If W has negative values (observed Hessian), this shows that Sigma^-1 + W is not positive definite (or
+		*		contains non-finite values), and the predictive (co-)variances of the Laplace approximation are not defined. This is
+		*		an error then, also since negative variance estimates are otherwise set to zero, see 'SetNegativeVarianceEstimatesToZero()'
+		* \param na_or_inf_found True if NA or Inf has been found
+		* \param caller Name of the calling function
+		*/
+		void HandleNAOrInfCGSimulation(bool na_or_inf_found,
+			const char* caller) const {
+			if (!na_or_inf_found) {
+				return;
+			}
+			if (HasNegativeValueInformationLogLikOnDataScale()) {
+				LogFatalWithPotentialFisherLaplaceHint(caller, MessageNotPositiveDefiniteCG());
+			}
+			Log::REDebug(CG_NA_OR_INF_WARNING_SAMPLE_POSTERIOR_);
+		}
+
+		/*!
+		* \brief (Sigma^-1 + W)^-1 v for the full-scale Vecchia approximation with the Cholesky decomposition. With K = B^T D^-1 B + W,
+		*		U = B^T D^-1 B Sigma_nm, and M = sigma_ip + Sigma_mn B^T D^-1 B Sigma_nm, it holds that Sigma^-1 + W = K - U M^-1 U^T, and
+		*		the Woodbury identity gives (Sigma^-1 + W)^-1 v = K^-1 v + K^-1 U (M - U^T K^-1 U)^-1 U^T K^-1 v. This does not require
+		*		W to be invertible
+		* \param SigmaI_plus_W_inv_Bt_D_inv_B_cross_cov K^-1 U
+		* \param v Vector
+		*/
+		vec_t SigmaIPlusWInvVecFSVACholesky(const den_mat_t& SigmaI_plus_W_inv_Bt_D_inv_B_cross_cov,
+			const vec_t& v) {
+			vec_t result = chol_fact_SigmaI_plus_ZtWZ_vecchia_.solve(v);
+			result += SigmaI_plus_W_inv_Bt_D_inv_B_cross_cov * chol_fact_sigma_woodbury_woodbury_.solve(SigmaI_plus_W_inv_Bt_D_inv_B_cross_cov.transpose() * v);
+			return result;
+		}
+
+		/*!
+		* \brief Message '<caller>: <message>' followed by a recommendation of a Fisher-Laplace approximation if this is
+		*		available for the likelihood and an observed-Hessian Laplace approximation is currently used
+		*/
+		string_t MessageWithPotentialFisherLaplaceHint(const char* caller, const char* message) const {
 			// Recommend Fisher-Laplace only as an alternative to a currently selected observed-Hessian Laplace determinant
 			bool should_recommend_fisher_laplace = false, should_recommend_fisher_laplace_combined = false;
 			if (approximation_type_ == "laplace" && LIKELIHOODS_SUPPORTS_FISHER_MODE_FINDING_.find(likelihood_type_) != LIKELIHOODS_SUPPORTS_FISHER_MODE_FINDING_.end()) {
@@ -7643,17 +8771,55 @@ namespace GPBoost {
 			}
 			const bool quasi_fisher = likelihood_type_ == "negative_binomial_1" || likelihood_type_ == "zero_inflated_negative_binomial_1" ||
 				likelihood_type_ == "zero_inflated_regression_negative_binomial_1";
+			const string_t information_name = quasi_fisher ? "quasi-Fisher" : "Fisher";
+			string_t msg = string_t(caller) + ": " + message;
 			if (should_recommend_fisher_laplace) {
-				Log::REFatal("%s: %sTry likelihood '%s_fisher_laplace' to use %s information for both mode finding and log-determinant ",
-					caller, message, likelihood_type_.c_str(), quasi_fisher ? "quasi-Fisher" : "Fisher");
-			} 
+				msg += "Try likelihood '" + likelihood_type_ + "_fisher_laplace' to use " + information_name +
+					" information for both mode finding and log-determinant ";
+			}
 			else if (should_recommend_fisher_laplace_combined) {
-				Log::REFatal("%s: %sTry either (i) likelihood '%s_fisher_laplace_combined' to use %s information for mode finding and Hessian for log-determinant or (ii) likelihood '%s_fisher_laplace' to use %s information for both mode finding and log-determinant ",
-					caller, message, likelihood_type_.c_str(), quasi_fisher ? "quasi-Fisher" : "Fisher",
-					likelihood_type_.c_str(), quasi_fisher ? "quasi-Fisher" : "Fisher");
+				msg += "Try either (i) likelihood '" + likelihood_type_ + "_fisher_laplace_combined' to use " + information_name +
+					" information for mode finding and Hessian for log-determinant or (ii) likelihood '" + likelihood_type_ +
+					"_fisher_laplace' to use " + information_name + " information for both mode finding and log-determinant ";
+			}
+			return msg;
+		}
+
+		void LogFatalWithPotentialFisherLaplaceHint(const char* caller, const char* message) const {
+			Log::REFatal("%s", MessageWithPotentialFisherLaplaceHint(caller, message).c_str());
+		}
+
+		/*!
+		* \brief Treat a failed Cholesky factorization of the mode finding like NA or Inf: the approximate marginal log-likelihood
+		*		is NaN, and an optimizer can then shorten its step (e.g., the line search of 'lbfgs') instead of stopping with an
+		*		error. For a log-concave likelihood, the factorized matrices are positive definite in exact arithmetic, but they
+		*		can fail to be so numerically for extreme parameters, e.g., at a trial point of a line search. The message is
+		*		reported if the result of the mode finding is needed (e.g., for a gradient or a prediction), see 'LogFatalNAOrInfModeFinding()'
+		* \param caller Name of the calling function
+		* \param message Description of the factorization that has failed
+		* \param[out] approx_marginal_ll Approximate marginal log-likelihood, set to NaN
+		* \param[out] has_NA_or_Inf Set to true
+		*/
+		void SetNAOrInfFailedCholeskyModeFinding(const char* caller,
+			const char* message,
+			double& approx_marginal_ll,
+			bool& has_NA_or_Inf) {
+			has_NA_or_Inf = true;
+			approx_marginal_ll = std::numeric_limits<double>::quiet_NaN();
+			na_or_inf_during_last_call_to_find_mode_ = true;
+			mode_has_been_calculated_ = false;
+			failed_cholesky_mode_finding_message_ = MessageWithPotentialFisherLaplaceHint(caller, message);
+			Log::REDebug("%s", failed_cholesky_mode_finding_message_.c_str());
+			Log::REDebug(NA_OR_INF_WARNING_);
+		}
+
+		/*! \brief Error for NA or Inf in the last mode finding, including the message of a failed Cholesky factorization if this was the cause */
+		void LogFatalNAOrInfModeFinding() const {
+			if (failed_cholesky_mode_finding_message_.empty()) {
+				Log::REFatal(NA_OR_INF_ERROR_);
 			}
 			else {
-				Log::REFatal("%s: %s", caller, message);
+				Log::REFatal("%s(%s)", NA_OR_INF_ERROR_, failed_cholesky_mode_finding_message_.c_str());
 			}
 		}
 
@@ -7687,6 +8853,8 @@ namespace GPBoost {
 		*/
 		bool InitializeModeForModeFinding() {
 			ssn_alm_exact_subgradient_valid_ = false;//the stored subgradient belongs to the mode of the previous call
+			failed_cholesky_mode_finding_message_.clear();
+			information_ll_mode_finding_.resize(0);//belongs to the mode finding of the previous call, see 'InformationForPreconditioner()'
 			if (!mode_initialized_) {//Better (numerically more stable) to re-initialize mode to zero in every call
 				InitializeModeAvec();
 				return false;
@@ -7695,6 +8863,62 @@ namespace GPBoost {
 			na_or_inf_during_second_last_call_to_find_mode_ = na_or_inf_during_last_call_to_find_mode_;
 			return true;
 		}//end InitializeModeForModeFinding
+
+		/*!
+		* \brief Move the starting mode of the mode finding algorithm into the support of the likelihood. A GPD or EGPD
+		*			likelihood with a negative shape xi has the finite upper endpoint exp(eta) / |xi|, and the log-likelihood
+		*			is minus infinity if an observation lies above it. This can happen at the zero mode with which predictions
+		*			start, and at the mode of the previous call if the shape has decreased since then. For every such
+		*			observation, the random effects with a positive loading are increased until |xi| * y * exp(-eta) <= 1/2.
+		*			This moves all observations into the support if no loading is negative (e.g., no random slopes).
+		*			Shared by all 'FindModePostRandEffCalcMLL*' variants
+		* \param y_data Response variable data
+		* \param location_par Location parameter at the starting mode
+		* \return True if the mode has been changed
+		*/
+		bool MoveModeIntoSupport(const double* y_data,
+			const double* location_par) {
+			if (!HasEGPDBase() || aux_pars_[0] >= 0.5) {// aux_pars_[0] = xi + 0.5
+				return false;
+			}
+			const double log_minus_xi = std::log(0.5 - aux_pars_[0]);
+			auto is_outside_support = [&](data_size_t i) {
+				return y_data[i] > 0. && !(has_weights_ && weights_[i] == 0.) && log_minus_xi + std::log(y_data[i]) >= location_par[i];
+			};
+			int num_outside = 0;
+#pragma omp parallel for schedule(static) reduction(+:num_outside)
+			for (data_size_t i = 0; i < num_data_; ++i) {
+				if (is_outside_support(i)) {
+					num_outside++;
+				}
+			}
+			if (num_outside == 0) {
+				return false;
+			}
+			vec_t mode_increase = vec_t::Zero(dim_mode_per_set_re_);
+			for (data_size_t i = 0; i < num_data_; ++i) {
+				if (!is_outside_support(i)) {
+					continue;
+				}
+				const double location_par_increase = log_minus_xi + std::log(2. * y_data[i]) - location_par[i];
+				if (use_random_effects_indices_of_data_) {
+					const data_size_t j = random_effects_indices_of_data_[i];
+					mode_increase[j] = std::max(mode_increase[j], location_par_increase);
+				}
+				else if (use_Z_) {
+					for (sp_mat_t::InnerIterator it(*Zt_, i); it; ++it) {
+						if (it.value() > 0.) {
+							mode_increase[it.row()] = std::max(mode_increase[it.row()], location_par_increase / it.value());
+						}
+					}
+				}
+				else {
+					mode_increase[i] = location_par_increase;
+				}
+			}
+			mode_.head(dim_mode_per_set_re_) += mode_increase;
+			return true;
+		}//end MoveModeIntoSupport
 
 		/*!
 		* \brief Acceptance test of the backtracking line search of the mode update: the candidate mode is accepted
@@ -7889,28 +9113,98 @@ namespace GPBoost {
 
 		/*!
 		* \brief Calculate dlog|Sigma W + I|/dtheta_j, using stochastic trace estimation and variance reduction.
-		* \param num_data Number of data points
+		*		The stochastic trace is the mean of y_i^T dSigma^-1 x_i over the columns of blocks Y and X, which are
+		*		(Sigma^-1 + W)^-1 Z and P^-1 Z for the preconditioners "vadu" and "incomplete_cholesky", and
+		*		Sigma (Sigma + W^-1)^-1 Z and Sigma P^-1 Z for the preconditioners of Sigma + W^-1
 		* \param num_comps_total Total number of random effect components (= number of GPs)
 		* \param j Index of current covariance parameter in vector theta
-		* \param SigmaI_deriv_rm Derivative of Sigma^(-1) wrt. theta_j
-		* \param B_grad_j Derivatives of matrices B ( = derivative of matrix -A) for Vecchia approximation wrt. theta_j
+		* \param SigmaI_deriv Derivative of Sigma^(-1) wrt. theta_j
 		* \param D_grad_j Derivatives of matrices D for Vecchia approximation wrt. theta_j
 		* \param D_inv_plus_W_inv_diag Preconditioner "Sigma_inv_plus_BtWB": diagonal of (D^(-1) + W)^(-1)
-		* \param PI_Z Preconditioner "Sigma_inv_plus_BtWB": P^(-1) Z
-		* \param WI_PI_Z Preconditioner "piv_chol_on_Sigma": W^(-1) P^(-1) Z
+		* \param trace_Y Block Y
+		* \param B_trace_Y B Y
+		* \param trace_X Block X
+		* \param B_trace_X B X
 		* \param[out] d_log_det_Sigma_W_plus_I_d_cov_pars Solution for dlog|Sigma W + I|/dtheta_j
 		*/
-		void CalcLogDetStochDerivCovParVecchia(const data_size_t& num_data,
-			const int& num_comps_total,
+		void CalcLogDetStochDerivCovParVecchia(const int& num_comps_total,
 			const int& j,
-			const sp_mat_rm_t& SigmaI_deriv_rm,
-			const sp_mat_t& B_grad_j,
+			const VecchiaPrecisionDerivative& SigmaI_deriv,
 			const sp_mat_t& D_grad_j,
 			const vec_t& D_inv_plus_W_inv_diag,
-			const den_mat_t& PI_Z,
-			const den_mat_t& WI_PI_Z,
-			double& d_log_det_Sigma_W_plus_I_d_cov_pars,
-			int ind_set_re = 0) const;
+			const den_mat_t& trace_Y,
+			const den_mat_t& B_trace_Y,
+			const den_mat_t& trace_X,
+			const den_mat_t& B_trace_X,
+			double& d_log_det_Sigma_W_plus_I_d_cov_pars) const;
+
+		/*!
+		* \brief Derivative of the precision matrix of the Vecchia approximation of the residual process of a full-scale Vecchia
+		*		approximation with respect to a covariance parameter
+		* \param num_comps_total Total number of random effect components (= number of GPs)
+		* \param ipar Index of the covariance parameter
+		* \param B_grad Derivatives of B
+		* \param D_grad Derivatives of D
+		* \param D_inv_diag Diagonal of D^-1, which must exist as long as the returned object
+		*/
+		VecchiaPrecisionDerivative PrecisionDerivativeFSVA(int num_comps_total,
+			int ipar,
+			const std::vector<sp_mat_t>& B_grad,
+			const std::vector<sp_mat_t>& D_grad,
+			const vec_t& D_inv_diag) const;
+
+		/*!
+		* \brief Derivative of the precision matrix Sigma^-1 = P - P C M^-1 C^T P of a full-scale Vecchia approximation with respect to
+		*		a covariance parameter times X, where P = B^T D^-1 B is the precision matrix of the Vecchia approximation of the residual
+		*		process, C the cross-covariance between the data and the inducing points, and M = Sigma_ip + C^T P C. P is applied as
+		*		B^T D^-1 (B X) instead of being formed, since it has several times the non-zeros of B
+		* \param SigmaI_deriv Derivative dP of P
+		* \param cross_cov C
+		* \param cross_cov_grad Derivative dC of C
+		* \param Bt_D_inv_B_cross_cov P C
+		* \param chol_fact_sigma_woodbury Cholesky factor of M
+		* \param sigma_woodbury_grad Derivative dM of M
+		* \param X Matrix with one row per data point
+		* \param[out] SigmaI_deriv_X dSigma^-1 X
+		*/
+		void CalcPrecisionDerivativeFSVATimes(const VecchiaPrecisionDerivative& SigmaI_deriv,
+			const den_mat_t& cross_cov,
+			const den_mat_t& cross_cov_grad,
+			const den_mat_t& Bt_D_inv_B_cross_cov,
+			const chol_den_mat_t& chol_fact_sigma_woodbury,
+			const den_mat_t& sigma_woodbury_grad,
+			const Eigen::Ref<const den_mat_t>& X,
+			den_mat_t& SigmaI_deriv_X) const;
+
+		/*!
+		* \brief Derivative of the low-rank matrix C Sigma_ip^-1 C^T with respect to a covariance parameter times X, where C is the
+		*		cross-covariance between the data and the inducing points and Sigma_ip the covariance matrix of the inducing points
+		* \param cross_cov_grad Derivative dC of C
+		* \param sigma_ip_inv_cross_cov_T Sigma_ip^-1 C^T
+		* \param sigma_ip_grad Derivative of Sigma_ip
+		* \param sigma_ip_inv_cross_cov_T_X Sigma_ip^-1 C^T X
+		* \param X Matrix with one row per data point
+		* \param[out] low_rank_deriv_X d(C Sigma_ip^-1 C^T) X
+		*/
+		void CalcLowRankDerivativeTimes(const den_mat_t& cross_cov_grad,
+			const den_mat_t& sigma_ip_inv_cross_cov_T,
+			const den_mat_t& sigma_ip_grad,
+			const den_mat_t& sigma_ip_inv_cross_cov_T_X,
+			const den_mat_t& X,
+			den_mat_t& low_rank_deriv_X) const;
+
+		/*!
+		* \brief Add the diagonal of Sigma - C Sigma_ip^-1 C^T of the 'fitc' preconditioner to a vector, where C is the cross-covariance
+		*		between the data and the inducing points and Sigma_ip the covariance matrix of the inducing points
+		* \param re_comp_cross_cov Component of C (its coordinates are those of the data)
+		* \param sigma_ip_stable Sigma_ip with jitter
+		* \param chol_ip_cross_cov L^-1 C^T, where L is the Cholesky factor of Sigma_ip
+		* \param[in,out] fitc_diag Vector to which the diagonal is added
+		*/
+		void AddFITCResidualDiagonal(const RECompGP<den_mat_t>& re_comp_cross_cov,
+			const den_mat_t& sigma_ip_stable,
+			const den_mat_t& chol_ip_cross_cov,
+			vec_t& fitc_diag) const;
 
 		/*!
 		* \brief Calculate dlog|Sigma W + I|/daux, using stochastic trace estimation and variance reduction.
@@ -8240,12 +9534,11 @@ namespace GPBoost {
 			double rho) const {
 			const double inv_scale = 1. / aux_pars_[0];
 			double loss = 0.;
-#pragma omp parallel for schedule(static) if (num_data_ >= 128) reduction(+:loss)
-			for (data_size_t i = 0; i < num_data_; ++i) {
+			ParallelSumIf(num_data_ >= 128, num_data_, [&](data_size_t i, double& loss) {
 				const double w = has_weights_ ? weights_[i] : 1.;
 				const double diff = z[i] - v[i];
 				loss += w * inv_scale * ((z[i] > 0.) ? quantile_ * z[i] : (quantile_ - 1.) * z[i]) + 0.5 * rho * diff * diff;
-			}
+			}, loss);
 			return 0.5 * mode.dot(Qmode) + loss;
 		}//end CalcAsymLaplaceReducedALMObjective
 
@@ -8549,6 +9842,8 @@ namespace GPBoost {
 		bool na_or_inf_during_last_call_to_find_mode_ = false;
 		/*! \brief If true, NA or Inf has occurred during the second last call to find mode when mode_previous_value_ was calculated */
 		bool na_or_inf_during_second_last_call_to_find_mode_ = false;
+		/*! \brief Message of a Cholesky factorization that has failed in the last call to find the mode (empty if none has failed), see 'SetNAOrInfFailedCholeskyModeFinding()' */
+		string_t failed_cholesky_mode_finding_message_;
 		/*! \brief Normalizing constant of the log-likelihood (not all likelihoods have one) */
 		double log_normalizing_constant_;
 		/*! \brief If true, the function 'CalculateLogNormalizingConstant' has been called */
@@ -8597,7 +9892,11 @@ namespace GPBoost {
 		// (sub-differential) MAP optimality conditions. If enabled, the mode is certified with an exact KKT check after
 		// the quasi-Newton loop and, if the check fails, refined with a semismooth Newton method applied to the
 		// subproblems of an augmented Lagrangian method, optionally warm started by an alternating direction method of
-		// multipliers at a fixed penalty (see 'RefineModeAsymLaplaceSSNALM').
+		// multipliers at a fixed penalty (see 'RefineModeAsymLaplaceSSNALM'). This makes the approximate marginal
+		// likelihood a well-defined function of the parameters, i.e., independent of the path taken by the optimizer and
+		// of the number of threads, at the price of additional linear solves during mode finding. This matters for
+		// standard errors and for likelihood-based model comparison, but it does not necessarily improve predictive
+		// accuracy; increasing 'max_num_restarts_lbfgs' can be a cheaper way of avoiding poor optima.
 		// Note: the active-set curvature 'rho * Z^T A Z' of the semismooth Newton system, and the corresponding 'rho * Z^T Z'
 		//		of the ADMM system, exist only to solve the augmented Lagrangian subproblem. They are not used as the
 		//		curvature of the Laplace approximation.
@@ -8690,8 +9989,10 @@ namespace GPBoost {
 		string_t regression_base_type_ = "gaussian";
 		string_t egpd_base_type_ = "gaussian";
 		EGPDVariant egpd_variant_ = EGPDVariant::kGPD;
-		static constexpr double TWEEDIE_POWER_LOWER_ = 1.01;
-		static constexpr double TWEEDIE_POWER_UPPER_ = 1.99;
+		static constexpr double TWEEDIE_POWER_LOWER_ = 1.001;
+		static constexpr double TWEEDIE_POWER_UPPER_ = 1.999;
+		/*! \brief An estimated power closer than this to a bound of (TWEEDIE_POWER_LOWER_, TWEEDIE_POWER_UPPER_) gives a warning */
+		static constexpr double TWEEDIE_POWER_BOUNDARY_TOL_ = 1e-3;
 		double tweedie_sum_d_log_a_rho_ = 0.;
 		double tweedie_sum_d_log_a_theta_ = 0.;
 		// Snapshot of (phi, p) that the cached normalizer aggregates above correspond to; used to verify cache freshness in CalcGradNegLogLikAuxPars.
@@ -8800,6 +10101,10 @@ namespace GPBoost {
 		bool can_use_first_deriv_log_like_for_pred_mean_ = true;
 		/*! \brief If true, the degrees of freedom (df) are also estimated for the "t" likelihood */
 		bool estimate_df_t_ = true;
+		/*! \brief Upper limit for initial degrees of freedom of the "t" likelihood from a model without random effects (see 'LimitInitialAuxParsFromModelWithoutRandomEffects') */
+		static constexpr double MAX_INITIAL_DF_T_ = 10.;
+		/*! \brief Upper limit for the initial power of the Tweedie likelihoods from a model without random effects (see 'LimitInitialAuxParsFromModelWithoutRandomEffects') */
+		static constexpr double MAX_INITIAL_POWER_TWEEDIE_ = 1.9;
 		/*! \brief If true, a Gaussian likelihood is estimated using this file */
 		bool use_likelihoods_file_for_gaussian_ = false;
 		/*! \brief If true, the function 'CalcFirstDerivInformationLocPar_PerSample' has been called before */
@@ -8934,10 +10239,39 @@ namespace GPBoost {
 		sp_mat_rm_t D_inv_rm_;
 		/*! \brief Row-major matrix of B^T D^(-1)*/
 		sp_mat_rm_t B_t_D_inv_rm_;
+		/*!
+		* \brief Incremented whenever B_rm_, B_t_D_inv_rm_, or D_inv_B_rm_ change, so that their copies on the GPU are updated. For the
+		*		VIF approximation, also the copy of the low-rank factor of the mode finding (chol_ip_cross_cov) is updated with it
+		*/
+		int64_t vecchia_factors_version_ = 0;
+		/*! \brief Incremented whenever D_inv_plus_W_B_rm_ changes */
+		int64_t vadu_preconditioner_version_ = 0;
+		/*! \brief Incremented whenever diagonal_approx_inv_preconditioner_ and chol_fact_woodbury_preconditioner_ of the "fitc" preconditioner change */
+		int64_t fitc_preconditioner_version_ = 0;
+		/*! \brief If true, the GPU is used where it is supported, see 'SetUseGPU()' */
+		bool use_gpu_ = false;
+#ifdef USE_CUDA_GP
+		/*! \brief Copies of the operators of the conjugate gradient algorithms on the GPU (B_rm_, B_t_D_inv_rm_, and D_inv_plus_W_B_rm_, or SigmaI_plus_ZtWZ_rm_ and its preconditioner) and their work space there */
+		CGDevice cg_device_;
+#endif
+#ifdef USE_CUDSS
+		/*! \brief Cholesky factor of Sigma^-1 + W of the Vecchia-Laplace approximation on the GPU, see 'FactorizeSigmaIPlusWVecchia()' */
+		SparseCholeskyDevice chol_fact_SigmaI_plus_ZtWZ_vecchia_gpu_;
+		/*! \brief Row pointers of the lower triangle of Sigma^-1 + W in CSR format for the factorization on the GPU */
+		std::vector<int> chol_vecchia_gpu_lower_row_ptr_;
+		/*! \brief If true, the last factorization of Sigma^-1 + W exists only on the GPU, and SigmaI_plus_W_vecchia_ is its matrix after the mode finding */
+		bool chol_fact_vecchia_on_gpu_only_ = false;
+		/*! \brief Sigma^-1 + W of the last factorization on the GPU, for its factorization on the CPU when a calculation after the mode finding needs it */
+		sp_mat_t SigmaI_plus_W_vecchia_;
+		/*! \brief If true, the GPU has failed, and Sigma^-1 + W is factorized on the CPU */
+		bool chol_vecchia_gpu_failed_ = false;
+#endif
 
 		//ITERATIVE MATRIX INVERSION + RANDOM EFFECTS
 		/*! \brief Row-major version of Inverse covariance matrix of latent random effect. */
 		sp_mat_rm_t SigmaI_plus_ZtWZ_rm_;
+		/*! \brief Incremented whenever SigmaI_plus_ZtWZ_rm_ and its preconditioner change, so that their copies on the GPU are updated */
+		int64_t re_system_version_ = 0;
 		/*! Matrix to store (Sigma^(-1) + Z^T W Z)^(-1) (z_1, ..., z_t) calculated in CGTridiagRandomEffects() for later use in the stochastic trace approximation when calculating the gradient*/
 		den_mat_t SigmaI_plus_ZtWZ_inv_RV_;
 		/*! \brief For SSOR preconditioner - lower.triangular(Sigma^-1 + Z^T W Z) times diag(Sigma^-1 + Z^T W Z)^(-0.5)*/
@@ -8948,10 +10282,35 @@ namespace GPBoost {
 		sp_mat_rm_t L_SigmaI_plus_ZtWZ_rm_;
 		/*! \brief For diagonal preconditioner - diag(Sigma^-1 + Z^T W Z)^(-1)*/
 		vec_t SigmaI_plus_ZtWZ_inv_diag_;
+		/*! \brief If true, 'CalcSigmaIPlusZtWZ()' sums the stored contributions instead of calculating a sparse matrix product */
+		bool use_ZtWZ_contrib_ = false;
+		/*! \brief Sparsity pattern of Sigma^-1 + Z^T W Z, see 'CalcSigmaIPlusZtWZ()' */
+		sp_mat_t SigmaI_plus_ZtWZ_pattern_;
+		/*! \brief Entry p of 'SigmaI_plus_ZtWZ_pattern_' is the sum of the contributions ZtWZ_contrib_start_[p], ..., ZtWZ_contrib_start_[p + 1] - 1 */
+		std::vector<int> ZtWZ_contrib_start_;
+		/*! \brief Observation i of a contribution Z^T(k, i) W_i Z(i, l) */
+		std::vector<int> ZtWZ_contrib_obs_;
+		/*! \brief Positions of Z^T(k, i) and Z^T(l, i) of a contribution in the values of 'Zt_' */
+		std::vector<int> ZtWZ_contrib_pos_row_;
+		std::vector<int> ZtWZ_contrib_pos_col_;
+		/*! \brief Positions of the entries of Sigma^-1 in 'SigmaI_plus_ZtWZ_pattern_' and in its row-major storage */
+		std::vector<int> SigmaI_pos_in_pattern_;
+		std::vector<int> SigmaI_pos_in_pattern_rm_;
+		/*! \brief Incremented whenever 'SigmaI_plus_ZtWZ_pattern_' and the contributions are determined again */
+		int64_t SigmaI_plus_ZtWZ_pattern_version_ = 0;
+		/*! \brief Version of 'SigmaI_plus_ZtWZ_pattern_' whose sparsity pattern 'SigmaI_plus_ZtWZ_rm_' has, or -1 if it has been calculated without the contributions */
+		int64_t SigmaI_plus_ZtWZ_rm_pattern_version_ = -1;
+		/*! \brief Version of 'SigmaI_plus_ZtWZ_pattern_' for which 'P_SSOR_L_D_sqrt_inv_rm_' and 'P_SSOR_diag_pos_' have been determined, or -1 */
+		int64_t P_SSOR_pattern_version_ = -1;
+		/*! \brief Positions of the diagonal entries in the values of 'SigmaI_plus_ZtWZ_rm_' */
+		std::vector<int> P_SSOR_diag_pos_;
+		/*! \brief Sparsity pattern of Sigma^-1 and the matrix Z^T for which 'SigmaI_plus_ZtWZ_pattern_' has been determined */
+		std::vector<int> SigmaI_pattern_outer_;
+		std::vector<int> SigmaI_pattern_inner_;
+		const sp_mat_t* Zt_of_SigmaI_plus_ZtWZ_pattern_ = nullptr;
+		int num_entries_Zt_of_pattern_ = 0;
 
 		//B) RANDOM VECTOR VARIABLES
-		/*! Random number generator used to generate rand_vec_trace_I_ */
-		RNG_t cg_generator_;
 		/*! See counter for parallel RNG */
 		uint64_t cg_generator_counter_ = 0;
 		/*! If reuse_rand_vec_trace_ is true and rand_vec_trace_I_ has been generated for the first time, then saved_rand_vec_trace_ is set to true */
@@ -8976,6 +10335,10 @@ namespace GPBoost {
 		chol_den_mat_t chol_fact_I_k_plus_Sigma_L_kt_W_Sigma_L_k_vecchia_;
 		/*! \brief Sigma_inv_plus_BtWB (P = B^T (D^(-1) + W) B): matrix that contains the product (D^(-1) + W) B */
 		sp_mat_rm_t D_inv_plus_W_B_rm_;
+		/*! \brief Information that was used for finding the mode (e.g., the Fisher information) if it is replaced by another one
+		*		(e.g., the observed Hessian) after the mode finding with iterative methods, see 'InformationForPreconditioner()'.
+		*		Empty otherwise */
+		vec_t information_ll_mode_finding_;
 		/*! \brief zero_infill_incomplete_cholesky (P = L^T L): sparse cholesky factor L of matrix L^T L =  B^T D^(-1) B + W*/
 		sp_mat_rm_t L_SigmaI_plus_W_rm_;
 		/*! \brief B of vecchia preconditioner */

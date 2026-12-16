@@ -244,6 +244,13 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_equal(gp_model$get_num_optim_iter(), gp_model_no_offset$get_num_optim_iter())
     expect_lt(sum(abs(pred$mu-pred_no_offset$mu)),TOLERANCE_STRICT)
     expect_lt(sum(abs(as.vector(pred$cov)-as.vector(pred_no_offset$cov))),TOLERANCE_STRICT)
+    # A fit without an offset replaces the offset of a previous fit. The predictions used the previous offset.
+    #   The fit starts at the previous estimates, so 'lbfgs' stops after its first iteration with a warning
+    capture.output(fit(gp_model, y = y, params = params), file='NUL')
+    pred <- predict(gp_model, group_data_pred = group_test, cov_pars = cov_pars_pred, predict_cov_mat = TRUE)
+    expect_lt(sum(abs(pred$mu-pred_no_offset$mu)),TOLERANCE_STRICT)
+    expect_lt(sum(abs(as.vector(pred$cov)-as.vector(pred_no_offset$cov))),TOLERANCE_STRICT)
+    expect_false(gp_model$model_to_list()$has_offset)
   })
   
   test_that("Predictive covariance matrices of a single grouped random effect with repeated groups and weights ", {
@@ -1335,6 +1342,42 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
 
   })
 
+  test_that("Grouped random effects that explain almost all of the variance", {
+
+    # Balanced random intercepts with an error variance of about 10^-6 times the random effect variance. Squared
+    #   norms of differences expanded as ||a||^2 - 2 a^T b + ||b||^2 lost all digits of the gradient and of the Fisher
+    #   information here, and the variances of the training data random effects were NaN
+    num_groups <- 20
+    group_size <- 100
+    group_bal <- rep(1:num_groups, each = group_size)
+    y_bal <- rep(seq(-2, 2, length.out = num_groups), each = group_size) +
+      0.001 * qnorm(sim_rand_unif(n = num_groups * group_size, init_c = 0.37))
+    # Maximum likelihood estimates in closed form, since the group means and the contrasts within the groups are independent
+    group_means <- as.vector(tapply(y_bal, group_bal, mean))
+    noise_mle <- sum((y_bal - group_means[group_bal])^2) / (num_groups * (group_size - 1))
+    re_mle <- mean(group_means^2) - noise_mle / group_size
+    for (optimizer in c("lbfgs", "fisher_scoring")) {
+      gp_model <- fitGPModel(group_data = group_bal, y = y_bal, params = list(optimizer_cov = optimizer))
+      expect_lt(max(abs(as.vector(gp_model$get_cov_pars()) / c(noise_mle, re_mle) - 1)), TOLERANCE_MEDIUM)
+    }
+    # Variances and standard errors at given parameters. A fit with maxit = 0 does not factorize the covariance matrix,
+    #   neg_log_likelihood() does
+    cov_pars <- c(1e-6, 1)
+    gp_model <- GPModel(group_data = group_bal)
+    gp_model$neg_log_likelihood(cov_pars = cov_pars, y = y_bal)
+    fit(gp_model, y = y_bal, params = list(init_cov_pars = cov_pars, maxit = 0))
+    training_data_random_effects <- predict_training_data_random_effects(gp_model, predict_var = TRUE)
+    expected_var <- 1 / (1 / cov_pars[2] + group_size / cov_pars[1])
+    expect_lt(max(abs(training_data_random_effects[, 2] / expected_var - 1)), TOLERANCE_STRICT)
+    # Fisher information from the eigenvalues of the covariance matrix: the error variance for the contrasts within
+    #   the groups and the error variance plus group_size times the random effect variance for the group means
+    info_group_means <- num_groups / (2 * (cov_pars[1] + group_size * cov_pars[2])^2)
+    FI <- matrix(c(info_group_means + num_groups * (group_size - 1) / (2 * cov_pars[1]^2), group_size * info_group_means,
+                   group_size * info_group_means, group_size^2 * info_group_means), nrow = 2)
+    std_err <- as.vector(gp_model$get_cov_pars(std_err = TRUE)["Std. err.", ])
+    expect_lt(max(abs(std_err / sqrt(diag(solve(FI))) - 1)), TOLERANCE_STRICT)
+  })
+
 
   test_that("Grouped random coefficient without an intercept random effect and several clusters ", {
 
@@ -1384,6 +1427,63 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                           diag(prior_cov_cl_dc - prior_cov_cl_dc %*% solve(psi_cl_dc, prior_cov_cl_dc)))),
                 TOLERANCE_MEDIUM)
     }
+  })
+
+  test_that("An error instead of a crash if the sparse Cholesky factor is too large for CHOLMOD ", {
+    # Randomly crossed grouped random effects: the Cholesky factor of Sigma^-1 + Z^T W Z of the Laplace approximation
+    #   has more than 2^31 - 1 nonzero entries, which the 32-bit integers of CHOLMOD cannot index. CHOLMOD finds this in
+    #   the symbolic analysis (a few seconds), before the numerical factorization
+    set.seed(1)
+    num_levels <- 80000
+    n <- 8 * num_levels
+    group_data_large <- cbind(sample.int(num_levels, n, replace = TRUE), sample.int(num_levels, n, replace = TRUE))
+    y_large <- as.numeric(runif(n) < 0.5)
+    gp_model <- GPModel(group_data = group_data_large, likelihood = "bernoulli_logit",
+                        matrix_inversion_method = "cholesky")
+    expect_error(gp_model$neg_log_likelihood(cov_pars = c(1, 1), y = y_large),
+                 "more nonzero entries than CHOLMOD can index")
+  })
+
+  test_that("A new fit of a loaded model uses the saved maximal number of iterations", {
+    # Loading a model fits it with maxit = 0, and a new fit of the loaded model did not estimate the parameters.
+    #   Further, its predictions and its log-likelihood remained those of the saved model
+    y <- as.vector(Z1 %*% b1) + xi
+    y_new <- 3 * y
+    for (maxit in c(-999, 5)) {
+      params <- DEFAULT_OPTIM_PARAMS
+      params$maxit <- maxit
+      # maxit = 5 gives a convergence warning
+      capture.output(gp_model <- fitGPModel(group_data = group, y = y, params = params), file='NUL')
+      filename <- tempfile(fileext = ".json")
+      saveGPModel(gp_model, filename = filename)
+      gp_model_loaded <- loadGPModel(filename = filename)
+      expect_equal(gp_model_loaded$get_optim_params()$maxit, maxit)
+      # The loaded model starts from the saved estimates
+      gp_model$set_optim_params(params = list(init_cov_pars = gp_model$get_cov_pars()))
+      gp_model$fit(y = y_new)
+      gp_model_loaded$fit(y = y_new)
+      expect_gt(gp_model_loaded$get_num_optim_iter(), 0)
+      expect_equal(gp_model_loaded$get_num_optim_iter(), gp_model$get_num_optim_iter())
+      expect_lt(sum(abs(gp_model_loaded$get_cov_pars() - gp_model$get_cov_pars())), TOLERANCE_STRICT)
+      expect_lt(abs(gp_model_loaded$get_current_neg_log_likelihood() - gp_model$get_current_neg_log_likelihood()),
+                TOLERANCE_STRICT)
+      pred_loaded <- predict(gp_model_loaded, group_data_pred = c(1, 2, 3, -1), predict_var = TRUE)
+      pred <- predict(gp_model, group_data_pred = c(1, 2, 3, -1), predict_var = TRUE)
+      expect_lt(sum(abs(pred_loaded$mu - pred$mu)), TOLERANCE_STRICT)
+      expect_lt(sum(abs(pred_loaded$var - pred$var)), TOLERANCE_STRICT)
+    }
+  })
+
+  test_that("A fit with maxit = 0 returns the initial intercept", {
+    # The intercept that the fit calculates if no initial coefficients are given was not returned, and the coefficients
+    #   were uninitialized
+    y <- 5 + as.vector(Z1 %*% b1) + xi
+    capture.output( gp_model <- fitGPModel(group_data = group, y = y, X = X,
+                                           params = list(maxit = 0, init_cov_pars = c(0.5, 1),
+                                                         init_coef_aux_pars_from_iid_model = FALSE)), file = 'NUL')
+    expect_lt(sum(abs(as.vector(gp_model$get_coef()) - c(mean(y), 0))), TOLERANCE_STRICT)
+    pred <- predict(gp_model, group_data_pred = -1, X_pred = matrix(c(1, 0.5), nrow = 1))
+    expect_lt(abs(pred$mu - mean(y)), TOLERANCE_STRICT)
   })
 
 }

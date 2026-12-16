@@ -282,6 +282,8 @@ GPBOOST_C_EXPORT int LGBM_DatasetGetSubset(const DatasetHandle handle,
 
 /*!
  * \brief Save feature names to dataset.
+ * \note Spaces and line breaks in the names are replaced with ``_``. The names should be UTF-8 encoded,
+ *       as they are written unchanged into the JSON dump of a model.
  * \param handle Handle of dataset
  * \param feature_names Feature names
  * \param num_feature_names Number of feature names
@@ -566,6 +568,29 @@ GPBOOST_C_EXPORT int LGBM_BoosterUpdateOneIterCustom(BoosterHandle handle,
  * \return 0 when succeed, -1 when failure happens
  */
 GPBOOST_C_EXPORT int LGBM_BoosterRollbackOneIter(BoosterHandle handle);
+
+/*!
+ * \brief Set the covariance and auxiliary parameters of the GP model of a booster to their values after a boosting iteration
+ *        of the current training (e.g., the best iteration of early stopping). Nothing is done if the booster has no GP
+ *        model or if the values of this iteration are not available.
+ * \param handle Handle of booster
+ * \param num_iteration Number of iterations of the model whose parameters are set
+ * \return 0 when succeed, -1 when failure happens
+ */
+GPBOOST_C_EXPORT int LGBM_GPBoosterSetGPModelParsOfIteration(BoosterHandle handle,
+                                                             int num_iteration);
+
+/*!
+ * \brief Get the number of boosting iterations of the model whose covariance and auxiliary parameters are currently set in
+ *        the GP model of a booster. Training and the evaluation of metrics use the parameters of the current iteration,
+ *        also when the parameters of another iteration have been set.
+ * \param handle Handle of booster
+ * \param[out] out_iteration Number of iterations, or -1 if the booster has no GP model or if the parameters of its
+ *             iterations are not available (e.g., for a booster loaded from a file)
+ * \return 0 when succeed, -1 when failure happens
+ */
+GPBOOST_C_EXPORT int LGBM_GPBoosterGetGPModelParsIteration(BoosterHandle handle,
+                                                           int* out_iteration);
 
 /*!
  * \brief Get index of the current boosting iteration.
@@ -1520,6 +1545,7 @@ GPBOOST_C_EXPORT int GPB_OptimLinRegrCoefCovPar(REModelHandle handle,
 * \param y_data Response variable data
 * \param cov_pars Values for covariance parameters of RE components
 * \param fixed_effects Fixed effects component of location parameter for observed data (only used for non-Gaussian data). For Gaussian data, this is ignored
+* \param aux_pars Additional likelihood parameters (e.g., shape parameter of a gamma likelihood). They become the current values of the model, but not initial values for its estimation. If nullptr, the current values are used
 * \param[out] negll Negative log-likelihood
 * \return 0 when succeed, -1 when failure happens
 */
@@ -1527,6 +1553,7 @@ GPBOOST_C_EXPORT int GPB_EvalNegLogLikelihood(REModelHandle handle,
     const double* y_data,
     double* cov_pars,
     const double* fixed_effects,
+    const double* aux_pars,
     double* negll);
 
 /*!
@@ -1601,17 +1628,6 @@ GPBOOST_C_EXPORT int GPB_GetNumIt(REModelHandle handle,
     int* num_it);
 
 /*!
-* \brief Check whether the library has been compiled with support for the modified Bessel function
-*   of the second kind 'std::cyl_bessel_k'. This is a C++17 feature which is, e.g., not provided by
-*   libc++ (the standard library used by clang on macOS and in the clang sanitizer containers).
-*   Covariance functions with a general (non-fixed) smoothness require it.
-*   Note: You should pre-allocate memory for has_bessel (length = 1)
-* \param[out] has_bessel 1 if 'std::cyl_bessel_k' is available, 0 otherwise
-* \return 0 when succeed, -1 when failure happens
-*/
-GPBOOST_C_EXPORT int GPB_HasStdCylBesselK(int* has_bessel);
-
-/*!
 * \brief Get the current maximum number of threads of OpenMP, as returned by 'omp_get_max_threads()'. A team
 *   of threads can be smaller than this if the OpenMP runtime limits it, in particular through the limit of the
 *   contention group ('OMP_THREAD_LIMIT')
@@ -1679,7 +1695,67 @@ GPBOOST_C_EXPORT int GPB_SetDefaultNumParallelThreads(int num_threads);
 GPBOOST_C_EXPORT int GPB_SuppressAutoNumParallelThreadsMessage();
 
 /*!
-* \brief Set the data used for making predictions (useful if the same data is used repeatedly, e.g., in validation of GPBoost)
+* \brief Use a BLAS and LAPACK library for dense Cholesky factorizations, inverses, and triangular solves and for the
+*   dense kernels of the sparse Cholesky factorization: OpenBLAS (also with the symbol prefix 'scipy_'), Intel MKL
+*   (mkl_rt), or Apple's Accelerate. Nothing changes if the file cannot be loaded, is none of them, or uses 64-bit
+*   integers, or if the environment variable GPBOOST_BLAS is "builtin"
+* \param library_path Path of the shared library file (UTF-8)
+* \param[out] success 1 if the library is used from now on and 0 otherwise
+* \return 0 when succeed, -1 when failure happens
+*/
+GPBOOST_C_EXPORT int GPB_LoadBLAS(const char* library_path,
+    int* success);
+
+/*!
+* \brief Set whether a registered BLAS library is used for dense matrix calculations
+* \param blas "auto" (a registered BLAS library is used) or "builtin" (GPBoost's own code is used)
+* \return 0 when succeed, -1 when failure happens
+*/
+GPBOOST_C_EXPORT int GPB_SetBLAS(const char* blas);
+
+/*!
+* \brief Get a description of the BLAS library that is used for dense matrix calculations: the configuration of
+*   OpenBLAS, the version of Intel MKL, or "Accelerate", and "builtin" if GPBoost uses its own code
+* \param buffer_len Length of the pre-allocated buffer out_str
+* \param[out] out_len Length of the description including the terminating null character
+* \param[out] out_str Description. It is only written if buffer_len >= out_len
+* \return 0 when succeed, -1 when failure happens
+*/
+GPBOOST_C_EXPORT int GPB_GetBLAS(int buffer_len,
+    int* out_len,
+    char* out_str);
+
+/*!
+* \brief Get whether a model with GPU_use = true uses the GPU, i.e., whether the library has been built with CUDA and a
+*   CUDA device can be used
+* \param[out] available 1 if the GPU can be used and 0 otherwise
+* \return 0 when succeed, -1 when failure happens
+*/
+GPBOOST_C_EXPORT int GPB_CUDAAvailable(int* available);
+
+/*!
+* \brief Get the numbers of operations that models with GPU_use = true have attempted on the GPU and completed there, per kind
+*   of operation, since the library has been loaded or the counts have been reset. An operation that has been attempted but
+*   not completed has been computed on the CPU
+* \param buffer_len String buffer length, if ``buffer_len < out_len``, you should re-allocate buffer
+* \param[out] out_len Length of the description including the terminating null character
+* \param[out] out_str One line "<operation> <attempted> <completed>" per kind of operation. It is only written if
+*   buffer_len >= out_len
+* \return 0 when succeed, -1 when failure happens
+*/
+GPBOOST_C_EXPORT int GPB_GetGPUOperationCounts(int buffer_len,
+    int* out_len,
+    char* out_str);
+
+/*!
+* \brief Set the counts of GPB_GetGPUOperationCounts() to zero
+* \return 0 when succeed, -1 when failure happens
+*/
+GPBOOST_C_EXPORT int GPB_ResetGPUOperationCounts();
+
+/*!
+* \brief Set the data used for making predictions (useful if the same data is used repeatedly, e.g., in validation of GPBoost).
+*        Data that is not given (nullptr) is kept if the number of data points is the same as before, and removed otherwise
 * \param handle Handle of REModel
 * \param num_data_pred Number of data points for which predictions are made
 * \param cluster_ids_data_pred IDs / labels indicating independent realizations of Gaussian processes (same values = same process realization) for which predictions are to be made
@@ -1716,14 +1792,21 @@ GPBOOST_C_EXPORT int GPB_SetPredictionData(REModelHandle handle,
 
 /*!
 * \brief Make predictions: calculate conditional mean and variances or covariance matrix
-*		 Note: You should pre-allocate memory for out_predict
-*			   Its length is equal to num_data_pred if only the conditional mean is predicted (predict_cov_mat==false && predict_var==false)
-*			   or num_data_pred * (1 + num_data_pred) if the predictive covariance matrix is also calculated (predict_cov_mat==true)
-*			   or num_data_pred * 2 if predictive variances are also calculated (predict_var==true)
+*		 Note: You should pre-allocate memory for out_predict. Let K be the number of location parameter blocks of the
+*			   likelihood (e.g., 2 for "gaussian_heteroscedastic": the mean and the log-error variance) if predict_response==false
+*			   and K = 1 otherwise. The length of out_predict is
+*			   num_data_pred * K (predictive means, not if sample_prior==true)
+*			   + num_data_pred * num_data_pred (if predict_cov_mat==true) or num_data_pred * K (if predict_var==true)
+*			   + num_data_pred * num_post_samples (if sample_posterior==true) + num_data * num_prior_samples (if sample_prior==true)
+*		 Compatibility: up to version 1.8.0, only the first block was returned (K = 1 also if predict_response==false). Clients
+*			   that allocate out_predict for these likelihoods have to be adapted, as out_predict has no length argument
 * \param handle Handle of REModel
 * \param y_data Response variable for observed data
 * \param num_data_pred Number of data points for which predictions are made
-* \param[out] out_predict Predictive mean at prediction points followed by the predictive covariance matrix in column-major format (if predict_cov_mat==true) or the predictive variances (if predict_var==true)
+* \param[out] out_predict Predictive means at prediction points of the K blocks (one block after the other) followed by
+*				the predictive covariance matrix of the first block in column-major format (if predict_cov_mat==true) or the predictive
+*				variances of the K blocks (if predict_var==true), followed by the posterior samples of the first block (if sample_posterior==true)
+*				or the prior samples (if sample_prior==true), see above for the lengths
 * \param predict_cov_mat If true, the predictive/conditional covariance matrix is calculated (default=false) (predict_var and predict_cov_mat cannot be both true)
 * \param predict_var If true, the predictive/conditional variances are calculated (default=false) (predict_var and predict_cov_mat cannot be both true)
 * \param predict_response If true, the response variable (label) is predicted, otherwise the latent random effects
@@ -1766,6 +1849,31 @@ GPBOOST_C_EXPORT int GPB_PredictREModel(REModelHandle handle,
     const double* fixed_effects_pred);
 
 /*!
+* \brief Check whether a prediction simulates too many vectors for the predictive (co-)variances and the posterior
+*		 samples. 'GPB_PredictREModel' does the same check, and this function allows doing it before the memory for
+*		 out_predict is allocated. The arguments are those of 'GPB_PredictREModel'
+* \param handle Handle of REModel
+* \param num_data_pred Number of data points for which predictions are made
+* \param predict_cov_mat If true, the predictive/conditional covariance matrix is calculated
+* \param predict_var If true, the predictive/conditional variances are calculated
+* \param predict_response If true, the response variable (label) is predicted, otherwise the latent random effects
+* \param sample_posterior If true, posterior samples are generated
+* \param num_post_samples Number of posterior samples
+* \param cluster_ids_data_pred IDs / labels indicating independent realizations of Gaussian processes (same values = same process realization) for which predictions are to be made
+* \param use_saved_data If true, the previously set prediction data is used, and num_data_pred and cluster_ids_data_pred are ignored
+* \return 0 when succeed, -1 when failure happens
+*/
+GPBOOST_C_EXPORT int GPB_CheckNumSimulatedVectorsPred(REModelHandle handle,
+    int32_t num_data_pred,
+    bool predict_cov_mat,
+    bool predict_var,
+    bool predict_response,
+    bool sample_posterior,
+    int num_post_samples,
+    const int32_t* cluster_ids_data_pred,
+    bool use_saved_data);
+
+/*!
 * \brief Predict ("estimate") training data random effects
 * \param handle Handle of REModel
 * \param cov_pars_pred Covariance parameters of components
@@ -1781,6 +1889,47 @@ GPBOOST_C_EXPORT int GPB_PredictREModelTrainingDataRandomEffects(REModelHandle h
     double* out_predict,
     const double* fixed_effects,
     bool calc_var);
+
+/*!
+* \brief Replace the data on which predictions are conditioned without changing any parameter (covariance parameters, linear
+*        regression coefficients, and auxiliary parameters). All data is replaced, i.e., previous observations that should still
+*        be conditioned on have to be given again
+* \param handle Handle of REModel
+* \param num_data Number of data points
+* \param cluster_ids_data IDs / labels indicating independent realizations of random effects / Gaussian processes (same values = same process realization)
+* \param re_group_data Labels of group levels for the grouped random effects in column-major format (i.e. first the levels for the first effect, then for the second, etc.). Every group label needs to end with the null character '\0'
+* \param re_group_rand_coef_data Covariate data for grouped random coefficients
+* \param gp_coords_data Coordinates (features) for Gaussian process
+* \param gp_rand_coef_data Covariate data for Gaussian process random coefficients
+* \param weights Sample weights (nullptr if and only if the model has no weights)
+* \param num_additional_likelihood_data Number of columns of 'additional_likelihood_data' (0 = none), the same as when the model was created
+* \param additional_likelihood_data Additional likelihood data (column-major, num_data x num_additional_likelihood_data)
+* \param y_data Response variable data
+* \param covariate_data Covariate data of the linear predictor (column-major, nullptr if and only if the model has no linear predictor)
+* \param fixed_effects Offset of length num_data times the number of fixed effects sets (can be nullptr)
+* \return 0 when succeed, -1 when failure happens
+*/
+GPBOOST_C_EXPORT int GPB_SetConditioningData(REModelHandle handle,
+    int32_t num_data,
+    const int32_t* cluster_ids_data,
+    const char* re_group_data,
+    const double* re_group_rand_coef_data,
+    const double* gp_coords_data,
+    const double* gp_rand_coef_data,
+    const double* weights,
+    int num_additional_likelihood_data,
+    const double* additional_likelihood_data,
+    const double* y_data,
+    const double* covariate_data,
+    const double* fixed_effects);
+
+/*!
+* \brief Mark the data on which predictions are conditioned as replaced with 'GPB_SetConditioningData()' (used when a model
+*        that has been saved after such a replacement is loaded). Standard errors cannot be calculated anymore afterwards
+* \param handle Handle of REModel
+* \return 0 when succeed, -1 when failure happens
+*/
+GPBOOST_C_EXPORT int GPB_SetConditioningDataHasBeenSet(REModelHandle handle);
 
 /*!
 * \brief Get name of likelihood

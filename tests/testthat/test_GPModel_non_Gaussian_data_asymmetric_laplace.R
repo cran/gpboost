@@ -22,11 +22,6 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
   # a few 1e-6 occur under valgrind in particular, which does not reproduce floating point arithmetic
   # bit-wise (it rounds the 80 bit intermediate results of x87 to 64 bit and its libm differs)
   relax_tolerance_strict <- function(tol) if (USE_STRICT_TOLERANCES) tol else 100 * tol
-  # Covariance functions with a general (non-fixed) smoothness need 'std::cyl_bessel_k', which is a C++17
-  # feature that is not provided by every standard library (in particular not by libc++, which is used by
-  # clang on macOS and in the clang sanitizer containers of R-hub / CRAN)
-  SKIP_BESSEL_COV_TESTS <- !gpboost:::has_std_cyl_bessel_k() &&
-    Sys.getenv("GPBOOST_RUN_BESSEL_COV_TESTS") != "true"
 
   DEFAULT_OPTIM_PARAMS <- list(optimizer_cov = "gradient_descent", optimizer_coef = "gradient_descent",
                                use_nesterov_acc = TRUE, lr_cov=0.1, lr_coef = 0.1, maxit = 1000,
@@ -488,7 +483,7 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                        gp_approx = "vecchia", num_neighbors = 20, matrix_inversion_method = "iterative"),
                174.7652059, 174.2813998)
     expect_ssn(nll_ssn(c(0.9, 0.2), gp_coords = coords, cov_function = "exponential",
-                       gp_approx = "fitc", num_ind_points = 30), 172.4871945, 172.1303044)
+                       gp_approx = "fitc", num_ind_points = 30), 172.4866789, 172.1303165)
     expect_ssn(nll_ssn(c(0.9, 0.2), gp_coords = coords, cov_function = "exponential",
                        gp_approx = "full_scale_vecchia", num_ind_points = 30, num_neighbors = 20),
                174.7149656, 174.2474945)
@@ -497,7 +492,7 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                        matrix_inversion_method = "iterative",
                        optim_params = list(fitc_piv_chol_preconditioner_rank = 30, seed_rand_vec_trace = 1,
                                            num_rand_vec_trace = 200)),
-               174.8439023, 174.3763661)
+               174.8439023, 174.3763625)
     ## Grouped random effects combined with a GP
     expect_ssn(nll_ssn(c(0.9, 0.9, 0.2), group_data = group, gp_coords = coords,
                        cov_function = "exponential"), 147.5915422, 146.6669310)
@@ -603,7 +598,7 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                          gp_approx = "vecchia", num_neighbors = 20, matrix_inversion_method = "iterative"),
                 174.7652059, 174.2784319, 174.2784312)
     expect_admm(nll_admm(c(0.9, 0.2), gp_coords = coords, cov_function = "exponential",
-                         gp_approx = "fitc", num_ind_points = 30), 172.4871945, 172.1302166, 172.1302166)
+                         gp_approx = "fitc", num_ind_points = 30), 172.4866789, 172.1302485, 172.1302485)
     expect_admm(nll_admm(c(0.9, 0.2), gp_coords = coords, cov_function = "exponential",
                          gp_approx = "full_scale_vecchia", num_ind_points = 30, num_neighbors = 20),
                 174.7149656, 174.2474984, 174.2474984)

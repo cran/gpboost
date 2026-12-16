@@ -7,11 +7,6 @@ context("GPModel_ar1_multifidelity")
 # values were calculated. 'relax_tolerance*()' of helper-tolerances.R relaxes them elsewhere and
 # reports once per test run which of the two is in force.
 
-# 'matern_ard_estimate_shape' needs 'std::cyl_bessel_k', which is not provided by every standard
-# library (in particular not by libc++, used by clang on macOS and in the sanitizer containers)
-SKIP_BESSEL_COV_TESTS <- !gpboost:::has_std_cyl_bessel_k() &&
-  Sys.getenv("GPBOOST_RUN_BESSEL_COV_TESTS") != "true"
-
 if (Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS") {
 
   sim_rand_unif <- function(n, init_c=0.1){
@@ -35,6 +30,19 @@ if (Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS") {
   gaussian_nll_ar1_mf <- function(y, gp_coords, cov_pars) {
     covariance <- ar1_mf_exponential_covariance(gp_coords, cov_pars[-1])
     covariance <- covariance + cov_pars[1] * diag(length(y))
+    L <- t(chol(covariance))
+    y_tilde <- forwardsolve(L, y)
+    as.numeric(0.5 * crossprod(y_tilde) + sum(log(diag(L))) + length(y) / 2 * log(2 * pi))
+  }
+
+  ar1_mf_combine <- function(gp_coords, cov_low, cov_discrepancy, rho) {
+    fidelity <- gp_coords[, ncol(gp_coords)]
+    loading <- ifelse(fidelity == 0, 1, rho)
+    cov_low * outer(loading, loading) + cov_discrepancy * outer(fidelity, fidelity)
+  }
+
+  gaussian_nll_from_cov <- function(y, error_var, covariance) {
+    covariance <- covariance + error_var * diag(length(y))
     L <- t(chol(covariance))
     y_tilde <- forwardsolve(L, y)
     as.numeric(0.5 * crossprod(y_tilde) + sum(log(diag(L))) + length(y) / 2 * log(2 * pi))
@@ -88,14 +96,18 @@ if (Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS") {
   test_that("AR1 multifidelity supports covariance variants and both Vecchia selections", {
     data <- simulate_ar1_mf_test_data()
 
-    if (!SKIP_BESSEL_COV_TESTS) {
-      model_ard <- GPModel(
-        gp_coords = cbind(data$gp_coords[, 1], data$gp_coords[, 1]^2, data$gp_coords[, 2]),
-        cov_function = "ar1_mf_matern_ard_estimate_shape", likelihood = "gaussian"
-      )
-      ard_cov_pars <- c(0.08, 1.1, 0.25, 0.4, 1.5, 0.5, 0.12, 0.3, 2.5, -0.6)
-      expect_equal(model_ard$neg_log_likelihood(y = data$y_gaussian, cov_pars = ard_cov_pars), 33.334283736830095, tolerance = relax_tolerance(1e-8))
-    }
+    model_ard <- GPModel(
+      gp_coords = cbind(data$gp_coords[, 1], data$gp_coords[, 1]^2, data$gp_coords[, 2]),
+      cov_function = "ar1_mf_matern_ard_estimate_shape", likelihood = "gaussian"
+    )
+    ard_cov_pars <- c(0.08, 1.1, 0.25, 0.4, 1.5, 0.5, 0.12, 0.3, 2.5, -0.6)
+    expect_equal(model_ard$neg_log_likelihood(y = data$y_gaussian, cov_pars = ard_cov_pars), 33.334283736830095, tolerance = relax_tolerance(1e-8))
+    # With one space coordinate, the same model as the ARD one
+    model_space_time <- GPModel(
+      gp_coords = cbind(data$gp_coords[, 1], data$gp_coords[, 1]^2, data$gp_coords[, 2]),
+      cov_function = "ar1_mf_matern_space_time_estimate_shape", likelihood = "gaussian"
+    )
+    expect_equal(model_space_time$neg_log_likelihood(y = data$y_gaussian, cov_pars = ard_cov_pars), 33.334283736830095, tolerance = relax_tolerance(1e-8))
 
     expected_nll <- c(vecchia = 32.401799696083145, vecchia_euclidean = 32.227109558939020)
     for (gp_approx in names(expected_nll)) {
@@ -166,10 +178,10 @@ if (Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS") {
         optim_params$fitc_piv_chol_preconditioner_rank <- 10
         # 'seed_rand_vec_trace' only makes the fit reproducible: 'cov_pars' and the nll below are bit-identical for any
         # number of OpenMP threads, whereas the stochastic prediction is not. Measured against the values below (which
-        # were recorded with 6 threads), the largest deviation over 1, 2, 3, 4, 8, 12 and 16 threads is 6.1e-3,
+        # were recorded with 6 threads), the largest deviation over 1, 2, 3, 4, 8, 12 and 16 threads is 1.1e-2,
         # so the tolerance has to accommodate that. Note: this must not be solved by pinning the number of threads of
         # the model, since that would only hide the dependence on the number of threads instead of covering it
-        tol_pred <- 1e-2
+        tol_pred <- 2e-2
       }
       if (inversion_method == "cholesky") {
         expect_equal(gp_model$neg_log_likelihood(y = data$y_binary, cov_pars = process_cov_pars), 20.118953180464363, tolerance = 1e-8)
@@ -178,8 +190,8 @@ if (Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS") {
       expected_fit <- list(
         cholesky = list(cov_pars = c(1.0661956334178793, 0.2837297651975412, 0.5263592091708343, 0.1241549552226316, -0.1278426999830472),
                         nll = 17.786924024394054, mu = c(0.8203132350256910, 0.6748932540516034), var = c(0.1473994314673764, 0.2194123496872413)),
-        iterative = list(cov_pars = c(1.0410513074049415, 0.2825117036462009, 0.5304750217357596, 0.1244834725673703, -0.0953183940478825),
-                         nll = 17.606109542086166, mu = c(0.8188778853882207, 0.6815214692354954), var = c(0.1483168942103368, 0.2170499562065871)))
+        iterative = list(cov_pars = c(1.0410513074049417, 0.2825117036462009, 0.5304750217357596, 0.1244834725673703, -0.0953183940478824),
+                         nll = 17.652436577991921, mu = c(0.8190867503409149, 0.6769534412570171), var = c(0.1481836457568746, 0.2186874796272994)))
       expected <- expected_fit[[inversion_method]]
       expect_equal(as.numeric(gp_model$get_cov_pars()), expected$cov_pars, tolerance = relax_tolerance(1e-8))
       expect_equal(as.numeric(gp_model$get_current_neg_log_likelihood()), expected$nll, tolerance = relax_tolerance(1e-8))
@@ -359,6 +371,57 @@ if (Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS") {
     expect_lt(with_feature$error, 0.5 * without_feature$error)
   })
 
+  test_that("a gpb.Dataset with the fidelity feature requires a fidelity-specific mean", {
+    # The trees of a model without a fidelity-specific mean would use the fidelity indicator that gpb.train and
+    #   gpb.cv have added to a gpb.Dataset as a feature
+    data <- simulate_ar1_mf_test_data()
+    features <- cbind(x = data$gp_coords[, 1], nonlinear = sin(4 * data$gp_coords[, 1]))
+    label <- data$y_gaussian + 5 * data$gp_coords[, 2]
+    folds <- list(seq(1, nrow(data$gp_coords), by = 2), seq(2, nrow(data$gp_coords), by = 2))
+    ar1_mf_model <- function(fidelity_specific_mean, rows = seq_len(nrow(data$gp_coords))) {
+      gp_model <- GPModel(
+        gp_coords = data$gp_coords[rows, ], cov_function = "ar1_mf_exponential", likelihood = "gaussian",
+        fidelity_specific_mean = fidelity_specific_mean
+      )
+      gp_model$set_optim_params(params = list(
+        init_cov_pars = data$cov_pars, init_coef_aux_pars_from_iid_model = FALSE
+      ))
+      return(gp_model)
+    }
+    params <- list(learning_rate = 0.1, max_depth = 2, min_data_in_leaf = 4, objective = "regression_l2")
+    dtrain <- gpb.Dataset(data = features, label = label, colnames = colnames(features), free_raw_data = FALSE)
+    rows <- seq_len(24L)
+    early_slice <- slice(dtrain, rows)
+    gpb.train(data = dtrain, gp_model = ar1_mf_model(TRUE), train_gp_model_cov_pars = FALSE, nrounds = 1,
+              params = params, verbose = 0)
+    gpb.cv(data = dtrain, gp_model = ar1_mf_model(TRUE), train_gp_model_cov_pars = FALSE, nrounds = 1,
+           folds = folds, params = params, use_gp_model_for_validation = FALSE, verbose = 0)
+    for (gp_model in list(ar1_mf_model(FALSE), NULL)) {
+      expect_error(gpb.train(data = dtrain, gp_model = gp_model, nrounds = 1, params = params, verbose = 0),
+                   "Use a new gpb.Dataset for a model without a fidelity-specific mean")
+      expect_error(gpb.cv(data = dtrain, gp_model = gp_model, nrounds = 1, folds = folds, params = params,
+                          use_gp_model_for_validation = FALSE, verbose = 0),
+                   "Use a new gpb.Dataset for a model without a fidelity-specific mean")
+    }
+    expect_error(gpb.train(data = gpb.Dataset(data = features, label = label), valids = list(valid = dtrain),
+                           nrounds = 1, params = params, verbose = 0),
+                 "Use a new gpb.Dataset for a model without a fidelity-specific mean")
+    # A slice has the fidelity indicator as a feature too, also a slice that has been created before the indicator
+    #   was added, since a slice gets its features when it is constructed
+    for (dslice in list(early_slice, slice(dtrain, rows), slice(early_slice, seq_len(12L)))) {
+      expect_error(gpb.train(data = dslice, nrounds = 1, params = params, verbose = 0),
+                   "Use a new gpb.Dataset for a model without a fidelity-specific mean")
+    }
+    gpb.Dataset.construct(early_slice)
+    expect_equal(early_slice$get_colnames(), c("x", "nonlinear", "AR1_MF_fidelity"))
+    dslice <- slice(dtrain, rows)
+    gpb.train(data = dslice, gp_model = ar1_mf_model(TRUE, rows), train_gp_model_cov_pars = FALSE, nrounds = 1,
+              params = params, verbose = 0)
+    expect_equal(dslice$dim(), c(24L, 3L))
+    # A gpb.Dataset loaded from a binary file would not know that its last feature is the fidelity indicator
+    expect_error(gpb.Dataset.save(dtrain, tempfile(fileext = ".bin")), "cannot be saved to a binary file")
+  })
+
   test_that("AR1 multifidelity has independent low- and high-fidelity linear means", {
     data <- simulate_ar1_mf_test_data()
     fidelity <- data$gp_coords[, 2]
@@ -399,17 +462,6 @@ if (Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS") {
   })
 
   test_that("AR1 multifidelity likelihood matches R reference for rho outside (-1, 1)", {
-    ar1_mf_combine <- function(gp_coords, cov_low, cov_discrepancy, rho) {
-      fidelity <- gp_coords[, ncol(gp_coords)]
-      loading <- ifelse(fidelity == 0, 1, rho)
-      cov_low * outer(loading, loading) + cov_discrepancy * outer(fidelity, fidelity)
-    }
-    gaussian_nll_from_cov <- function(y, error_var, covariance) {
-      covariance <- covariance + error_var * diag(length(y))
-      L <- t(chol(covariance))
-      y_tilde <- forwardsolve(L, y)
-      as.numeric(0.5 * crossprod(y_tilde) + sum(log(diag(L))) + length(y) / 2 * log(2 * pi))
-    }
     x_low <- seq(0.02, 0.98, length.out = 18)
     x_high <- seq(0.04, 0.96, length.out = 14) + 0.001
     gp_coords <- rbind(cbind(x_low, 0), cbind(x_high, 1))
@@ -460,17 +512,6 @@ if (Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS") {
   })
 
   test_that("AR1 multifidelity supports linear and hurst base covariances", {
-    ar1_mf_combine <- function(gp_coords, cov_low, cov_discrepancy, rho) {
-      fidelity <- gp_coords[, ncol(gp_coords)]
-      loading <- ifelse(fidelity == 0, 1, rho)
-      cov_low * outer(loading, loading) + cov_discrepancy * outer(fidelity, fidelity)
-    }
-    gaussian_nll_from_cov <- function(y, error_var, covariance) {
-      covariance <- covariance + error_var * diag(length(y))
-      L <- t(chol(covariance))
-      y_tilde <- forwardsolve(L, y)
-      as.numeric(0.5 * crossprod(y_tilde) + sum(log(diag(L))) + length(y) / 2 * log(2 * pi))
-    }
     data <- simulate_ar1_mf_test_data()
     x <- data$gp_coords[, 1, drop = FALSE]
 
@@ -532,6 +573,107 @@ if (Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS") {
     expect_error(gp_model_hurst2$neg_log_likelihood(y = data$y_gaussian, cov_pars = hurst2_cov_pars))
     expect_error(GPModel(gp_coords = data$gp_coords, cov_function = "ar1_mf_matern", cov_fct_order = 2, likelihood = "gaussian"))
   })
+
+  test_that("AR1 multifidelity with the Gneiting space-time base covariances", {
+    # Continuous times, two spatial coordinates, and the fidelity indicator
+    n_low <- 30
+    n_high <- 20
+    num_data <- n_low + n_high
+    gp_coords <- cbind(10 * sim_rand_unif(num_data, init_c = 0.27), matrix(sim_rand_unif(2 * num_data, init_c = 0.43), ncol = 2),
+                       rep(c(0, 1), c(n_low, n_high)))
+    gp_coords_pred <- cbind(10 * sim_rand_unif(4, init_c = 0.52), matrix(sim_rand_unif(8, init_c = 0.66), ncol = 2), c(0, 1, 0, 1))
+    y <- qnorm(sim_rand_unif(num_data, init_c = 0.61))
+    # Covariance of the base with the parameters sigma2, a, c, alpha, nu or gamma, beta, delta and two spatial coordinates
+    gneiting_covariance <- function(gp_coords, pars, spatial_correlation) {
+      psi <- pars[2] * as.matrix(dist(gp_coords[, 1]))^(2 * pars[4]) + 1
+      x <- pars[3] * as.matrix(dist(gp_coords[, 2:3])) / psi^(pars[6] / 2)
+      pars[1] / psi^(pars[7] + pars[6]) * spatial_correlation(x, pars[5])
+    }
+    ar1_mf_gneiting_covariance <- function(gp_coords, cov_pars, spatial_correlation) {
+      ar1_mf_combine(gp_coords, gneiting_covariance(gp_coords, cov_pars[2:8], spatial_correlation),
+                     gneiting_covariance(gp_coords, cov_pars[9:15], spatial_correlation), cov_pars[16])
+    }
+    # Parameters: error variance, the parameters of the low-fidelity and of the discrepancy process, and rho. The Matern correlation
+    #   is (1 + x) exp(-x) for nu = 1.5
+    bases <- list(
+      space_time_gneiting = list(smoothness = "nu", spatial_correlation = function(x, nu) (1 + x) * exp(-x),
+                                 cov_pars = c(0.1, 1, 0.3, 2, 0.6, 1.5, 0.7, 1, 0.5, 0.5, 4, 0.4, 1.5, 0.3, 0.5, -0.6)),
+      space_time_gneiting_powered_exponential = list(smoothness = "gamma", spatial_correlation = function(x, gamma) exp(-x^(2 * gamma)),
+                                                     cov_pars = c(0.1, 1, 0.3, 2, 0.6, 0.7, 0.7, 1, 0.5, 0.5, 4, 0.4, 0.4, 0.3, 0.5, -0.6)))
+    # Coordinates of the optimizers: the logarithms of alpha / (1 - alpha), beta / (1 - beta), gamma / (1 - gamma),
+    #   nu / (1 - nu / 100), and of the other parameters, and rho itself
+    to_optim_par <- function(i, x, smoothness) {
+      if (i == 16) {
+        x
+      } else if (i %in% c(5, 7, 12, 14) || (smoothness == "gamma" && i %in% c(6, 13))) {
+        log(x / (1 - x))
+      } else if (i %in% c(6, 13)) {
+        log(x / (1 - x / 100))
+      } else {
+        log(x)
+      }
+    }
+    from_optim_par <- function(i, p, smoothness) {
+      if (i == 16) {
+        p
+      } else if (i %in% c(5, 7, 12, 14) || (smoothness == "gamma" && i %in% c(6, 13))) {
+        1 / (1 + exp(-p))
+      } else if (i %in% c(6, 13)) {
+        exp(p) / (1 + exp(p) / 100)
+      } else {
+        exp(p)
+      }
+    }
+    lr <- 1e-6
+    h <- 1e-5
+    for (base in names(bases)) {
+      cov_function <- paste0("ar1_mf_", base)
+      cov_pars <- bases[[base]]$cov_pars
+      smoothness <- bases[[base]]$smoothness
+      spatial_correlation <- bases[[base]]$spatial_correlation
+      Sigma <- ar1_mf_gneiting_covariance(gp_coords, cov_pars, spatial_correlation)
+      nll_expected <- gaussian_nll_from_cov(y, cov_pars[1], Sigma)
+      gp_model <- GPModel(gp_coords = gp_coords, cov_function = cov_function)
+      expect_equal(gp_model$neg_log_likelihood(y = y, cov_pars = cov_pars), nll_expected, tolerance = 1e-8)
+      # Vecchia approximation with neighbors based on correlations, the default, and all previous points as neighbors
+      capture.output( gp_model_vecchia <- GPModel(gp_coords = gp_coords, cov_function = cov_function, gp_approx = "vecchia",
+                                                  num_neighbors = num_data - 1, vecchia_ordering = "none"), file = "NUL")
+      expect_equal(gp_model_vecchia$neg_log_likelihood(y = y, cov_pars = cov_pars), nll_expected, tolerance = 1e-8)
+      # Predictive means and variances of the latent process
+      Sigma_all <- ar1_mf_gneiting_covariance(rbind(gp_coords, gp_coords_pred), cov_pars, spatial_correlation)
+      ind_pred <- num_data + 1:nrow(gp_coords_pred)
+      Sigma_pred_obs <- Sigma_all[ind_pred, 1:num_data]
+      Psi <- Sigma + cov_pars[1] * diag(num_data)
+      pred <- predict(gp_model, y = y, cov_pars = cov_pars, gp_coords_pred = gp_coords_pred, predict_var = TRUE,
+                      predict_response = FALSE)
+      expect_equal(pred$mu, as.vector(Sigma_pred_obs %*% solve(Psi, y)), tolerance = 1e-8)
+      expect_equal(pred$var, as.vector(diag(Sigma_all[ind_pred, ind_pred] - Sigma_pred_obs %*% solve(Psi, t(Sigma_pred_obs)))),
+                   tolerance = 1e-8)
+      # Parameter names
+      capture.output( gp_model_fit <- fitGPModel(gp_coords = gp_coords, cov_function = cov_function, y = y,
+                                                 params = list(init_cov_pars = cov_pars, maxit = 0)), file = "NUL")
+      base_names <- c("sigma2", "a", "c", "alpha", smoothness, "beta", "delta")
+      expect_equal(names(gp_model_fit$get_cov_pars()),
+                   c("Error_var", paste0("low_", base_names), paste0("discrepancy_", base_names), "rho"))
+      # Gradient: one gradient descent step for one parameter compared with a central finite difference in the coordinates of the
+      #   optimizers
+      for (i in 2:16) {
+        params <- list(optimizer_cov = "gradient_descent", lr_cov = lr, use_nesterov_acc = FALSE, maxit = 1,
+                       init_cov_pars = cov_pars, estimate_cov_par_index = as.numeric(1:16 == i))
+        capture.output( gp_model_fit <- fitGPModel(gp_coords = gp_coords, cov_function = cov_function, y = y, params = params),
+                        file = "NUL")
+        cov_par_step <- as.vector(gp_model_fit$get_cov_pars())[i]
+        grad_step <- (to_optim_par(i, cov_pars[i], smoothness) - to_optim_par(i, cov_par_step, smoothness)) / lr
+        nll <- sapply(c(1, -1), function(sgn) {
+          cov_pars_h <- cov_pars
+          cov_pars_h[i] <- from_optim_par(i, to_optim_par(i, cov_pars[i], smoothness) + sgn * h, smoothness)
+          gp_model$neg_log_likelihood(y = y, cov_pars = cov_pars_h)
+        })
+        grad_finite_difference <- (nll[1] - nll[2]) / (2 * h)
+        expect_lt(abs(grad_step - grad_finite_difference), 1e-6 * max(abs(grad_finite_difference), 1))
+      }
+    }
+  })
   test_that("Training data random effect variances of a non constant prior variance", {
 
     # The prior variance of the AR1 multifidelity and of the Hurst covariance functions is not the
@@ -541,11 +683,6 @@ if (Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS") {
       sqrd <- x^2
       var / 2 * (outer(sqrd^H, rep(1, n)) + outer(rep(1, n), sqrd^H) -
                    (outer(x, x, "-")^2)^H)
-    }
-    ar1_mf_combine <- function(gp_coords, cov_low, cov_discrepancy, rho) {
-      fidelity <- gp_coords[, ncol(gp_coords)]
-      loading <- ifelse(fidelity == 0, 1, rho)
-      cov_low * outer(loading, loading) + cov_discrepancy * outer(fidelity, fidelity)
     }
     check_training_data_random_effects <- function(gp_model, y, error_var, Sigma) {
       psi <- Sigma + error_var * diag(length(y))

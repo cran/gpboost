@@ -721,6 +721,17 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
   group_feature_cnt_ = dataset->group_feature_cnt_;
   forced_bin_bounds_ = dataset->forced_bin_bounds_;
   feature_need_push_zeros_ = dataset->feature_need_push_zeros_;
+  CopyBinningParametersFrom(dataset);
+}
+
+// The binning parameters are written to binary files, which are checked against the configuration when they are loaded
+void Dataset::CopyBinningParametersFrom(const Dataset* dataset) {
+  max_bin_ = dataset->max_bin_;
+  max_bin_by_feature_ = dataset->max_bin_by_feature_;
+  min_data_in_bin_ = dataset->min_data_in_bin_;
+  bin_construct_sample_cnt_ = dataset->bin_construct_sample_cnt_;
+  use_missing_ = dataset->use_missing_;
+  zero_as_missing_ = dataset->zero_as_missing_;
 }
 
 void Dataset::CreateValid(const Dataset* dataset) {
@@ -762,6 +773,7 @@ void Dataset::CreateValid(const Dataset* dataset) {
   label_idx_ = dataset->label_idx_;
   real_feature_idx_ = dataset->real_feature_idx_;
   forced_bin_bounds_ = dataset->forced_bin_bounds_;
+  CopyBinningParametersFrom(dataset);
 }
 
 void Dataset::ReSize(data_size_t num_data) {
@@ -1179,7 +1191,7 @@ void Dataset::ConstructHistogramsInner(
   if (num_used_dense_group > 0) {
     if (USE_INDICES) {
       if (USE_HESSIAN) {
-#pragma omp parallel for schedule(static, 512) if (num_data >= 1024)
+#pragma omp parallel for schedule(static, 512) if (num_data >= 1024 && OMPIsWorthParallelizing(num_data))
         for (data_size_t i = 0; i < num_data; ++i) {
           ordered_gradients[i] = gradients[data_indices[i]];
           ordered_hessians[i] = hessians[data_indices[i]];
@@ -1187,7 +1199,7 @@ void Dataset::ConstructHistogramsInner(
         ptr_ordered_grad = ordered_gradients;
         ptr_ordered_hess = ordered_hessians;
       } else {
-#pragma omp parallel for schedule(static, 512) if (num_data >= 1024)
+#pragma omp parallel for schedule(static, 512) if (num_data >= 1024 && OMPIsWorthParallelizing(num_data))
         for (data_size_t i = 0; i < num_data; ++i) {
           ordered_gradients[i] = gradients[data_indices[i]];
         }
@@ -1195,7 +1207,8 @@ void Dataset::ConstructHistogramsInner(
       }
     }
     OMP_INIT_EX();
-#pragma omp parallel for schedule(static) num_threads(share_state->num_threads)
+#pragma omp parallel for schedule(static) num_threads(share_state->num_threads) \
+  if (OMPIsWorthParallelizing(static_cast<int64_t>(num_data) * num_used_dense_group))
     for (int gi = 0; gi < num_used_dense_group; ++gi) {
       OMP_LOOP_EX_BEGIN();
       int group = used_dense_group[gi];

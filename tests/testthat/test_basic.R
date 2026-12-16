@@ -649,9 +649,9 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     )
     
     # a perfect model should be trivial to obtain, but all 10 rounds
-    # should happen
+    # should happen, and all of them are used (best_score is the score of the last one)
     expect_equal(bst$best_score, 0.0)
-    expect_equal(bst$best_iter, 1L)
+    expect_equal(bst$best_iter, -1L)
     expect_equal(length(bst$record_evals[["valid1"]][["binary_error"]][["eval"]]), nrounds)
     
     #############################
@@ -723,9 +723,9 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
       )
       
       # a perfect model should be trivial to obtain, but all 10 rounds
-      # should happen
+      # should happen, and all of them are used (best_score is the score of the last one)
       expect_equal(bst$best_score, 0.0)
-      expect_equal(bst$best_iter, 1L)
+      expect_equal(bst$best_iter, -1L)
       expect_equal(length(bst$record_evals[["valid1"]][["binary_error"]][["eval"]]), nrounds)
       
       #---------------------------#
@@ -746,9 +746,9 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
       )
       
       # a perfect model should be trivial to obtain, but all 10 rounds
-      # should happen
+      # should happen, and all of them are used (best_score is the score of the last one)
       expect_equal(bst$best_score, 0.0)
-      expect_equal(bst$best_iter, 1L)
+      expect_equal(bst$best_iter, -1L)
       expect_equal(length(bst$record_evals[["valid1"]][["binary_error"]][["eval"]]), nrounds)
     }
   })
@@ -859,9 +859,10 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     )
     
     # the best possible model should come from the first iteration, but
-    # all 10 training iterations should happen
-    expect_equal(bst$best_score, 55.0)
-    expect_equal(bst$best_iter, 1L)
+    # all 10 training iterations should happen, and all of them are used
+    # (best_score is the score of the last one)
+    expect_equal(bst$best_score, bst$record_evals[["valid1"]][["rmse"]][["eval"]][[nrounds]])
+    expect_equal(bst$best_iter, -1L)
     expect_equal(length(bst$record_evals[["valid1"]][["rmse"]][["eval"]]), nrounds)
     
     #############################
@@ -919,15 +920,13 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     # Only the two functions provided to "eval" should have been evaluated
     expect_equal(length(bst$record_evals[["valid1"]]), 2L)
     
-    # all 10 iterations should have happen, and the best_iter should be
-    # the first one (based on constant_metric)
-    best_iter <- 1L
-    expect_equal(bst$best_iter, best_iter)
+    # all 10 iterations should have happen, and without early stopping, all of them are used
+    expect_equal(bst$best_iter, -1L)
     
-    # best_score should be taken from the first metric
+    # best_score should be the score of the last iteration for the first metric
     expect_equal(
       bst$best_score
-      , bst$record_evals[["valid1"]][["constant_metric"]][["eval"]][[best_iter]]
+      , bst$record_evals[["valid1"]][["constant_metric"]][["eval"]][[nrounds]]
     )
     
     # early stopping should not have happened. Even though constant_metric
@@ -1010,6 +1009,70 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     
   })
   
+  test_that("gpb.train() does not use the training data for early stopping if there are other validation data", {
+    set.seed(708L)
+    dtrain <- gpb.Dataset(data = matrix(rnorm(100L), ncol = 1L), label = rnorm(100L))
+    dvalid <- gpb.Dataset.create.valid(dtrain, data = matrix(rnorm(50L), ncol = 1L), label = rnorm(50L))
+    early_stopping_rounds <- 3L
+    # The training loss decreases in every iteration and thus never stops the training
+    bst <- gpb.train(
+      params = list(objective = "regression", metric = "l2", first_metric_only = TRUE, min_data_in_leaf = 5L)
+      , data = dtrain
+      , nrounds = 50L
+      , valids = list("train" = dtrain, "valid1" = dvalid)
+      , early_stopping_rounds = early_stopping_rounds
+      , verbose = 0
+    )
+    valid_scores <- unlist(bst$record_evals[["valid1"]][["l2"]][["eval"]])
+    expect_equal(bst$best_iter, which.min(valid_scores))
+    expect_equal(bst$current_iter(), bst$best_iter + early_stopping_rounds)
+  })
+
+  test_that("The training scores after a first iteration without a split are the predictions of its constant tree", {
+    set.seed(708L)
+    x <- matrix(rnorm(100L), ncol = 1L)
+    # A binary label without positive values is not trained
+    settings <- list(list(objective = "regression", label = 3 + rnorm(100L)),
+                     list(objective = "binary", label = rep(0, 100L)))
+    for (setting in settings) {
+      bst <- gpb.train(
+        params = list(objective = setting$objective, min_gain_to_split = 1e12)
+        , data = gpb.Dataset(data = x, label = setting$label)
+        , nrounds = 3L
+        , verbose = -1
+      )
+      expect_equal(bst$current_iter(), 1L)
+      expect_equal(bst$.__enclos_env__$private$inner_predict(1L), predict(bst, x), tolerance = 1e-6)
+    }
+  })
+
+  test_that("gpb.cv() does not use a best iteration in the models of the folds if an error stops the training", {
+    set.seed(708L)
+    dtrain <- gpb.Dataset(data = matrix(rnorm(100L), ncol = 1L), label = rnorm(100L))
+    stop_in_iteration_3 <- function(env) {
+      if (env$iteration == 3L) {
+        stop("error in iteration 3")
+      }
+    }
+    attr(stop_in_iteration_3, "name") <- "stop_in_iteration_3"
+    # Also with early stopping that has not stopped the training before the error
+    for (early_stopping_rounds in list(NULL, 10L)) {
+      suppressMessages(
+        cvbst <- gpb.cv(
+          params = list(objective = "regression", metric = "l2", min_data_in_leaf = 5L)
+          , data = dtrain
+          , nrounds = 10L
+          , nfold = 2L
+          , early_stopping_rounds = early_stopping_rounds
+          , callbacks = list(stop_in_iteration_3)
+          , verbose = 0
+        )
+      )
+      expect_equal(cvbst$boosters[[1L]]$booster$current_iter(), 3L)
+      expect_equal(cvbst$boosters[[1L]]$booster$best_iter, -1L)
+    }
+  })
+
   test_that("If first_metric_only is TRUE, gpb.train() decides to stop early based on only the first metric", {
     set.seed(708L)
     nrounds <- 10L
@@ -1268,7 +1331,7 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     )
   })
   
-  test_that("when early stopping is not activated, best_iter and best_score come from valids and not training data", {
+  test_that("when early stopping is not activated, all iterations are used and best_score is the last score on the first valids that are not the training data", {
     set.seed(708L)
     trainDF <- data.frame(
       "feat1" = rep(c(10.0, 100.0), 500L)
@@ -1321,8 +1384,10 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     )
     rmse_scores <- unlist(bst$record_evals[["valid1"]][["rmse"]][["eval"]])
     expect_length(rmse_scores, nrounds)
-    expect_identical(bst$best_iter, which.min(rmse_scores))
-    expect_identical(bst$best_score, rmse_scores[which.min(rmse_scores)])
+    expect_identical(bst$best_iter, -1L)
+    expect_identical(bst$best_score, rmse_scores[[nrounds]])
+    X_valid2 <- as.matrix(validDF2[["feat1"]], drop = FALSE)
+    expect_equal(predict(bst, data = X_valid2), predict(bst, data = X_valid2, num_iteration = nrounds))
     
     # example 2: train first (called "train") and two valids
     bst <- gpb.train(
@@ -1345,8 +1410,8 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     )
     rmse_scores <- unlist(bst$record_evals[["valid1"]][["rmse"]][["eval"]])
     expect_length(rmse_scores, nrounds)
-    expect_identical(bst$best_iter, which.min(rmse_scores))
-    expect_identical(bst$best_score, rmse_scores[which.min(rmse_scores)])
+    expect_identical(bst$best_iter, -1L)
+    expect_identical(bst$best_score, rmse_scores[[nrounds]])
     
     # example 3: train second (called "train") and two valids
     bst <- gpb.train(
@@ -1370,8 +1435,8 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     )
     rmse_scores <- unlist(bst$record_evals[["valid1"]][["rmse"]][["eval"]])
     expect_length(rmse_scores, nrounds)
-    expect_identical(bst$best_iter, which.min(rmse_scores))
-    expect_identical(bst$best_score, rmse_scores[which.min(rmse_scores)])
+    expect_identical(bst$best_iter, -1L)
+    expect_identical(bst$best_score, rmse_scores[[nrounds]])
     
     # example 4: train third (called "train") and two valids
     bst <- gpb.train(
@@ -1395,8 +1460,8 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     )
     rmse_scores <- unlist(bst$record_evals[["valid1"]][["rmse"]][["eval"]])
     expect_length(rmse_scores, nrounds)
-    expect_identical(bst$best_iter, which.min(rmse_scores))
-    expect_identical(bst$best_score, rmse_scores[which.min(rmse_scores)])
+    expect_identical(bst$best_iter, -1L)
+    expect_identical(bst$best_score, rmse_scores[[nrounds]])
     
     # example 5: train second (called "something-random-we-would-not-hardcode") and two valids
     bst <- gpb.train(
@@ -1421,8 +1486,8 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     )
     rmse_scores <- unlist(bst$record_evals[["valid1"]][["rmse"]][["eval"]])
     expect_length(rmse_scores, nrounds)
-    expect_identical(bst$best_iter, which.min(rmse_scores))
-    expect_identical(bst$best_score, rmse_scores[which.min(rmse_scores)])
+    expect_identical(bst$best_iter, -1L)
+    expect_identical(bst$best_score, rmse_scores[[nrounds]])
     
     # example 6: the only valid supplied is the training data
     bst <- gpb.train(
@@ -1439,7 +1504,7 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_identical(bst$best_score, NA_real_)
   })
   
-  test_that("gpboost.train() gives the correct best_score and best_iter for a metric where higher values are better", {
+  test_that("without early stopping, gpb.train() uses all iterations and gives the last score as best_score for a metric where higher values are better", {
     set.seed(708L)
     trainDF <- data.frame(
       "feat1" = runif(n = 500L, min = 0.0, max = 15.0)
@@ -1483,11 +1548,11 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     )
     auc_scores <- unlist(bst$record_evals[["valid1"]][["auc"]][["eval"]])
     expect_length(auc_scores, nrounds)
-    expect_identical(bst$best_iter, which.max(auc_scores))
-    expect_identical(bst$best_score, auc_scores[which.max(auc_scores)])
+    expect_identical(bst$best_iter, -1L)
+    expect_identical(bst$best_score, auc_scores[[nrounds]])
   })
   
-  test_that("using gpboost() without early stopping, best_iter and best_score come from valids and not training data", {
+  test_that("using gpboost() without early stopping, all iterations are used and best_score is the last score on the first valids that are not the training data", {
     set.seed(708L)
     # example: train second (called "something-random-we-would-not-hardcode"), two valids,
     #          and a metric where higher values are better ("auc")
@@ -1538,8 +1603,8 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     )
     auc_scores <- unlist(bst$record_evals[["valid1"]][["auc"]][["eval"]])
     expect_length(auc_scores, nrounds)
-    expect_identical(bst$best_iter, which.max(auc_scores))
-    expect_identical(bst$best_score, auc_scores[which.max(auc_scores)])
+    expect_identical(bst$best_iter, -1L)
+    expect_identical(bst$best_score, auc_scores[[nrounds]])
   })
   
   test_that("gpb.cv() works when you specify both 'metric' and 'eval' with strings", {

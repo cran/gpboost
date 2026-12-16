@@ -143,12 +143,24 @@ namespace LightGBM {
 		/*!
 		* \brief Does a line search as, e.g., in Friedman (2001) to find the optimal step length for every boosting update (only used when has_gp_model_ == true)
 		* \param score Current score
-		* \param new_score Number of leaves
-		* \param[out] lr Optimal learning rate
+		* \param new_score Predictions of the new tree
+		* \param set_fixed_effects Index of the parameter (set of fixed effects) whose score the new tree changes
+		* \param[in,out] lr Optimal learning rate, the start value of the search on input
 		*/
 		void LineSearchLearningRate(const double* score,
 			const double* new_score,
-			double& lr) const;//used only for "regression" loss
+			int set_fixed_effects,
+			double& lr) const;
+
+		/*!
+		* \brief Calculate the gradients as 'GetGradients()' does, but with the current covariance and auxiliary parameters of the
+		*		GP model instead of estimating them (only used when has_gp_model_ == true)
+		* \param score Current score
+		* \param[out] gradients Gradients
+		*/
+		virtual void GetGradientsGivenGPModelPars(const double*, score_t*) const {
+			Log::Fatal("GetGradientsGivenGPModelPars is not implemented for the objective '%s' ", GetName());
+		}
 
 	protected:
 		///*! \brief Gaussian process model */
@@ -164,6 +176,8 @@ namespace LightGBM {
 		bool reuse_learning_rates_gp_model_ = true;//currently only properly initialized for "regression" loss
 		/*! \brief Number of fixed effects sets, i.e., the numer of trees per iteration (>1 e.g. for heteroscedastic models) */
 		int num_sets_fixed_effects_ = 1;
+		/*! \brief Response variable of a GP model with a non-Gaussian likelihood, i.e., the label of the training data */
+		const label_t* label_gp_model_ = nullptr;
 
 	};
 

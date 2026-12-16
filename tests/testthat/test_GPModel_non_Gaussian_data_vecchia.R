@@ -22,11 +22,6 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
   # a few 1e-6 occur under valgrind in particular, which does not reproduce floating point arithmetic
   # bit-wise (it rounds the 80 bit intermediate results of x87 to 64 bit and its libm differs)
   relax_tolerance_strict <- function(tol) if (USE_STRICT_TOLERANCES) tol else 100 * tol
-  # Covariance functions with a general (non-fixed) smoothness need 'std::cyl_bessel_k', which is a C++17
-  # feature that is not provided by every standard library (in particular not by libc++, which is used by
-  # clang on macOS and in the clang sanitizer containers of R-hub / CRAN)
-  SKIP_BESSEL_COV_TESTS <- !gpboost:::has_std_cyl_bessel_k() &&
-    Sys.getenv("GPBOOST_RUN_BESSEL_COV_TESTS") != "true"
 
   DEFAULT_OPTIM_PARAMS <- list(optimizer_cov = "gradient_descent", optimizer_coef = "gradient_descent",
                                use_nesterov_acc = TRUE, lr_cov=0.1, lr_coef = 0.1, maxit = 1000,
@@ -458,21 +453,19 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                     predict_response = FALSE, cov_pars = cov_pars_pred_eval, X_pred = X_test)
     expect_lt(sum(abs(pred$mu-mu_matern)),TOLERANCE_STRICT)
     expect_lt(sum(abs(as.vector(pred$var)-var_matern)),TOLERANCE_STRICT)
-    if (!SKIP_BESSEL_COV_TESTS) {
-      capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 1.5 + 1E-4,
-                                             likelihood = "bernoulli_probit", gp_approx = "none",
-                                             y = y, X = X, params = params), file='NUL')
-      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_matern)),TOLERANCE_MEDIUM)
-      expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = FALSE))-coefs_matern)),TOLERANCE_MEDIUM)
-      expect_equal(gp_model$get_num_optim_iter(), num_it_matern)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_matern), TOLERANCE_MEDIUM)
-      nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_pred_eval, y=y)
-      expect_lt(abs(nll-nll_matern),TOLERANCE_MEDIUM)
-      pred <- predict(gp_model, y=y, gp_coords_pred = coord_test, predict_var = TRUE,
-                      predict_response = FALSE, cov_pars = cov_pars_pred_eval, X_pred = X_test)
-      expect_lt(sum(abs(pred$mu-mu_matern)),TOLERANCE_MEDIUM)
-      expect_lt(sum(abs(as.vector(pred$var)-var_matern)),TOLERANCE_MEDIUM)
-    }
+    capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 1.5 + 1E-4,
+                                           likelihood = "bernoulli_probit", gp_approx = "none",
+                                           y = y, X = X, params = params), file='NUL')
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_matern)),TOLERANCE_MEDIUM)
+    expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = FALSE))-coefs_matern)),TOLERANCE_MEDIUM)
+    expect_equal(gp_model$get_num_optim_iter(), num_it_matern)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_matern), TOLERANCE_MEDIUM)
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_pred_eval, y=y)
+    expect_lt(abs(nll-nll_matern),TOLERANCE_MEDIUM)
+    pred <- predict(gp_model, y=y, gp_coords_pred = coord_test, predict_var = TRUE,
+                    predict_response = FALSE, cov_pars = cov_pars_pred_eval, X_pred = X_test)
+    expect_lt(sum(abs(pred$mu-mu_matern)),TOLERANCE_MEDIUM)
+    expect_lt(sum(abs(as.vector(pred$var)-var_matern)),TOLERANCE_MEDIUM)
     # With Vecchia approximation
     capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 1.5,
                                            likelihood = "bernoulli_probit", gp_approx = "vecchia", num_neighbors = n-1,
@@ -487,21 +480,19 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                                     predict_response = FALSE, cov_pars = cov_pars_pred_eval, X_pred = X_test) , file='NUL')
     expect_lt(sum(abs(pred$mu-mu_matern)),TOLERANCE_STRICT)
     expect_lt(sum(abs(as.vector(pred$var)-var_matern)),TOLERANCE_STRICT)
-    if (!SKIP_BESSEL_COV_TESTS) {
-      capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 1.5 + 1E-4,
-                                             likelihood = "bernoulli_probit", gp_approx = "vecchia", num_neighbors = n-1,
-                                             y = y, X = X, params = params, matrix_inversion_method = "cholesky"), file='NUL')
-      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_matern)),TOLERANCE_MEDIUM)
-      expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = FALSE))-coefs_matern)),TOLERANCE_MEDIUM)
-      expect_equal(gp_model$get_num_optim_iter(), num_it_matern)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_matern), TOLERANCE_MEDIUM)
-      nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_pred_eval, y=y)
-      expect_lt(abs(nll-nll_matern),TOLERANCE_MEDIUM)
-      capture.output( pred <- predict(gp_model, y=y, gp_coords_pred = coord_test, predict_var = TRUE,
-                                      predict_response = FALSE, cov_pars = cov_pars_pred_eval, X_pred = X_test) , file='NUL')
-      expect_lt(sum(abs(pred$mu-mu_matern)),TOLERANCE_MEDIUM)
-      expect_lt(sum(abs(as.vector(pred$var)-var_matern)),TOLERANCE_MEDIUM)
-    }
+    capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 1.5 + 1E-4,
+                                           likelihood = "bernoulli_probit", gp_approx = "vecchia", num_neighbors = n-1,
+                                           y = y, X = X, params = params, matrix_inversion_method = "cholesky"), file='NUL')
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_matern)),TOLERANCE_MEDIUM)
+    expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = FALSE))-coefs_matern)),TOLERANCE_MEDIUM)
+    expect_equal(gp_model$get_num_optim_iter(), num_it_matern)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_matern), TOLERANCE_MEDIUM)
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_pred_eval, y=y)
+    expect_lt(abs(nll-nll_matern),TOLERANCE_MEDIUM)
+    capture.output( pred <- predict(gp_model, y=y, gp_coords_pred = coord_test, predict_var = TRUE,
+                                    predict_response = FALSE, cov_pars = cov_pars_pred_eval, X_pred = X_test) , file='NUL')
+    expect_lt(sum(abs(pred$mu-mu_matern)),TOLERANCE_MEDIUM)
+    expect_lt(sum(abs(as.vector(pred$var)-var_matern)),TOLERANCE_MEDIUM)
 
     ###################
     ## Random coefficient GPs
@@ -593,20 +584,26 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     y_multiple <- as.numeric(sim_rand_unif(n=n, init_c=0.2818) < pnorm(eps_multiple))
     num_unique <- n / 4
     coords_ST_multiple <- cbind(rep((1:num_unique) / num_unique, 4), coords_multiple)
-    cov_pars_gneiting <- c(1, 10, 10, 0.5, 1.5, 0.5, 1)# a smoothness of 1.5 does not require the Bessel function
+    cov_pars_gneiting <- c(1, 10, 10, 0.5, 1.5, 0.5, 1)
+    # gamma = 0.7 in place of nu
+    cov_pars_gneiting_all <- list(space_time_gneiting = cov_pars_gneiting,
+                                  space_time_gneiting_powered_exponential = replace(cov_pars_gneiting, 5, 0.7))
     cov_pars_exp <- c(1, 0.1)
     nll_model <- function(y, cov_pars, ...) {
       capture.output( gp_model <- GPModel(likelihood = "bernoulli_probit", ...), file='NUL')
       capture.output( nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars, y = y), file='NUL')
       nll
     }
-    # 'space_time_gneiting', for which the neighbors are selected based on correlations by default
-    nll_exact <- nll_model(y_multiple, cov_pars_gneiting, gp_coords = coords_ST_multiple, cov_function = "space_time_gneiting")
-    for (approx in c("vecchia", "vecchia_euclidean")) {
-      nll <- nll_model(y_multiple, cov_pars_gneiting, gp_coords = coords_ST_multiple, cov_function = "space_time_gneiting",
-                       gp_approx = approx, num_neighbors = num_unique - 1, vecchia_ordering = "none",
-                       matrix_inversion_method = "cholesky")
-      expect_lt(abs(nll - nll_exact), TOLERANCE_STRICT_LOWER)
+    # The Gneiting covariance functions, for which the neighbors are selected based on correlations by default
+    for (cov_function in names(cov_pars_gneiting_all)) {
+      nll_exact <- nll_model(y_multiple, cov_pars_gneiting_all[[cov_function]], gp_coords = coords_ST_multiple,
+                             cov_function = cov_function)
+      for (approx in c("vecchia", "vecchia_euclidean")) {
+        nll <- nll_model(y_multiple, cov_pars_gneiting_all[[cov_function]], gp_coords = coords_ST_multiple,
+                         cov_function = cov_function, gp_approx = approx, num_neighbors = num_unique - 1,
+                         vecchia_ordering = "none", matrix_inversion_method = "cholesky")
+        expect_lt(abs(nll - nll_exact), TOLERANCE_STRICT_LOWER)
+      }
     }
     # Correlation-based neighbors for an isotropic covariance function
     nll_exact <- nll_model(y_multiple, cov_pars_exp, gp_coords = coords_multiple, cov_function = "exponential")
@@ -626,12 +623,14 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                        matrix_inversion_method = "cholesky")
       expect_lt(abs(nll - nll_exact), TOLERANCE_STRICT_LOWER)
     }
-    nll_exact <- nll_model(y_multiple, cov_pars_gneiting, gp_coords = coords_ST_clus, cov_function = "space_time_gneiting",
-                           cluster_ids = cluster_ids_dup)
-    nll <- nll_model(y_multiple, cov_pars_gneiting, gp_coords = coords_ST_clus, cov_function = "space_time_gneiting",
-                     cluster_ids = cluster_ids_dup, gp_approx = "vecchia", num_neighbors = 49, vecchia_ordering = "none",
-                     matrix_inversion_method = "cholesky")
-    expect_lt(abs(nll - nll_exact), TOLERANCE_STRICT_LOWER)
+    for (cov_function in names(cov_pars_gneiting_all)) {
+      nll_exact <- nll_model(y_multiple, cov_pars_gneiting_all[[cov_function]], gp_coords = coords_ST_clus,
+                             cov_function = cov_function, cluster_ids = cluster_ids_dup)
+      nll <- nll_model(y_multiple, cov_pars_gneiting_all[[cov_function]], gp_coords = coords_ST_clus,
+                       cov_function = cov_function, cluster_ids = cluster_ids_dup, gp_approx = "vecchia", num_neighbors = 49,
+                       vecchia_ordering = "none", matrix_inversion_method = "cholesky")
+      expect_lt(abs(nll - nll_exact), TOLERANCE_STRICT_LOWER)
+    }
     # Predictions for a new cluster with duplicate locations
     coords_pred <- rbind(coords[1:10, ], coords[1:5, ])
     capture.output( gp_model_exact <- GPModel(gp_coords = coords_multiple[1:50, ], cov_function = "exponential",
@@ -676,6 +675,8 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
            gp_coords_pred = coords_ST_pred, cov_pars = c(1,0.2,0.1)),
       list(model = list(gp_coords = coords_ST, cov_function = "space_time_gneiting"), approx = list(gp_approx = "vecchia"),
            gp_coords_pred = coords_ST_pred, cov_pars = c(1,10,10,0.5,1.5,0.5,1)),
+      list(model = list(gp_coords = coords_ST, cov_function = "space_time_gneiting_powered_exponential"),
+           approx = list(gp_approx = "vecchia"), gp_coords_pred = coords_ST_pred, cov_pars = c(1,10,10,0.5,0.7,0.5,1)),
       list(model = list(gp_coords = coords, cov_function = "exponential"),
            approx = list(gp_approx = "vif_correlation_based", num_ind_points = 10),
            gp_coords_pred = coords_pred, cov_pars = c(1,0.1))
@@ -692,6 +693,216 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
       expect_lt(sum(abs(pred$mu - pred_exact$mu)), TOLERANCE_STRICT)
       expect_lt(sum(abs(as.vector(pred$cov) - as.vector(pred_exact$cov))), TOLERANCE_STRICT)
     }
+  })
+
+  test_that("Vecchia and VIF approximations with iterative methods: simulated vectors do not depend on the requested outputs ", {
+    # Posterior samples alone must not change the (co-)variances of later predictions of the same model. Further, the
+    # i-th simulated vector has to be the same whichever outputs are requested, also when they need different numbers
+    # of vectors. The latter depends on which thread draws which vector, hence four threads also on smaller machines.
+    # Posterior samples are compared between new models, since every call of a model draws new samples
+    y_bin <- as.numeric(sim_rand_unif(n=n, init_c=0.2978341) < pnorm(L %*% b_1))
+    coords_pred <- matrix(sim_rand_unif(n=20*d, init_c=0.27), ncol=d)
+    new_model <- function(gp_approx, num_clusters = 1, likelihood = "bernoulli_probit") {
+      gp_model <- GPModel(gp_coords = coords[rep(1:n, num_clusters), ], cluster_ids = rep(0:(num_clusters - 1), each = n),
+                          cov_function = "exponential", likelihood = likelihood,
+                          gp_approx = gp_approx, num_neighbors = 8, num_ind_points = 10, vecchia_ordering = "none",
+                          matrix_inversion_method = "iterative", num_parallel_threads = 4)
+      if (gp_approx == "full_scale_vecchia") {
+        gp_model$set_optim_params(params = list(cg_preconditioner_type = "vifdu"))
+      }
+      gp_model$set_prediction_data(vecchia_pred_type = "latent_order_obs_first_cond_obs_only", nsim_var_pred = 73)
+      return(gp_model)
+    }
+    predict_sim <- function(gp_model, ...) {
+      gp_model$predict(y = y_bin, gp_coords_pred = coords_pred, cov_pars = c(1,0.2), predict_response = FALSE, ...)
+    }
+    # Correlation of two sets of samples (the correlation is about 0.5 if all random numbers of the simulated vectors of
+    # the Laplace approximation are the same for both sets)
+    correlation <- function(samples_1, samples_2) {
+      centered_1 <- samples_1 - rowMeans(samples_1)
+      centered_2 <- samples_2 - rowMeans(samples_2)
+      sum(centered_1 * centered_2) / sqrt(sum(centered_1^2) * sum(centered_2^2))
+    }
+    for (gp_approx in c("vecchia", "full_scale_vecchia")) {
+      gp_model <- new_model(gp_approx)
+      pred_cov <- predict_sim(gp_model, predict_cov_mat = TRUE)
+      pred_var <- predict_sim(gp_model, predict_var = TRUE)
+      pred_samples <- predict_sim(gp_model, sample_posterior = TRUE, num_post_samples = 131)
+      expect_lt(max(abs(predict_sim(gp_model, predict_cov_mat = TRUE)$cov - pred_cov$cov)), TOLERANCE_STRICT)
+      expect_lt(max(abs(predict_sim(gp_model, predict_var = TRUE)$var - pred_var$var)), TOLERANCE_STRICT)
+      pred_cov_samples <- predict_sim(new_model(gp_approx), predict_cov_mat = TRUE, sample_posterior = TRUE, num_post_samples = 131)
+      pred_var_samples <- predict_sim(new_model(gp_approx), predict_var = TRUE, sample_posterior = TRUE, num_post_samples = 131)
+      expect_lt(max(abs(pred_var_samples$posterior_samples - pred_cov_samples$posterior_samples)), TOLERANCE_STRICT)
+      expect_lt(max(abs(pred_var_samples$posterior_samples - pred_samples$posterior_samples)), TOLERANCE_STRICT)
+      expect_lt(max(abs(pred_var_samples$var - diag(pred_cov_samples$cov))), TOLERANCE_STRICT)
+      expect_lt(max(abs(pred_cov_samples$cov - pred_cov$cov)), TOLERANCE_STRICT)
+      # fewer posterior samples than vectors for the covariance matrix
+      pred_samples_70 <- predict_sim(new_model(gp_approx), sample_posterior = TRUE, num_post_samples = 70)
+      pred_cov_samples_70 <- predict_sim(new_model(gp_approx), predict_cov_mat = TRUE, sample_posterior = TRUE, num_post_samples = 70)
+      expect_lt(max(abs(pred_cov_samples_70$posterior_samples - pred_samples_70$posterior_samples)), TOLERANCE_STRICT)
+      # Two calls of the same model draw independent samples
+      gp_model <- new_model(gp_approx)
+      samples_1 <- predict_sim(gp_model, sample_posterior = TRUE, num_post_samples = 131)$posterior_samples
+      samples_2 <- predict_sim(gp_model, sample_posterior = TRUE, num_post_samples = 131)$posterior_samples
+      expect_lt(abs(correlation(samples_1, samples_2)), 0.2)
+      # Two clusters with the same data draw independent samples
+      gp_model <- new_model(gp_approx, num_clusters = 2)
+      samples <- gp_model$predict(y = rep(y_bin, 2), gp_coords_pred = rbind(coords_pred, coords_pred),
+                                  cluster_ids_pred = rep(0:1, each = 20), cov_pars = c(1,0.2), predict_response = FALSE,
+                                  sample_posterior = TRUE, num_post_samples = 131)$posterior_samples
+      expect_lt(abs(correlation(samples[1:20, ], samples[21:40, ])), 0.2)
+      # Requests with too many simulated vectors are rejected before any random numbers are drawn, and a large
+      # 'nsim_var_pred' does not matter for posterior samples alone
+      gp_model <- new_model(gp_approx)
+      gp_model$set_prediction_data(nsim_var_pred = .Machine$integer.max)
+      expect_error(predict_sim(gp_model, predict_cov_mat = TRUE, sample_posterior = TRUE, num_post_samples = 1),
+                   "number of simulated vectors")
+      expect_identical(predict_sim(gp_model, sample_posterior = TRUE, num_post_samples = 5)$posterior_samples,
+                       predict_sim(new_model(gp_approx), sample_posterior = TRUE, num_post_samples = 5)$posterior_samples)
+      # ... and before memory for the simulated vectors is allocated, which are stored if W has negative values (observed
+      # Hessian of a t likelihood with large residuals)
+      gp_model <- new_model(gp_approx, likelihood = "t_fisher_laplace_combined")
+      gp_model$set_optim_params(params = list(init_aux_pars = c(0.1, 2)))
+      gp_model$set_prediction_data(nsim_var_pred = .Machine$integer.max)
+      expect_error(gp_model$predict(y = 10 * y_bin, gp_coords_pred = coords_pred, cov_pars = c(1,0.2),
+                                    predict_response = FALSE, predict_cov_mat = TRUE), "number of simulated vectors")
+    }
+  })
+
+  test_that("A large 'nsim_var_pred' is rejected only if the predictive (co-)variances are simulated ", {
+    # Exact (Cholesky) calculations and predictions for a new cluster do not simulate vectors
+    y_bin <- as.numeric(sim_rand_unif(n=n, init_c=0.2978341) < pnorm(L %*% b_1))
+    coords_pred <- matrix(sim_rand_unif(n=20*d, init_c=0.27), ncol=d)
+    cases <- list(
+      list(likelihood = "gaussian", gp_approx = "none", matrix_inversion_method = "cholesky", cluster_id_pred = 0,
+           cov_pars = c(0.1,1,0.2)),
+      list(likelihood = "bernoulli_probit", gp_approx = "vecchia", matrix_inversion_method = "cholesky", cluster_id_pred = 0,
+           cov_pars = c(1,0.2)),
+      list(likelihood = "bernoulli_probit", gp_approx = "vecchia", matrix_inversion_method = "iterative", cluster_id_pred = 1,
+           cov_pars = c(1,0.2))
+    )
+    for (cs in cases) {
+      predict_nsim <- function(nsim_var_pred, ...) {
+        gp_model <- GPModel(gp_coords = coords, cov_function = "exponential", likelihood = cs$likelihood,
+                            gp_approx = cs$gp_approx, num_neighbors = 8, vecchia_ordering = "none",
+                            matrix_inversion_method = cs$matrix_inversion_method)
+        gp_model$set_prediction_data(nsim_var_pred = nsim_var_pred)
+        gp_model$predict(y = y_bin, gp_coords_pred = coords_pred, cluster_ids_pred = rep(cs$cluster_id_pred, 20),
+                         cov_pars = cs$cov_pars, predict_response = FALSE, ...)
+      }
+      expect_identical(predict_nsim(.Machine$integer.max, predict_cov_mat = TRUE), predict_nsim(73, predict_cov_mat = TRUE))
+      expect_identical(predict_nsim(.Machine$integer.max, predict_var = TRUE), predict_nsim(73, predict_var = TRUE))
+    }
+    # The sum is limited also if 'nsim_var_pred' and the number of posterior samples are each below the maximum
+    gp_model <- GPModel(gp_coords = coords, cov_function = "exponential", likelihood = "bernoulli_probit",
+                        gp_approx = "vecchia", num_neighbors = 8, vecchia_ordering = "none",
+                        matrix_inversion_method = "iterative")
+    gp_model$set_prediction_data(nsim_var_pred = 2^30 - 10)
+    expect_error(gp_model$predict(y = y_bin, gp_coords_pred = coords_pred, cov_pars = c(1,0.2), predict_response = FALSE,
+                                  predict_var = TRUE, sample_posterior = TRUE, num_post_samples = 11),
+                 "The number of simulated vectors")
+  })
+
+  test_that("Vecchia-Laplace approximation with the 'fitc' preconditioner and a marginal variance that depends on the location ", {
+    # The marginal variance of the 'hurst' covariance function depends on the location. One inducing point is the mean of
+    # the coordinates, whatever the random start of kmeans++. For it, the stochastic log-determinant has a standard
+    # deviation of about 0.1, so that only its finiteness is checked
+    n_hurst <- 120
+    coords_hurst <- matrix(seq(0.05, 3, length.out = n_hurst), ncol = 1)
+    y_hurst <- qpois(sim_rand_unif(n = n_hurst, init_c = 0.6331), lambda = 1.4)
+    nll_hurst <- function(matrix_inversion_method, fitc_piv_chol_preconditioner_rank = 1) {
+      capture.output( gp_model <- GPModel(gp_coords = coords_hurst, cov_function = "hurst", likelihood = "poisson",
+                                          gp_approx = "vecchia", num_neighbors = 10, vecchia_ordering = "none",
+                                          matrix_inversion_method = matrix_inversion_method), file='NUL')
+      if (matrix_inversion_method == "iterative") {
+        gp_model$set_optim_params(params = list(cg_preconditioner_type = "fitc",
+                                                fitc_piv_chol_preconditioner_rank = fitc_piv_chol_preconditioner_rank,
+                                                num_rand_vec_trace = 1000))
+      }
+      gp_model$neg_log_likelihood(cov_pars = c(1, 0.8), y = y_hurst)
+    }
+    expect_true(is.finite(nll_hurst("iterative", 1)))
+    expect_lt(abs(nll_hurst("iterative", 8) - nll_hurst("cholesky")), TOLERANCE_ITERATIVE)
+  })
+
+  test_that("Vecchia-Laplace approximation with the 'fitc' preconditioner and 'space_time_kmeans++' ", {
+    # 'space_time_kmeans++' was taken to mean that the preconditioner uses the inducing points of the model, which a Vecchia
+    # approximation does not have, and the calculation crashed. The preconditioner selects its inducing points with
+    # kmeans++, as for ind_points_selection = 'kmeans++'
+    n_st <- 100
+    coords_st <- cbind(rep(1:10, each = 10) / 10, sim_rand_unif(n = n_st, init_c = 0.2875))
+    y_st <- as.numeric(sim_rand_unif(n = n_st, init_c = 0.5193) < 0.5)
+    nll_st <- function(ind_points_selection) {
+      capture.output( gp_model <- GPModel(gp_coords = coords_st, cov_function = "matern", cov_fct_shape = 1.5,
+                                          likelihood = "bernoulli_logit", gp_approx = "vecchia", num_neighbors = 10,
+                                          vecchia_ordering = "none", matrix_inversion_method = "iterative",
+                                          ind_points_selection = ind_points_selection), file='NUL')
+      gp_model$set_optim_params(params = list(cg_preconditioner_type = "fitc", fitc_piv_chol_preconditioner_rank = 20))
+      gp_model$neg_log_likelihood(cov_pars = c(1, 0.2), y = y_st)
+    }
+    nll_space_time <- nll_st("space_time_kmeans++")
+    expect_true(is.finite(nll_space_time))
+    expect_lt(abs(nll_space_time - nll_st("kmeans++")), TOLERANCE_STRICT)
+  })
+
+  test_that("Vecchia-Laplace approximation with the 'fitc' preconditioner when W of censored observations underflows ", {
+    # With a small sigma of the 'zero_censored_power_transformed_normal' likelihood, W of the zeros whose latent mean is far
+    # below 0 underflows to 0, and the 'fitc' preconditioner, which is based on W^(-1), cannot be used. The conjugate gradient
+    # algorithm returned NaN, and the predictive variances were NaN or predictions failed with an unspecific error. Now the
+    # likelihood is NaN, so that an optimizer can shorten its step, and predictions fail with an error that names the cause
+    n_cens <- 200
+    coords_cens <- cbind(sim_rand_unif(n = n_cens, init_c = 0.4127), sim_rand_unif(n = n_cens, init_c = 0.8461))
+    b_cens <- 0.8 * sin(4 * coords_cens[, 1]) * cos(3 * coords_cens[, 2])
+    y_cens <- pmax(-0.5 + b_cens + 0.01 * qnorm(sim_rand_unif(n = n_cens, init_c = 0.3359)), 0)
+    X_cens <- matrix(1, nrow = n_cens, ncol = 1)
+    cov_pars_cens <- c(0.3, 0.2)
+    aux_pars_cens <- c(0.01, 1)
+    model_cens <- function(matrix_inversion_method, cg_preconditioner_type = NULL) {
+      capture.output( gp_model <- GPModel(gp_coords = coords_cens, cov_function = "exponential",
+                                          likelihood = "zero_censored_power_transformed_normal", gp_approx = "vecchia",
+                                          num_neighbors = 10, vecchia_ordering = "none",
+                                          matrix_inversion_method = matrix_inversion_method), file='NUL')
+      if (!is.null(cg_preconditioner_type)) {
+        gp_model$set_optim_params(params = list(cg_preconditioner_type = cg_preconditioner_type,
+                                                fitc_piv_chol_preconditioner_rank = 20))
+      }
+      gp_model
+    }
+    nll_cens <- function(gp_model) {
+      gp_model$neg_log_likelihood(cov_pars = cov_pars_cens, y = y_cens, fixed_effects = rep(-0.5, n_cens),
+                                  aux_pars = aux_pars_cens)
+    }
+    expect_true(is.nan(nll_cens(model_cens("iterative", "fitc"))))
+    expect_true(is.finite(nll_cens(model_cens("iterative", "vadu"))))
+    expect_true(is.finite(nll_cens(model_cens("cholesky"))))
+    gp_model <- model_cens("iterative", "fitc")
+    capture.output( fit(gp_model, y = y_cens, X = X_cens, params = list(maxit = 0, init_cov_pars = cov_pars_cens,
+                                                                         init_coef = -0.5, init_aux_pars = aux_pars_cens)),
+                    file='NUL')
+    expect_error(predict(gp_model, gp_coords_pred = coords_cens[1:5, , drop = FALSE], X_pred = X_cens[1:5, , drop = FALSE],
+                         predict_var = TRUE, predict_response = FALSE),
+                 "has values whose inverse is not finite")
+  })
+
+  test_that("Warning about a small sigma of a censored likelihood ", {
+    # A small sigma compared to the conditional standard deviation of the latent variable (Vecchia approximation) or to the
+    # standard deviation of the random effects (otherwise) makes the Laplace approximation inaccurate
+    n_cens <- 200
+    coords_cens <- cbind(sim_rand_unif(n = n_cens, init_c = 0.6043), sim_rand_unif(n = n_cens, init_c = 0.1187))
+    y_cens <- pmax(-0.3 + sin(4 * coords_cens[, 1]) * cos(3 * coords_cens[, 2]) +
+                     0.2 * qnorm(sim_rand_unif(n = n_cens, init_c = 0.9251)), 0)
+    # output of the estimation
+    fit_cens <- function(gp_approx, sigma) {
+      capture.output( gp_model <- GPModel(gp_coords = coords_cens, cov_function = "exponential",
+                                          likelihood = "zero_censored_power_transformed_normal", gp_approx = gp_approx,
+                                          num_neighbors = 10, vecchia_ordering = "none",
+                                          matrix_inversion_method = "cholesky"), file='NUL')
+      capture.output( fit(gp_model, y = y_cens, params = list(init_cov_pars = c(0.5, 0.2), init_aux_pars = c(sigma, 1),
+                                                              estimate_aux_pars = FALSE)) )
+    }
+    expect_true(any(grepl("is small compared to the median conditional standard deviation", fit_cens("vecchia", 0.01))))
+    expect_true(any(grepl("is small compared to the standard deviation of the random effects", fit_cens("none", 0.01))))
+    expect_false(any(grepl("is small compared to", fit_cens("vecchia", 0.3))))
   })
 
 }

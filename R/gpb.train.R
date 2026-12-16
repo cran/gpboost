@@ -244,6 +244,7 @@ gpb.train <- function(params = list(),
   end_iteration <- begin_iteration + params[["num_iterations"]] - 1L
 
   use_ar1_mf_fidelity_mean <- !is.null(gp_model) && gp_model$has_fidelity_specific_mean()
+  gpb.check.ar1.mf.fidelity.feature(data, gp_model)
   if (use_ar1_mf_fidelity_mean) {
     data$add_ar1_mf_fidelity_feature(gp_model$get_fidelity_indicator())
     if (!is.null(colnames) && !"AR1_MF_fidelity" %in% colnames) {
@@ -303,6 +304,7 @@ gpb.train <- function(params = list(),
         next
       }
 
+      gpb.check.ar1.mf.fidelity.feature(valid_data, gp_model)
       if (use_ar1_mf_fidelity_mean) {
         fidelity_pred <- gp_model$get_fidelity_indicator(prediction = TRUE)
         if (is.null(fidelity_pred)) {
@@ -391,12 +393,17 @@ gpb.train <- function(params = list(),
 
   # If user supplied early_stopping_rounds, add the early stopping callback
   if (using_early_stopping) {
+    train_data_name_valids <- NULL
+    if (valid_contain_train) {
+      train_data_name_valids <- train_data_name
+    }
     callbacks <- add.cb(
       cb_list = callbacks
       , cb = cb.early.stop(
         stopping_rounds = early_stopping_rounds
         , first_metric_only = isTRUE(params[["first_metric_only"]])
         , verbose = verbose
+        , train_data_name = train_data_name_valids
       )
     )
   }
@@ -480,8 +487,9 @@ gpb.train <- function(params = list(),
   non_train_valid_names <- names(valids)[!(names(valids) == train_data_name)]
   first_valid_name <- non_train_valid_names[1L]
 
-  # When early stopping is not activated, we compute the best iteration / score ourselves by
-  # selecting the first metric and the first dataset
+  # The best iteration and its score for the first metric on the first validation data, also when another metric
+  #   stops the training. Without early stopping, all iterations are used for prediction (best_iter = -1), and
+  #   best_score is the score of the last iteration
   if (record && length(non_train_valid_names) > 0L && is.na(env$best_score)) {
 
     # when using a custom eval function, the metric name is returned from the
@@ -492,18 +500,29 @@ gpb.train <- function(params = list(),
       first_metric <- booster$.__enclos_env__$private$eval_names[1L]
     }
 
-    .find_best <- which.min
-    if (isTRUE(env$eval_list[[1L]]$higher_better[1L])) {
-      .find_best <- which.max
+    scores <- unlist(booster$record_evals[[first_valid_name]][[first_metric]][[.EVAL_KEY()]])
+    if (length(scores) > 0L) {
+      if (using_early_stopping || isTRUE(env$met_early_stop)) {
+        # 'env$met_early_stop' is set by an early stopping callback, also by one in 'callbacks'
+        .find_best <- which.min
+        if (isTRUE(env$eval_list[[1L]]$higher_better[1L])) {
+          .find_best <- which.max
+        }
+        booster$best_iter <- unname(.find_best(scores))
+        booster$best_score <- scores[[booster$best_iter]]
+      } else if (isTRUE(booster$best_iter > 0L) && booster$best_iter <= length(scores)) {
+        # The best iteration has been set by another callback in 'callbacks'
+        booster$best_score <- scores[[booster$best_iter]]
+      } else {
+        booster$best_score <- scores[[length(scores)]]
+      }
     }
-    booster$best_iter <- unname(
-      .find_best(
-        unlist(
-          booster$record_evals[[first_valid_name]][[first_metric]][[.EVAL_KEY()]]
-        )
-      )
-    )
-    booster$best_score <- booster$record_evals[[first_valid_name]][[first_metric]][[.EVAL_KEY()]][[booster$best_iter]]
+  }
+
+  # With early stopping (also by a callback in 'callbacks'), the trees after the best iteration are not used for
+  #   prediction, and neither are the covariance parameters estimated in these iterations
+  if (!is.null(gp_model) && isTRUE(booster$best_iter > 0L)) {
+    booster$set_gp_model_pars_of_iteration(booster$best_iter)
   }
 
   # Check for booster model conversion to predictor model

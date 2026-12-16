@@ -11,11 +11,6 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
   # does not reproduce floating point arithmetic bit-wise. The tight tolerances therefore only hold on the
   # reference platform on which the expected values were calculated. 'relax_tolerance*()' of
   # helper-tolerances.R relaxes them elsewhere and reports once per test run which of the two is in force.
-  # Covariance functions with a general (non-fixed) smoothness need 'std::cyl_bessel_k', which is a C++17
-  # feature that is not provided by every standard library (in particular not by libc++, which is used by
-  # clang on macOS and in the clang sanitizer containers of R-hub / CRAN)
-  SKIP_BESSEL_COV_TESTS <- !gpboost:::has_std_cyl_bessel_k() &&
-    Sys.getenv("GPBOOST_RUN_BESSEL_COV_TESTS") != "true"
   
   DEFAULT_OPTIM_PARAMS <- list(optimizer_cov = "gradient_descent",
                                lr_cov = 0.1, use_nesterov_acc = TRUE,
@@ -96,41 +91,67 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 0.5)
     nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
     expect_lt(abs(nll - nll_exp), TOLERANCE_STRICT)
-    if (!SKIP_BESSEL_COV_TESTS) {
-      gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 0.5 + 1E-6)
-      nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
-      expect_lt(abs(nll - nll_exp), TOLERANCE_STRICT)
-      gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 0.5 - 1E-6)
-      nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
-      expect_lt(abs(nll - nll_exp), TOLERANCE_STRICT)
-    }
+    gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 0.5 + 1E-6)
+    nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
+    expect_lt(abs(nll - nll_exp), TOLERANCE_STRICT)
+    gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 0.5 - 1E-6)
+    nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
+    expect_lt(abs(nll - nll_exp), TOLERANCE_STRICT)
     # Matern 1.5
     gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 1.5)
     nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
     nll_exp_mat <- 141.3502172
     expect_lt(abs(nll - nll_exp_mat), TOLERANCE_STRICT)
-    if (!SKIP_BESSEL_COV_TESTS) {
-      gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 1.5 + 1E-6)
-      nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
-      expect_lt(abs(nll - nll_exp_mat), TOLERANCE_MEDIUM)
-      gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 1.5 - 1E-6)
-      nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
-      expect_lt(abs(nll - nll_exp_mat), TOLERANCE_MEDIUM)
-    }
+    gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 1.5 + 1E-6)
+    nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
+    expect_lt(abs(nll - nll_exp_mat), TOLERANCE_MEDIUM)
+    gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 1.5 - 1E-6)
+    nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
+    expect_lt(abs(nll - nll_exp_mat), TOLERANCE_MEDIUM)
     # Matern 2.5
     gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 2.5)
     nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
     nll_exp_mat <- 158.1111626
     expect_lt(abs(nll - nll_exp_mat), TOLERANCE_STRICT)
-    if (!SKIP_BESSEL_COV_TESTS) {
-      gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 2.5 + 1E-6)
+    gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 2.5 + 1E-6)
+    nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
+    expect_lt(abs(nll - nll_exp_mat), TOLERANCE_MEDIUM)
+    gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 2.5 - 1E-6)
+    nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
+    expect_lt(abs(nll - nll_exp_mat), TOLERANCE_MEDIUM)
+    # Matern 3.5 and 4.5 (closed form)
+    for (shape in c(3.5, 4.5)) {
+      gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = shape)
       nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
-      expect_lt(abs(nll - nll_exp_mat), TOLERANCE_MEDIUM)
-      gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 2.5 - 1E-6)
-      nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_eval_nll, y = y)
-      expect_lt(abs(nll - nll_exp_mat), TOLERANCE_MEDIUM)
+      nll_R <- nll_matern_R(D / cov_pars_eval_nll[3], cov_pars_eval_nll[1], cov_pars_eval_nll[2], shape, y)
+      expect_lt(abs(nll - nll_R), TOLERANCE_STRICT)
     }
-    
+    params_3_5 <- OPTIM_PARAMS_BFGS
+    params_3_5$init_cov_pars <- params$init_cov_pars
+    gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 3.5,
+                           y = y, params = params_3_5)
+    cov_pars_3_5 <- c(0.2915335829, 0.0822192829, 0.8097753751, 0.2329198652, 0.1044476267, 0.0223635848)
+    nll_opt_3_5 <- 124.1528964
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE)) - cov_pars_3_5)), TOLERANCE_STRICT)
+    expect_equal(gp_model$get_num_optim_iter(), 5)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood() - nll_opt_3_5), TOLERANCE_STRICT)
+    # the gradients and standard errors agree with the ones calculated with Bessel functions
+    gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 3.5 + 1E-6,
+                           y = y, params = params_3_5)
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE)) - cov_pars_3_5)), TOLERANCE_MEDIUM)
+    expect_equal(gp_model$get_num_optim_iter(), 5)
+    # Large smoothness: the general formula, whose powers and Bessel functions would overflow for the small scaled
+    # distances here, agrees with the closed form
+    cov_pars_large_shape <- c(0.1, 1.6, 2)
+    capture.output( gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 99.5), file='NUL')
+    nll_99_5 <- gp_model$neg_log_likelihood(cov_pars = cov_pars_large_shape, y = y)
+    capture.output( gp_model <- GPModel(gp_coords = coords, cov_function = "matern", cov_fct_shape = 99.5 + 1E-7), file='NUL')
+    nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_large_shape, y = y)
+    expect_lt(abs(nll - nll_99_5), TOLERANCE_MEDIUM)
+    gp_model <- GPModel(gp_coords = coords, cov_function = "matern_estimate_shape")
+    nll <- gp_model$neg_log_likelihood(cov_pars = c(cov_pars_large_shape, 99.5), y = y)
+    expect_lt(abs(nll - nll_99_5), TOLERANCE_STRICT)
+
     # Estimation using gradient descent and Nesterov acceleration
     gp_model <- GPModel(gp_coords = coords, cov_function = "exponential")
     capture.output( fit(gp_model, y = y, params = params), 
@@ -380,18 +401,16 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                     cov_pars = cov_pars_pred, predict_cov_mat = TRUE)
     expect_lt(sum(abs(pred$mu-expected_mu)), TOLERANCE_STRICT)
     expect_lt(sum(abs(as.vector(pred$cov)-expected_cov)), TOLERANCE_STRICT)
-    if (!SKIP_BESSEL_COV_TESTS) {
-      capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern",
-                                             cov_fct_shape = 0.5 + 1e-6,
-                                             y = y, params = params) , file='NUL')
-      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars)),TOLERANCE_STRICT)
-      expect_equal(gp_model$get_num_optim_iter(), num_it)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt), TOLERANCE_STRICT)
-      pred <- predict(gp_model, y=y, gp_coords_pred = coord_test,
-                      cov_pars = cov_pars_pred, predict_cov_mat = TRUE)
-      expect_lt(sum(abs(pred$mu-expected_mu)), TOLERANCE_STRICT)
-      expect_lt(sum(abs(as.vector(pred$cov)-expected_cov)), TOLERANCE_STRICT)
-    }
+    capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern",
+                                           cov_fct_shape = 0.5 + 1e-6,
+                                           y = y, params = params) , file='NUL')
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars)),TOLERANCE_STRICT)
+    expect_equal(gp_model$get_num_optim_iter(), num_it)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt), TOLERANCE_STRICT)
+    pred <- predict(gp_model, y=y, gp_coords_pred = coord_test,
+                    cov_pars = cov_pars_pred, predict_cov_mat = TRUE)
+    expect_lt(sum(abs(pred$mu-expected_mu)), TOLERANCE_STRICT)
+    expect_lt(sum(abs(as.vector(pred$cov)-expected_cov)), TOLERANCE_STRICT)
     # Matern 1.5
     init_cov_pars_15 <- c(var(y)/2,var(y)/2,mean(dist(coords))/4.7*sqrt(3))
     params_15 = DEFAULT_OPTIM_PARAMS
@@ -404,13 +423,11 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_other)),TOLERANCE_STRICT)
     expect_equal(gp_model$get_num_optim_iter(), num_it_other)
     expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_other), TOLERANCE_STRICT)
-    if (!SKIP_BESSEL_COV_TESTS) {
-      capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern",
-                                             cov_fct_shape = 1.5 - 1E-6, y = y, params = params_15) , file='NUL')
-      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_other)),TOLERANCE_STRICT)
-      expect_equal(gp_model$get_num_optim_iter(), num_it_other)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_other), TOLERANCE_STRICT)
-    }
+    capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern",
+                                           cov_fct_shape = 1.5 - 1E-6, y = y, params = params_15) , file='NUL')
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_other)),TOLERANCE_STRICT)
+    expect_equal(gp_model$get_num_optim_iter(), num_it_other)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_other), TOLERANCE_STRICT)
     
     # Matern 2.5
     init_cov_pars_25 <- c(var(y)/2,var(y)/2,mean(dist(coords))/5.9*sqrt(5))
@@ -424,13 +441,11 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_other)),TOLERANCE_STRICT)
     expect_equal(gp_model$get_num_optim_iter(), num_it_other)
     expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_other), TOLERANCE_STRICT)
-    if (!SKIP_BESSEL_COV_TESTS) {
-      capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern",
-                                             cov_fct_shape = 2.5 + 1E-3, y = y, params = params_25) , file='NUL')
-      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_other)),TOLERANCE_MEDIUM)
-      expect_equal(gp_model$get_num_optim_iter(), num_it_other)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_other), TOLERANCE_MEDIUM)
-    }
+    capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern",
+                                           cov_fct_shape = 2.5 + 1E-3, y = y, params = params_25) , file='NUL')
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_other)),TOLERANCE_MEDIUM)
+    expect_equal(gp_model$get_num_optim_iter(), num_it_other)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_other), TOLERANCE_MEDIUM)
     # gaussian
     init_cov_pars_G <- c(var(y)/2,var(y)/2,sqrt((mean(dist(coords))/2)^2 / 3))
     params_G = DEFAULT_OPTIM_PARAMS
@@ -441,18 +456,16 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_other)),TOLERANCE_STRICT)
     expect_equal(gp_model$get_num_optim_iter(), 11)
     # Matern with shape estimated
-    if (!SKIP_BESSEL_COV_TESTS) {
-      params = OPTIM_PARAMS_BFGS
-      params$init_cov_pars <- c(init_cov_pars_15, 1.5)
-      capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern_estimate_shape",
-                                             cov_fct_shape = 1.5, y = y, params = params) , file='NUL')
-      cov_pars_other <- c(0.0001323589, 0.2018696019, 1.1022114804, 0.3153382101, 0.1187387358, 0.0512925409, 0.4181996520, 0.3579762498)
-      num_it_other <- 23
-      nll_opt_other <- 122.7099697
-      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_other)),TOLERANCE_STRICT)
-      expect_equal(gp_model$get_num_optim_iter(), num_it_other)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_other), TOLERANCE_STRICT)
-    }
+    params = OPTIM_PARAMS_BFGS
+    params$init_cov_pars <- c(init_cov_pars_15, 1.5)
+    capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern_estimate_shape",
+                                           cov_fct_shape = 1.5, y = y, params = params) , file='NUL')
+    cov_pars_other <- c(0.0001323589, 0.2018696019, 1.1022114804, 0.3153382101, 0.1187387358, 0.0512925409, 0.4181996520, 0.3579762498)
+    num_it_other <- 23
+    nll_opt_other <- 122.7099697
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_other)),TOLERANCE_STRICT)
+    expect_equal(gp_model$get_num_optim_iter(), num_it_other)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_other), TOLERANCE_STRICT)
     
     ## Test default initial values
     params <- list(optimizer_cov = "gradient_descent", maxit = 0, optimizer_coef = "gradient_descent", init_coef_aux_pars_from_iid_model = FALSE)
@@ -471,6 +484,13 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_lt(abs(gp_model$get_cov_pars(std_err = FALSE)[1] - var(y)/2),TOLERANCE_STRICT)
     expect_lt(abs(gp_model$get_cov_pars(std_err = FALSE)[2] - var(y)/2),TOLERANCE_STRICT)
     expect_lt(abs(gp_model$get_cov_pars(std_err = FALSE)[3] - median(dist(coords))/5.9*sqrt(5)/2),TOLERANCE_STRICT)
+    # Other smoothness parameters: the correlation is 0.05 at half the median distance
+    for (shape in c(1, 3.5, 30.5)) {
+      capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern",
+                                             cov_fct_shape = shape, y = y, params = params) , file='NUL')
+      range_init <- gp_model$get_cov_pars(std_err = FALSE)[3]
+      expect_lt(abs(matern_correlation_R(median(dist(coords)) / 2 / range_init, shape) - 0.05), TOLERANCE_STRICT)
+    }
     capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "gaussian",
                                            y = y, params = params) , file='NUL')
     expect_lt(abs(gp_model$get_cov_pars(std_err = FALSE)[1] - var(y)/2),TOLERANCE_STRICT)
@@ -1053,18 +1073,16 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                  c("Error_var", "GP_var", "GP_range_1", "GP_range_2",
                    "GP_rand_coef_nb_1_var", "GP_rand_coef_nb_1_range_1", "GP_rand_coef_nb_1_range_2",
                    "GP_rand_coef_nb_2_var", "GP_rand_coef_nb_2_range_1", "GP_rand_coef_nb_2_range_2"))
-    # Covariance functions with an estimated smoothness parameter. Note: these require 'std::cyl_bessel_k'
+    # Covariance functions with an estimated smoothness parameter
     #   already when the model is created, i.e. also without any estimation
-    if (!SKIP_BESSEL_COV_TESTS) {
-      expect_equal(model_names("matern_estimate_shape", Z_SVC)$cov_par_names,
-                   c("Error_var", "GP_var", "GP_range", "GP_smoothness",
-                     "GP_rand_coef_var1_var", "GP_rand_coef_var1_range", "GP_rand_coef_var1_smoothness",
-                     "GP_rand_coef_var2_var", "GP_rand_coef_var2_range", "GP_rand_coef_var2_smoothness"))
-      expect_equal(model_names("matern_ard_estimate_shape", Z_SVC)$cov_par_names,
-                   c("Error_var", "GP_var", "GP_range_1", "GP_range_2", "GP_smoothness",
-                     "GP_rand_coef_var1_var", "GP_rand_coef_var1_range_1", "GP_rand_coef_var1_range_2", "GP_rand_coef_var1_smoothness",
-                     "GP_rand_coef_var2_var", "GP_rand_coef_var2_range_1", "GP_rand_coef_var2_range_2", "GP_rand_coef_var2_smoothness"))
-    }
+    expect_equal(model_names("matern_estimate_shape", Z_SVC)$cov_par_names,
+                 c("Error_var", "GP_var", "GP_range", "GP_smoothness",
+                   "GP_rand_coef_var1_var", "GP_rand_coef_var1_range", "GP_rand_coef_var1_smoothness",
+                   "GP_rand_coef_var2_var", "GP_rand_coef_var2_range", "GP_rand_coef_var2_smoothness"))
+    expect_equal(model_names("matern_ard_estimate_shape", Z_SVC)$cov_par_names,
+                 c("Error_var", "GP_var", "GP_range_1", "GP_range_2", "GP_smoothness",
+                   "GP_rand_coef_var1_var", "GP_rand_coef_var1_range_1", "GP_rand_coef_var1_range_2", "GP_rand_coef_var1_smoothness",
+                   "GP_rand_coef_var2_var", "GP_rand_coef_var2_range_1", "GP_rand_coef_var2_range_2", "GP_rand_coef_var2_smoothness"))
     # Hurst covariance functions
     expect_equal(model_names("hurst", Z_SVC)$cov_par_names,
                  c("Error_var", "GP_var", "H",
@@ -1387,6 +1405,226 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
       }
       expect_lt(max(abs(preds[[1]]$mu - preds[[2]]$mu)), TOLERANCE_STRICT)
       expect_lt(max(abs(preds[[1]]$cov - preds[[2]]$cov)), TOLERANCE_STRICT)
+    }
+  })
+
+  test_that("Predictions with the data set with set_prediction_data ", {
+    # A call of 'set_prediction_data' without data used to set the number of prediction points to zero, and
+    #   predictions with the saved data then wrote into an output vector of length zero. Data for another number of
+    #   points used to keep the parts of the previous data that were not given, e.g., the cluster IDs, and predictions
+    #   then read beyond them
+    y <- eps + xi
+    coords_pred <- matrix(sim_rand_unif(n=3*d, init_c=0.27), ncol=d)
+    cluster_ids_pred <- c(1, 2, 2)
+    gp_model <- GPModel(gp_coords = coords, cov_function = "exponential", cluster_ids = cluster_ids)
+    set_prediction_data(gp_model, nsim_var_pred = 50)
+    expect_error(predict(gp_model, use_saved_data = TRUE), "No data has been set for making predictions")
+    fit(gp_model, y = y)
+    pred <- predict(gp_model, gp_coords_pred = coords_pred, cluster_ids_pred = cluster_ids_pred, predict_var = TRUE)
+    set_prediction_data(gp_model, gp_coords_pred = coords_pred, cluster_ids_pred = cluster_ids_pred)
+    # Calls without data or with data for the same number of points keep the data that is not given
+    set_prediction_data(gp_model, nsim_var_pred = 50)
+    set_prediction_data(gp_model, gp_coords_pred = coords_pred)
+    pred_saved <- predict(gp_model, use_saved_data = TRUE, predict_var = TRUE)
+    expect_lt(max(abs(pred_saved$mu - pred$mu)), TOLERANCE_STRICT)
+    expect_lt(max(abs(pred_saved$var - pred$var)), TOLERANCE_STRICT)
+    # Data for another number of points replaces all data that has been set before
+    set_prediction_data(gp_model, gp_coords_pred = coords[1:50,])
+    expect_error(predict(gp_model, use_saved_data = TRUE), "Missing cluster_id data")
+  })
+
+  test_that("Warning for a Gaussian process that is almost constant over the data with several clusters ", {
+
+    # The clusters are independent realizations, and the GP is almost constant over the data only if it is almost
+    #   constant over every cluster. The warning was based on the first cluster only and thus depended on the order
+    #   of the data
+    n_cl <- 40
+    coords_narrow <- 0.01 * sim_rand_unif(n = n_cl, init_c = 0.1919)
+    coords_broad <- 10 * sim_rand_unif(n = n_cl, init_c = 0.2828)
+    sim_cluster <- function(coords_1d, init_c) {
+      D_cl <- as.matrix(dist(coords_1d))
+      Sigma_cl <- (1 + sqrt(3) * D_cl) * exp(-sqrt(3) * D_cl) + diag(1E-10, length(coords_1d))
+      as.vector(t(chol(Sigma_cl)) %*% qnorm(sim_rand_unif(n = length(coords_1d), init_c = init_c))) +
+        0.1 * qnorm(sim_rand_unif(n = length(coords_1d), init_c = init_c / 2))
+    }
+    y_narrow <- sim_cluster(coords_narrow, 0.3737)
+    y_broad <- sim_cluster(coords_broad, 0.4646)
+    for (narrow_first in c(TRUE, FALSE)) {
+      if (narrow_first) {
+        coords_cl <- matrix(c(coords_narrow, coords_broad))
+        y_cl <- c(y_narrow, y_broad)
+      } else {
+        coords_cl <- matrix(c(coords_broad, coords_narrow))
+        y_cl <- c(y_broad, y_narrow)
+      }
+      output <- capture.output( gp_model <- fitGPModel(gp_coords = coords_cl, cluster_ids = rep(1:2, each = n_cl),
+                                                       cov_function = "matern", cov_fct_shape = 1.5, y = y_cl) )
+      expect_false(any(grepl("almost constant", output)))
+    }
+  })
+
+  test_that("Estimated smoothness of a Matern covariance function on very smooth data ", {
+    # The estimated smoothness reaches its upper bound 100 without NaN in the likelihood or the gradients for these large
+    # values
+    x <- seq(0, 1, length.out = 200)
+    y_smooth <- sin(2 * pi * x) + 0.05 * qnorm(sim_rand_unif(n = 200, init_c = 0.3))
+    params <- list(optimizer_cov = "lbfgs", init_cov_pars = c(0.01, 1, 0.3, 1.5))
+    output <- capture.output( gp_model <- fitGPModel(gp_coords = matrix(x), cov_function = "matern_estimate_shape",
+                                                     y = y_smooth, params = params) )
+    expect_false(any(grepl("NaN", output)))
+    expect_equal(unname(gp_model$get_cov_pars()["GP_smoothness"]), 100)
+    expect_true(any(grepl("upper bound 100.*'gaussian' covariance function", output)))
+  })
+
+  test_that("Matern correlation for extreme scaled distances and smoothness parameters ", {
+    # Correlation of two points at the distance 1 with the scaled distance z: the predictive covariance of a new cluster,
+    #   which is the covariance of the prior
+    matern_corr <- function(shape, z) {
+      capture.output( gp_model <- GPModel(gp_coords = matrix(c(0, 1)), cov_function = "matern", cov_fct_shape = shape),
+                      file='NUL')
+      capture.output( pred <- predict(gp_model, y = c(0, 0), gp_coords_pred = matrix(c(0, 1)), cluster_ids_pred = c(1, 1),
+                                      cov_pars = c(0.1, 1, sqrt(2 * shape) / z), predict_cov_mat = TRUE,
+                                      predict_response = FALSE), file='NUL')
+      pred$cov[1, 2]
+    }
+    # Reference values calculated with mpmath. The general formula gave Inf for z = 1e-160 (z^2 K_2(z) with an overflowing
+    #   Bessel function) and 0 for z = 800 (the starting values of its recurrence underflowed), and the closed form for
+    #   half-integers gave NaN for z = 1e10 (the polynomial overflowed and exp(-z) underflowed)
+    cases <- list(c(2, 1e-160, 1), c(49.5, 1e10, 0), c(49.5, 760, 2.2676395336136383e-265),
+                  c(1e5, 800, 0.20189587194276761), c(120.3, 800, 1.2262038753686684e-229))
+    for (cs in cases) {
+      expect_true(abs(matern_corr(cs[1], cs[2]) - cs[3]) <= 1e-9 * cs[3])
+    }
+    # Moderate scaled distances, compared with the Bessel function of R
+    for (shape in c(0.3, 1.3, 2, 2.7, 7.3)) {
+      for (z in c(1e-3, 0.5, 3, 30)) {
+        corr_R <- 2^(1 - shape) / gamma(shape) * z^shape * besselK(z, shape)
+        expect_lt(abs(matern_corr(shape, z) - corr_R), 1e-12)
+      }
+    }
+  })
+
+  test_that("A fixed or given smoothness parameter is not bounded like an estimated one ", {
+    # The upper bound 100 of an estimated smoothness was also applied to a fixed smoothness and to one given for predictions
+    x <- seq(0, 1, length.out = 50)
+    y_j <- sin(2 * pi * x) + 0.1 * qnorm(sim_rand_unif(n = 50, init_c = 0.41))
+    params <- list(optimizer_cov = "lbfgs", init_cov_pars = c(0.01, 1, 0.3, 150), estimate_cov_par_index = c(1, 1, 1, 0))
+    output <- capture.output( gp_model <- fitGPModel(gp_coords = matrix(x), cov_function = "matern_estimate_shape",
+                                                     y = y_j, params = params) )
+    expect_equal(unname(gp_model$get_cov_pars()["GP_smoothness"]), 150)
+    expect_false(any(grepl("upper bound", output)))
+    expect_true(any(grepl("smoothness parameter is very large", output)))
+    # 0.51189876373614323 is the Matern correlation with smoothness 150 at the scaled distance 20 (mpmath)
+    gp_model <- GPModel(gp_coords = matrix(c(0, 1)), cov_function = "matern_estimate_shape")
+    capture.output( pred <- predict(gp_model, y = c(0, 0), gp_coords_pred = matrix(c(0, 1)), cluster_ids_pred = c(1, 1),
+                                    cov_pars = c(0.1, 1, sqrt(300) / 20, 150), predict_cov_mat = TRUE,
+                                    predict_response = FALSE), file='NUL')
+    expect_lt(abs(pred$cov[1, 2] - 0.51189876373614323), 1e-10)
+  })
+
+  test_that("An initial value of an estimated smoothness above its upper bound gives the same fit as the bound ", {
+    # The optimization started above the bound, where the objective function does not change with the smoothness, and stopped
+    #   there with a much larger negative log-likelihood
+    x <- seq(0, 30, length.out = 60)
+    y_j <- qnorm(sim_rand_unif(n = 60, init_c = 0.53))
+    nll <- sapply(c(100, 1000), function(shape_init) {
+      params <- list(optimizer_cov = "lbfgs", maxit = 100, init_cov_pars = c(0.1, 1, 1, shape_init),
+                     estimate_cov_par_index = c(0, 0, 0, 1))
+      capture.output( gp_model <- fitGPModel(gp_coords = matrix(x), cov_function = "matern_estimate_shape", y = y_j,
+                                             params = params), file='NUL')
+      gp_model$get_current_neg_log_likelihood()
+    })
+    expect_equal(nll[2], nll[1])
+  })
+
+  test_that("Standard errors for a smoothness parameter below the step size of the finite differences ", {
+    # The derivative with respect to the smoothness on the original scale was a central difference with the additive step
+    #   1e-6, which failed for a smoothness below 1e-6. Only the calculation is checked: for such a small smoothness, the
+    #   correlations are practically zero, the two variances are not identified, and the standard errors are meaningless
+    #   (about 4e6, and NaN with some compilers, since the Fisher information is nearly singular)
+    x <- seq(0, 30, length.out = 60)
+    y_j <- qnorm(sim_rand_unif(n = 60, init_c = 0.27))
+    cases <- list(matern_estimate_shape = list(coords = matrix(x), init_cov_pars = c(0.5, 1, 2, 5e-7)),
+                  matern_space_time_estimate_shape = list(coords = cbind(x, cos(x)), init_cov_pars = c(0.5, 1, 2, 2, 5e-7)))
+    for (cov_function in names(cases)) {
+      cs <- cases[[cov_function]]
+      capture.output( gp_model <- fitGPModel(gp_coords = cs$coords, cov_function = cov_function, y = y_j,
+                                             params = list(maxit = 0, init_cov_pars = cs$init_cov_pars)), file='NUL')
+      cov_pars_se <- gp_model$get_cov_pars(std_err = TRUE)
+      expect_equal(as.vector(cov_pars_se[1, ]), cs$init_cov_pars)
+    }
+  })
+
+  test_that("Numbers of posterior and prior samples are checked before the output is allocated ", {
+    # A number of samples that does not fit into an integer became NA_integer_, which passed the check of the library,
+    #   whereas the output was allocated for the original number
+    gp_model <- GPModel(gp_coords = matrix(c(0, 1)), cov_function = "exponential")
+    for (num_samples in list(2^31, 0, 2.5, NA, c(10, 20))) {
+      expect_error(predict(gp_model, y = c(0, 1), gp_coords_pred = matrix(0.5), cov_pars = c(0.1, 1, 0.3),
+                           predict_response = FALSE, sample_posterior = TRUE, num_post_samples = num_samples),
+                   "num_post_samples")
+      expect_error(predict(gp_model, y = c(0, 1), gp_coords_pred = matrix(0.5), cov_pars = c(0.1, 1, 0.3),
+                           predict_response = FALSE, sample_prior = TRUE, num_prior_samples = num_samples),
+                   "num_prior_samples")
+    }
+    pred <- predict(gp_model, y = c(0, 1), gp_coords_pred = matrix(0.5), cov_pars = c(0.1, 1, 0.3),
+                    predict_response = FALSE, sample_posterior = TRUE, num_post_samples = 3)
+    expect_equal(dim(pred$posterior_samples), c(1, 3))
+  })
+
+  test_that("A fit that stops with an error does not change later calculations ", {
+    # After a fit that stopped with an error, the model still calculated as during the estimation: a marginal variance that
+    #   was not estimated was replaced by the one of the initial values of that fit
+    coords_j <- matrix(seq(0, 1, length.out = 50))
+    y_j <- sin(7 * coords_j[, 1]) + 0.3 * cos(13 * (1:50))
+    cov_pars_j <- c(0.3, 2, 0.4)
+    gp_model <- GPModel(gp_coords = coords_j, cov_function = "exponential")
+    nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_j, y = y_j)
+    expect_error(fit(gp_model, y = y_j * 1e200, params = list(optimizer_cov = "gradient_descent", init_cov_pars = c(1, 1, 0.2),
+                                                            estimate_cov_par_index = c(1, 0, 1))), "occurred in initial")
+    expect_equal(gp_model$neg_log_likelihood(cov_pars = cov_pars_j, y = y_j), nll)
+  })
+
+  test_that("Whether two points are duplicates does not depend on the other points ", {
+    # Points were duplicates if their distance was below 1e-10 times the extent of all coordinates, so that a distant point
+    #   turned the first two points into duplicates
+    coords_j <- matrix(c(0, 0.001, 2e7))
+    y_j <- c(0, 1, -1)
+    cov_pars_j <- c(0.1, 1, 0.001)
+    Sigma <- cov_pars_j[1] * diag(3) + cov_pars_j[2] * exp(-as.matrix(dist(coords_j)) / cov_pars_j[3])
+    nll_exact <- 1.5 * log(2 * pi) + 0.5 * determinant(Sigma)$modulus[1] + 0.5 * sum(y_j * solve(Sigma, y_j))
+    for (gp_approx in c("none", "vecchia")) {
+      capture.output( gp_model <- GPModel(gp_coords = coords_j, cov_function = "exponential", gp_approx = gp_approx),
+                      file='NUL')
+      expect_lt(abs(gp_model$neg_log_likelihood(cov_pars = cov_pars_j, y = y_j) - nll_exact), 1e-10)
+    }
+    gp_model <- GPModel(gp_coords = coords_j, cov_function = "exponential")
+    for (coords_pred in list(c(0, 0.001), c(0, 0.001, 2e7))) {
+      pred <- predict(gp_model, y = y_j, gp_coords_pred = matrix(coords_pred), cluster_ids_pred = rep(2, length(coords_pred)),
+                      cov_pars = cov_pars_j, predict_cov_mat = TRUE, predict_response = FALSE)
+      expect_lt(abs(pred$cov[1, 2] - exp(-1)), 1e-12)
+    }
+  })
+
+  test_that("Predictions after a fit with maxit = 0 ", {
+    # A fit with maxit = 0 sets the parameters to their initial values without factorizing the covariance matrix, and the
+    #   predictions stopped with an error for the approximations that do not factorize it in the prediction
+    coords_j <- matrix(sim_rand_unif(n = 2 * 200, init_c = 0.38), ncol = 2)
+    X_j <- cbind(1, sim_rand_unif(n = 200, init_c = 0.71))
+    y_j <- sin(6 * coords_j[, 1]) + X_j[, 2] + 0.3 * qnorm(sim_rand_unif(n = 200, init_c = 0.19))
+    coords_pred_j <- matrix(c(0.2, 0.5, 0.8, 0.3, 0.6, 0.1), ncol = 2)
+    X_pred_j <- cbind(1, c(0.1, 0.5, 0.9))
+    cov_pars_j <- c(0.1, 1, 0.2)
+    for (gp_approx in c("none", "fitc", "full_scale_vecchia", "vecchia")) {
+      capture.output( gp_model <- fitGPModel(gp_coords = coords_j, cov_function = "exponential", gp_approx = gp_approx,
+                                             num_ind_points = 20, y = y_j, X = X_j,
+                                             params = list(maxit = 0, init_cov_pars = cov_pars_j, init_coef = c(0, 1))),
+                      file='NUL')
+      pred <- predict(gp_model, y = y_j, gp_coords_pred = coords_pred_j, X_pred = X_pred_j, predict_var = TRUE)
+      pred_cov_pars <- predict(gp_model, y = y_j, gp_coords_pred = coords_pred_j, X_pred = X_pred_j, predict_var = TRUE,
+                               cov_pars = cov_pars_j)
+      expect_equal(pred$mu, pred_cov_pars$mu, tolerance = 1e-12)
+      expect_equal(pred$var, pred_cov_pars$var, tolerance = 1e-12)
     }
   })
 

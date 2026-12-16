@@ -47,11 +47,25 @@ test_that("the default number of threads is the number of physical performance c
 
 })
 
+# True if the library has been built with OpenMP. Without OpenMP, 'omp_set_num_threads()' is a stub
+# that does nothing and 'omp_get_max_threads()' always reports one thread, so a number of threads that
+# is set and read back again distinguishes the two builds. Note that this reads and writes the number
+# of threads of the process, which is restored before returning
+.gpb_has_openmp <- function() {
+  num_threads_before <- gpb.get.num.threads()
+  on.exit(gpb.set.num.threads(num_threads_before), add = TRUE)
+  gpb.set.num.threads(2L)
+  return(gpb.get.num.threads() == 2L)
+}
+
 # Avoid that long tests get executed on CRAN
 if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
 
   test_that("'num_parallel_threads' of a model does not change the number of threads of other models ", {
 
+    if (!.gpb_has_openmp()) {
+      skip("the number of threads can only be changed with OpenMP")
+    }
     num_threads_before <- gpb.get.num.threads()
     expect_gte(num_threads_before, 1L)
     # This test changes the number of threads of the entire process, which has to be restored for the test
@@ -91,6 +105,85 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     gpb.set.num.threads(-1L)
     expect_equal(gpb.get.num.threads(), num_threads_default)
     expect_error(gpb.set.num.threads("two"), "num_threads needs to be an integer of length one", fixed = TRUE)
+
+  })
+
+  test_that("repeated computations with several threads give identical results ", {
+
+    # OpenMP reductions and additions in critical sections added the partial sums of the threads in the order in
+    # which the threads finished, which changed the last digits of the results from run to run with GCC. Four
+    # threads are requested since this did not happen with two threads
+    num_threads <- 4L
+    set.seed(1)
+    n <- 20000
+    group <- sample.int(2000, n, replace = TRUE)
+    group2 <- sample.int(2000, n, replace = TRUE)
+    X <- cbind(1, rnorm(n))
+    y <- as.numeric(X %*% c(0, 1) + rnorm(2000)[group] + rlogis(n) > 0)
+    fit_binary <- function() {
+      capture.output( gp_model <- fitGPModel(group_data = group, likelihood = "bernoulli_logit", y = y, X = X,
+                                             num_parallel_threads = num_threads) , file = 'NUL')
+      c(gp_model$get_cov_pars(), gp_model$get_coef())
+    }
+    expect_identical(fit_binary(), fit_binary())
+
+    # Predictive variances by simulation with iterative methods
+    y_count <- rpois(n, exp(0.5 * rnorm(2000)[group] + 0.5 * rnorm(2000)[group2]))
+    capture.output( gp_model <- fitGPModel(group_data = cbind(group, group2), likelihood = "poisson", y = y_count,
+                                           matrix_inversion_method = "iterative", num_parallel_threads = num_threads,
+                                           params = list(maxit = 5)) , file = 'NUL')
+    predict_var <- function() {
+      predict(gp_model, group_data_pred = cbind(1:500, 500:1), predict_var = TRUE, predict_response = FALSE)$var
+    }
+    expect_identical(predict_var(), predict_var())
+
+    # Validation metric of tree-boosting
+    X_boost <- matrix(runif(n * 5), ncol = 5)
+    y_boost <- as.numeric(2 * sin(3 * X_boost[, 1]) + X_boost[, 2]^2 + rlogis(n) > 1)
+    dtrain <- gpb.Dataset(X_boost[1:15000, ], label = y_boost[1:15000])
+    dvalid <- gpb.Dataset.create.valid(dtrain, X_boost[15001:n, ], label = y_boost[15001:n])
+    validation_loss <- function() {
+      capture.output( bst <- gpb.train(data = dtrain, valids = list(valid = dvalid), nrounds = 20, verbose = 0,
+                                       params = list(objective = "binary", metric = "binary_logloss",
+                                                     force_col_wise = TRUE, num_threads = num_threads)) , file = 'NUL')
+      unlist(bst$record_evals$valid$binary_logloss$eval)
+    }
+    expect_identical(validation_loss(), validation_loss())
+
+  })
+
+  test_that("simulation-based predictive variances do not depend on the number of threads ", {
+
+    # Every simulated vector has its own random number generator. With one random number stream per thread, the
+    # variances changed by their Monte Carlo error when the number of threads changed
+    set.seed(1)
+    n <- 1000
+    group <- sample.int(50, n, replace = TRUE)
+    group2 <- sample.int(30, n, replace = TRUE)
+    b <- 0.5 * rnorm(50)[group] + 0.5 * rnorm(30)[group2]
+    y_count <- rpois(n, exp(b))
+    y_gauss <- b + rnorm(n)
+    coords <- matrix(runif(2 * n), ncol = 2)
+    y_binary <- as.numeric(runif(n) < plogis(sin(4 * coords[, 1]) + cos(4 * coords[, 2])))
+    group_data_pred <- cbind(1:60, 60:1)
+    predict_var <- function(num_threads) {
+      gp_model <- GPModel(group_data = cbind(group, group2), likelihood = "poisson",
+                          matrix_inversion_method = "iterative", num_parallel_threads = num_threads)
+      var_count <- predict(gp_model, y = y_count, cov_pars = c(0.25, 0.25), group_data_pred = group_data_pred,
+                           predict_var = TRUE, predict_response = FALSE)$var
+      gp_model <- GPModel(group_data = cbind(group, group2), likelihood = "gaussian",
+                          matrix_inversion_method = "iterative", num_parallel_threads = num_threads)
+      var_gauss <- predict(gp_model, y = y_gauss, cov_pars = c(1, 0.25, 0.25), group_data_pred = group_data_pred,
+                           predict_var = TRUE, predict_response = FALSE)$var
+      gp_model <- GPModel(gp_coords = coords, cov_function = "exponential", likelihood = "bernoulli_logit",
+                          gp_approx = "vecchia", num_neighbors = 10, matrix_inversion_method = "iterative",
+                          num_parallel_threads = num_threads)
+      var_binary <- predict(gp_model, y = y_binary, cov_pars = c(1, 0.1), gp_coords_pred = coords[1:50, ] + 0.01,
+                            predict_var = TRUE, predict_response = FALSE)$var
+      c(var_count, var_gauss, var_binary)
+    }
+    var_one_thread <- predict_var(1L)
+    expect_lt(max(abs(predict_var(3L) - var_one_thread) / var_one_thread), 1E-6)
 
   })
 
@@ -152,17 +245,6 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
   suppressWarnings(as.integer(utils::tail(output, 1L)))
 }
 
-# True if the library has been built with OpenMP. Without OpenMP, 'omp_set_num_threads()' is a stub
-# that does nothing and 'omp_get_max_threads()' always reports one thread, so a number of threads that
-# is set and read back again distinguishes the two builds. Note that this reads and writes the number
-# of threads of the process, which is restored before returning
-.gpb_has_openmp <- function() {
-  num_threads_before <- gpb.get.num.threads()
-  on.exit(gpb.set.num.threads(num_threads_before), add = TRUE)
-  gpb.set.num.threads(2L)
-  return(gpb.get.num.threads() == 2L)
-}
-
 # A test that expects a message not to appear cannot tell a process that has not written the message
 # apart from a process that has not run at all, so every command ends with a sentinel
 .gpb_output_with_sentinel <- function(commands, env = character(0)) {
@@ -205,6 +287,65 @@ test_that("a boosting call with one thread does not make one thread the default 
     ))
     , num_threads_default
   )
+
+})
+
+test_that("the tree-boosting uses the default number of threads of the session", {
+
+  if (!.gpb_has_openmp() || gpboost:::gpb.get.max.num.threads() < 2L) {
+    skip("two numbers of threads are needed to tell them apart")
+  }
+  num_threads_omp <- gpb.get.num.threads()
+  on.exit({
+    gpb.set.default.num.threads(-1L)
+    gpb.set.num.threads(num_threads_omp)
+  }, add = TRUE)
+
+  # The boosting uses the same number of threads as a GPModel without 'num_parallel_threads', since
+  # alternating numbers of threads are very slow with some OpenMP runtimes
+  gpb.set.default.num.threads(2L)
+  set.seed(1)
+  n <- 100
+  X <- matrix(runif(2 * n), ncol = 2)
+  group <- rep(1:10, each = n / 10)
+  y <- X[, 1] + rnorm(10)[group] + rnorm(n, sd = 0.1)
+  gpb.set.num.threads(1L)
+  dataset <- gpb.Dataset(X, label = y, params = list(verbose = -1L))
+  capture.output(dataset$construct(), file = "NUL")
+  expect_equal(gpb.get.num.threads(), 2L)
+  gpb.set.num.threads(1L)
+  gp_model <- GPModel(group_data = group, likelihood = "gaussian")
+  capture.output(bst <- gpb.train(data = dataset, gp_model = gp_model, nrounds = 2, verbose = 0,
+                                  params = list(learning_rate = 0.1, verbose = -1L)), file = "NUL")
+  expect_equal(gpb.get.num.threads(), 2L)
+  # In the GPBoost algorithm, a number of threads that is specified only for the GPModel is used for the
+  # boosting as well ...
+  gpb.set.default.num.threads(1L)
+  gp_model <- GPModel(group_data = group, likelihood = "gaussian", num_parallel_threads = 2L)
+  capture.output(bst <- gpb.train(data = dataset, gp_model = gp_model, nrounds = 2, verbose = 0,
+                                  params = list(learning_rate = 0.1, verbose = -1L)), file = "NUL")
+  expect_equal(gpb.get.num.threads(), 2L)
+  # ... while two different numbers of threads are both kept
+  gpb.set.default.num.threads(2L)
+  gp_model <- GPModel(group_data = group, likelihood = "gaussian", num_parallel_threads = 2L)
+  capture.output(bst <- gpb.train(data = dataset, gp_model = gp_model, nrounds = 2, verbose = 0,
+                                  params = list(learning_rate = 0.1, num_threads = 1L, verbose = -1L)),
+                 file = "NUL")
+  expect_equal(gpb.get.num.threads(), 1L)
+  # An explicit number of threads takes precedence
+  dataset <- gpb.Dataset(X, label = y, params = list(num_threads = 1L, verbose = -1L))
+  capture.output(dataset$construct(), file = "NUL")
+  expect_equal(gpb.get.num.threads(), 1L)
+  # A booster keeps the number of threads with which it has been created, since the tree learner allocates
+  # buffers per thread (e.g., for linear trees) that a larger default of the session would exceed
+  gpb.set.default.num.threads(1L)
+  params_linear <- list(objective = "regression", linear_tree = TRUE, verbose = -1L)
+  dataset_linear <- gpb.Dataset(X, label = y, params = params_linear)
+  capture.output(bst <- gpboost:::Booster$new(params = params_linear, train_set = dataset_linear),
+                 file = "NUL")
+  gpb.set.default.num.threads(2L)
+  capture.output(bst$update(), file = "NUL")
+  expect_equal(gpb.get.num.threads(), 1L)
 
 })
 

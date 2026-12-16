@@ -2,6 +2,22 @@
 # Modified work Copyright (c) 2020 - 2026 Fabio Sigrist. All rights reserved.
 # Licensed under the Apache License Version 2.0 See LICENSE file in the project root for license information.
 
+# Covariance and auxiliary parameters of the gp_model after every saved iteration (one row per iteration) of a model
+#   saved with the raw data, or NULL if they have not been saved
+gpb.gp.model.pars.of.iteration <- function(save_data) {
+  pars <- save_data[["gp_model_pars_of_iteration"]]
+  if (is.null(pars) || is.null(save_data[["raw_data"]])) {
+    return(NULL)
+  }
+  num_iter <- as.integer(pars[["num_iterations"]])
+  cov_pars <- matrix(as.numeric(unlist(pars[["cov_pars"]])), nrow = num_iter, byrow = TRUE)
+  aux_pars <- NULL
+  if (length(unlist(pars[["aux_pars"]])) > 0L) {
+    aux_pars <- matrix(as.numeric(unlist(pars[["aux_pars"]])), nrow = num_iter, byrow = TRUE)
+  }
+  return(list(cov_pars = cov_pars, aux_pars = aux_pars))
+}
+
 #' @importFrom R6 R6Class
 Booster <- R6::R6Class(
   # Class for boosting model in GPBoost
@@ -153,6 +169,7 @@ Booster <- R6::R6Class(
           private$gp_model <- gpb.GPModel$new(model_list = save_data[["gp_model_str"]])
           private$gp_model$set_used_in_gpboost_algorithm()
           private$gp_model$.__enclos_env__$private$model_fitted <- FALSE
+          private$gp_model_pars_of_iteration_loaded_from_file <- gpb.gp.model.pars.of.iteration(save_data)
           
         } else { # has no gp_model
           
@@ -214,6 +231,7 @@ Booster <- R6::R6Class(
           private$gp_model <- gpb.GPModel$new(model_list = save_data[["gp_model_str"]])
           private$gp_model$set_used_in_gpboost_algorithm()
           private$gp_model$.__enclos_env__$private$model_fitted <- FALSE
+          private$gp_model_pars_of_iteration_loaded_from_file <- gpb.gp.model.pars.of.iteration(save_data)
           
         } else { # has no gp_model
           
@@ -455,10 +473,29 @@ Booster <- R6::R6Class(
       
     },
     
+    # Set the covariance and auxiliary parameters of the gp_model to their values after an iteration
+    #   of the current training (e.g., the best iteration of early stopping)
+    set_gp_model_pars_of_iteration = function(num_iteration) {
+      
+      if (isTRUE(private$has_gp_model)) {
+        .Call(
+          LGBM_GPBoosterSetGPModelParsOfIteration_R
+          , private$handle
+          , as.integer(num_iteration)
+        )
+        for (i in seq_along(private$is_predicted_cur_iter)) {
+          private$is_predicted_cur_iter[[i]] <- FALSE
+        }
+      }
+      
+      return(invisible(self))
+      
+    },
+    
     # Get current iteration
     current_iter = function() {
       
-      cur_iter <- 0L
+      cur_iter <- integer(1L)
       .Call(
         LGBM_BoosterGetCurrentIteration_R
         , private$handle
@@ -471,7 +508,7 @@ Booster <- R6::R6Class(
     # Get upper bound
     upper_bound = function() {
       
-      upper_bound <- 0.0
+      upper_bound <- numeric(1L)
       .Call(
         LGBM_BoosterGetUpperBoundValue_R
         , private$handle
@@ -484,7 +521,7 @@ Booster <- R6::R6Class(
     # Get lower bound
     lower_bound = function() {
       
-      lower_bound <- 0.0
+      lower_bound <- numeric(1L)
       .Call(
         LGBM_BoosterGetLowerBoundValue_R
         , private$handle
@@ -581,14 +618,10 @@ Booster <- R6::R6Class(
     save_model = function(filename, start_iteration = NULL, num_iteration = NULL,
                           feature_importance_type = 0L, save_raw_data = FALSE, ...) {
       
-      # Check if number of iteration is non existent
-      if (is.null(num_iteration)) {
-        num_iteration <- self$best_iter
-      }
-      # Check if start iteration is non existent
       if (is.null(start_iteration)) {
         start_iteration <- 0L
       }
+      num_iteration <- private$num_iteration_or_default(num_iteration, start_iteration)
       
       # Save gp_model
       if (private$has_gp_model) {
@@ -619,14 +652,10 @@ Booster <- R6::R6Class(
     save_model_to_string = function(start_iteration = NULL, num_iteration = NULL,
                                     feature_importance_type = 0L, save_raw_data = FALSE, ...) {
       
-      # Check if number of iteration is non existent
-      if (is.null(num_iteration)) {
-        num_iteration <- self$best_iter
-      }
-      # Check if start iteration is non existent
       if (is.null(start_iteration)) {
         start_iteration <- 0L
       }
+      num_iteration <- private$num_iteration_or_default(num_iteration, start_iteration)
       
       bst_model_str <- .Call(
         LGBM_BoosterSaveModelToString_R
@@ -638,60 +667,52 @@ Booster <- R6::R6Class(
       
       if (private$has_gp_model) {
         
-        if (is.null(private$train_set$.__enclos_env__$private$raw_data)) {
+        # The data on which the predictions of the gp_model are conditioned is saved as training data
+        cond_data <- private$gp_model_conditioning_data()
+        if (is.null(cond_data$data)) {
           stop("Cannot save to file or string when " , sQuote("free_raw_data = TRUE"), ".",
                " Set ", sQuote("free_raw_data = FALSE"), " when you construct the gpb.Dataset")
+        }
+        # The saved covariance parameters are those of the iteration whose trees are saved (if available)
+        restore_gp_model_pars <- private$set_gp_model_pars_for_trees(start_iteration, num_iteration)
+        if (!is.null(restore_gp_model_pars)) {
+          on.exit(restore_gp_model_pars(), add = TRUE)
         }
         save_data <- list()
         save_data[["has_gp_model"]] <- 1L
         save_data[["booster_str"]] <- bst_model_str
         save_data[["gp_model_str"]] <- private$gp_model$model_to_list(include_response_data = FALSE)
         # The number of training features is needed for fidelity-specific means, also when the raw data is not saved
-        save_data[["num_features_train"]] <- as.integer(private$train_set$dim()[2])
+        save_data[["num_features_train"]] <- private$num_features_train()
 
         if (save_raw_data) {
           
           save_data[["raw_data"]] <- list()
-          save_data[["raw_data"]][["label"]] <- as.vector(private$train_set$.__enclos_env__$private$info$label)
+          save_data[["raw_data"]][["label"]] <- as.vector(cond_data$label)
           # The offset supplied as 'init_score' to gpb.Dataset() for the training data is not part of the
           #   tree ensemble and thus has to be saved separately
-          save_data[["raw_data"]][["init_score"]] <- private$train_set$.__enclos_env__$private$info$init_score
-          save_data[["raw_data"]][["data"]] <- private$train_set$.__enclos_env__$private$raw_data
+          save_data[["raw_data"]][["init_score"]] <- cond_data$init_score
+          save_data[["raw_data"]][["data"]] <- cond_data$data
           if (is.matrix(save_data[["raw_data"]][["data"]])) {
             if (dim(save_data[["raw_data"]][["data"]])[2] == 1) {
               save_data[["raw_data"]][["data"]] <- as.vector(save_data[["raw_data"]][["data"]])
             }
           }
+          # The parameters of all saved iterations, so that a loaded model uses those of the iteration whose trees are used
+          save_data[["gp_model_pars_of_iteration"]] <- private$gp_model_pars_of_iterations(start_iteration, num_iteration)
           
         } else {# do not save raw_data
           
           predictor <- Predictor$new(private$handle, ...)
-          fixed_effect_train = predictor$predict( data = private$train_set$.__enclos_env__$private$raw_data
-                                                  , start_iteration = start_iteration
-                                                  , num_iteration = num_iteration
-                                                  , rawscore = TRUE
-                                                  , predleaf = FALSE
-                                                  , predcontrib = FALSE
-                                                  , header = header
-                                                  , reshape = FALSE )
-          # Note: 'predictor$predict()' only returns the sum of the trees. The offset supplied as
-          #   'init_score' to gpb.Dataset() for the training data is not part of the tree ensemble and needs to be added back here
-          init_score_train <- private$train_set$.__enclos_env__$private$info$init_score
-          nsf <- private$gp_model$.__enclos_env__$private$num_sets_fe
-          if (nsf > 1) {
-            nt <- length(fixed_effect_train) / nsf
-            fixed_effect_train <- fixed_effect_train[as.vector(sapply(1:nsf, function(k) (1:nt) * nsf - nsf + k))]
-          }
-          if (!is.null(init_score_train)) {
-            fixed_effect_train <- fixed_effect_train + init_score_train
-          }
+          fixed_effect_train <- private$fixed_effect_conditioning_data(predictor, start_iteration, num_iteration,
+                                                                       header = FALSE)
           if (private$gp_model$get_likelihood_name() == "gaussian" &
               private$gp_model$.__enclos_env__$private$gp_approx != "vecchia_latent") {
-            residual = private$train_set$.__enclos_env__$private$info$label - fixed_effect_train
+            residual = cond_data$label - fixed_effect_train
             save_data[["residual"]] <- as.vector(residual)
           } else {
             save_data[["fixed_effect_train"]] <- as.vector(fixed_effect_train)
-            save_data[["label"]] <- as.vector(private$train_set$.__enclos_env__$private$info$label)
+            save_data[["label"]] <- as.vector(cond_data$label)
           }
           
         }# end !save_raw_data
@@ -741,35 +762,85 @@ Booster <- R6::R6Class(
           private$gp_model$.__enclos_env__$private$gp_approx != "vecchia_latent") {
         stop("predict_training_data_random_effects.gpb.Booster is currently only implemented for non-Gaussian likelihoods")
       }
-      if (is.null(private$train_set$.__enclos_env__$private$raw_data)) {
+      if (is.null(private$gp_model_conditioning_data()$data)) {
         stop("predict_training_data_random_effects.gpb.Booster: cannot calculate training fixed effects. Set ",
              sQuote("free_raw_data = FALSE"), " when you construct the gpb.Dataset")
+      }
+      if (is.null(start_iteration)) {
+        start_iteration <- 0L
+      }
+      num_iteration <- private$num_iteration_or_default(num_iteration, start_iteration)
+      restore_gp_model_pars <- private$set_gp_model_pars_for_trees(start_iteration, num_iteration)
+      if (!is.null(restore_gp_model_pars)) {
+        on.exit(restore_gp_model_pars(), add = TRUE)
       }
 
       predictor <- Predictor$new(
         modelfile = private$handle
         , params = list(...)
       )
-      fixed_effect_train <- predictor$predict( data = private$train_set$.__enclos_env__$private$raw_data
-                                               , start_iteration = start_iteration
-                                               , num_iteration = num_iteration
-                                               , rawscore = TRUE
-                                               , predleaf = FALSE
-                                               , predcontrib = FALSE
-                                               , header = header
-                                               , reshape = FALSE )
-      nsf <- private$gp_model$.__enclos_env__$private$num_sets_fe
-      if (nsf > 1) {
-        nt <- length(fixed_effect_train) / nsf
-        fixed_effect_train <- fixed_effect_train[as.vector(sapply(1:nsf, function(k) (1:nt) * nsf - nsf + k))]
-      }
-      init_score_train <- private$train_set$.__enclos_env__$private$info$init_score
-      if (!is.null(init_score_train)) {
-        fixed_effect_train <- fixed_effect_train + init_score_train
-      }
+      fixed_effect_train <- private$fixed_effect_conditioning_data(predictor, start_iteration, num_iteration, header)
 
       return(private$gp_model$predict_training_data_random_effects(predict_var = predict_var,
                                                                    offset = fixed_effect_train))
+    },
+
+    # Replace the data on which the predictions of the gp_model are conditioned without changing the tree ensemble
+    #   and the parameters of the gp_model
+    set_conditioning_data = function(data,
+                                     label,
+                                     group_data = NULL,
+                                     group_rand_coef_data = NULL,
+                                     gp_coords = NULL,
+                                     gp_rand_coef_data = NULL,
+                                     cluster_ids = NULL,
+                                     offset = NULL,
+                                     weights = NULL,
+                                     additional_likelihood_data = NULL) {
+
+      if (!private$has_gp_model) {
+        stop("set_conditioning_data.gpb.Booster: Booster has no gp_model")
+      }
+      if (!(is.matrix(data) || methods::is(data, "dgCMatrix"))) {
+        stop("set_conditioning_data.gpb.Booster: Can only use a ", sQuote("matrix"), " or a ",
+             sQuote("dgCMatrix"), " as ", sQuote("data"))
+      }
+      if (!(is.vector(label) || (is.matrix(label) && dim(label)[2] == 1))) {
+        stop("set_conditioning_data.gpb.Booster: Can only use ", sQuote("vector"), " as ", sQuote("label"))
+      }
+      label <- as.vector(label)
+      if (nrow(data) != length(label)) {
+        stop("set_conditioning_data.gpb.Booster: Number of rows of ", sQuote("data"), " does not match the length of ",
+             sQuote("label"))
+      }
+      num_sets_fe <- private$gp_model$.__enclos_env__$private$num_sets_fe
+      if (!is.null(offset)) {
+        offset <- as.vector(offset)
+        if (length(offset) != length(label) * num_sets_fe) {
+          stop("set_conditioning_data.gpb.Booster: Length of ", sQuote("offset"), " is incorrect. Expected ",
+               length(label) * num_sets_fe, " (= number of data points * number of fixed-effect sets)")
+        }
+      }
+      if (private$gp_model$has_fidelity_specific_mean()) {
+        if (is.null(gp_coords)) {
+          stop("set_conditioning_data.gpb.Booster: ", sQuote("gp_coords"), " is missing")
+        }
+        data <- private$add_fidelity_feature(data, gp_coords)
+      } else {
+        # Models saved with versions before 1.8.0 do not contain the number of features
+        num_features_train <- private$num_features_train()
+        if (!is.null(num_features_train) && ncol(data) != num_features_train) {
+          stop("set_conditioning_data.gpb.Booster: Number of columns of ", sQuote("data"), " (", ncol(data),
+               ") does not match the number of features of the Booster (", num_features_train, ")")
+        }
+      }
+      # The fixed effects of the tree ensemble at the new data are passed to the gp_model when making predictions
+      private$gp_model$.__enclos_env__$private$replace_conditioning_data(
+        y = label, group_data = group_data, group_rand_coef_data = group_rand_coef_data, gp_coords = gp_coords,
+        gp_rand_coef_data = gp_rand_coef_data, cluster_ids = cluster_ids, X = NULL, offset = NULL,
+        weights = weights, additional_likelihood_data = additional_likelihood_data)
+      private$conditioning_data <- list(data = data, label = label, init_score = offset)
+      return(invisible(self))
     },
 
     # Predict on new data
@@ -816,47 +887,15 @@ Booster <- R6::R6Class(
              Use the function 'set_prediction_data' to specify this")
       }
       
-      # Check if number of iteration is non existent
-      if (is.null(num_iteration)) {
-        num_iteration <- self$best_iter
-      }
-      # Check if start iteration is non existent
       if (is.null(start_iteration)) {
         start_iteration <- 0L
       }
+      num_iteration <- private$num_iteration_or_default(num_iteration, start_iteration)
       
       # Predict on new data
       params <- list(...)
       if (private$has_gp_model && private$gp_model$has_fidelity_specific_mean()) {
-        if (!(is.matrix(data) || methods::is(data, "dgCMatrix"))) {
-          stop("Independent fidelity-specific GPBoost means require prediction data to be a numeric matrix")
-        }
-        if (!is.null(private$train_set)) {
-          num_features_train <- private$train_set$dim()[2]
-        } else {
-          num_features_train <- private$num_features_train_loaded_from_file
-        }
-        if (is.null(num_features_train)) {
-          stop("predict: the number of training features of the fidelity-specific GPBoost mean is not available. ",
-               "Set ", sQuote("save_raw_data = TRUE"), " when you save the model")
-        }
-        num_features_train <- as.integer(num_features_train)
-        if (ncol(data) == num_features_train - 1L) {
-          fidelity_pred <- if (!is.null(gp_coords_pred)) {
-            as.matrix(gp_coords_pred)[, ncol(as.matrix(gp_coords_pred))]
-          } else {
-            private$gp_model$get_fidelity_indicator(prediction = TRUE)
-          }
-          if (is.null(fidelity_pred)) {
-            stop("Independent fidelity-specific GPBoost means require 'gp_coords_pred', including the fidelity indicator")
-          }
-          if (length(fidelity_pred) != nrow(data) || any(!(fidelity_pred %in% c(0, 1)))) {
-            stop("The prediction fidelity indicator must contain one value (0 or 1) for every prediction row")
-          }
-          data <- cbind(data, AR1_MF_fidelity = fidelity_pred)
-        } else if (ncol(data) != num_features_train) {
-          stop("The number of prediction features is incompatible with the fitted fidelity-specific GPBoost mean")
-        }
+        data <- private$add_fidelity_feature(data, gp_coords_pred)
       }
       predictor <- Predictor$new(
         modelfile = private$handle
@@ -865,12 +904,17 @@ Booster <- R6::R6Class(
       
       if (private$has_gp_model & !predcontrib & !ignore_gp_model) {
         
-        if (is.null(private$train_set$.__enclos_env__$private$raw_data) & 
-            !private$gp_model_prediction_data_loaded_from_file) {
+        # The covariance parameters are those of the iteration whose trees are used (if available)
+        restore_gp_model_pars <- private$set_gp_model_pars_for_trees(start_iteration, num_iteration)
+        if (!is.null(restore_gp_model_pars)) {
+          on.exit(restore_gp_model_pars(), add = TRUE)
+        }
+
+        cond_data <- private$gp_model_conditioning_data()
+        if (is.null(cond_data$data) & !private$gp_model_prediction_data_loaded_from_file) {
           stop("predict: cannot make predictions for random effects.
                 Set ", sQuote("free_raw_data = FALSE"), " when you construct the gpb.Dataset")
-        } else if (is.null(private$train_set$.__enclos_env__$private$raw_data) & 
-                   private$gp_model_prediction_data_loaded_from_file) {
+        } else if (is.null(cond_data$data) & private$gp_model_prediction_data_loaded_from_file) {
           if (start_iteration != 0L) {
             stop("predict: cannot use the option ", sQuote("start_iteration")," after loading 
                  from file without raw data. Set ", sQuote("save_raw_data = TRUE"), " when you save the model")
@@ -882,32 +926,22 @@ Booster <- R6::R6Class(
         response_mean <- NA
         response_var <- NA
         posterior_samples <- NA
-        
+        # Latent predictions of the additional location parameter blocks of likelihoods with several parameters
+        extra_suffixes <- private$gp_model$.__enclos_env__$private$extra_fe_block_suffixes
+        fixed_effect_extra <- rep(list(NA), length(extra_suffixes))
+        random_effect_mean_extra <- rep(list(NA), length(extra_suffixes))
+        pred_var_extra <- rep(list(NA), length(extra_suffixes))
+
         if(private$gp_model$get_likelihood_name() == "gaussian" & 
            private$gp_model$.__enclos_env__$private$gp_approx != "vecchia_latent"){
           
-          # Either use raw_data or data loaded from file for determining residual
-          if (private$gp_model_prediction_data_loaded_from_file & 
-              is.null(private$train_set$.__enclos_env__$private$raw_data)) {
+          # Either use the conditioning data or the residual loaded from file
+          if (private$gp_model_prediction_data_loaded_from_file & is.null(cond_data$data)) {
             # Do not use raw_data but saved residual
             residual = private$residual_loaded_from_file
           } else {
-            # Use raw_data
-            fixed_effect_train = predictor$predict( data = private$train_set$.__enclos_env__$private$raw_data
-                                                    , start_iteration = start_iteration
-                                                    , num_iteration = num_iteration
-                                                    , rawscore = TRUE
-                                                    , predleaf = FALSE
-                                                    , predcontrib = FALSE
-                                                    , header = header
-                                                    , reshape = FALSE )
-            # Note: 'predictor$predict()' only returns the sum of the trees. The offset supplied as
-            #   'init_score' to gpb.Dataset() for the training data is not part of the tree ensemble and needs to be added back here
-            init_score_train <- private$train_set$.__enclos_env__$private$info$init_score
-            if (!is.null(init_score_train)) {
-              fixed_effect_train <- fixed_effect_train + init_score_train
-            }
-            residual = private$train_set$.__enclos_env__$private$info$label - fixed_effect_train
+            fixed_effect_train <- private$fixed_effect_conditioning_data(predictor, start_iteration, num_iteration, header)
+            residual = cond_data$label - fixed_effect_train
           }
           
           # Note: we need to provide the response variable y as this was not saved
@@ -973,36 +1007,16 @@ Booster <- R6::R6Class(
         else{# non-Gaussian likelihood
           
           y <- NULL
-          # Either use raw_data or data loaded from file for determining fixed_effect_train
-          if (private$gp_model_prediction_data_loaded_from_file & 
-              is.null(private$train_set$.__enclos_env__$private$raw_data)) {
+          # Either use the conditioning data or the fixed effects and the label loaded from file
+          if (private$gp_model_prediction_data_loaded_from_file & is.null(cond_data$data)) {
             # Do not use raw_data but used saved fixed_effect_train and label
             fixed_effect_train = private$fixed_effect_train_loaded_from_file
             y <- private$label_loaded_from_file
           } else {
-            # Use raw_data
-            fixed_effect_train = predictor$predict( data = private$train_set$.__enclos_env__$private$raw_data
-                                                    , start_iteration = start_iteration
-                                                    , num_iteration = num_iteration
-                                                    , rawscore = TRUE
-                                                    , predleaf = FALSE
-                                                    , predcontrib = FALSE
-                                                    , header = header
-                                                    , reshape = FALSE )
-            # Note: 'predictor$predict()' only returns the sum of the trees. The offset supplied as
-            #   'init_score' to gpb.Dataset() for the training data is not part of the tree ensemble and needs to be added back here
-            init_score_train <- private$train_set$.__enclos_env__$private$info$init_score
-            nsf <- private$gp_model$.__enclos_env__$private$num_sets_fe
-            if (nsf > 1) {
-              nt <- length(fixed_effect_train) / nsf
-              fixed_effect_train <- fixed_effect_train[as.vector(sapply(1:nsf, function(k) (1:nt) * nsf - nsf + k))]
-            }
-            if (!is.null(init_score_train)) {
-              fixed_effect_train <- fixed_effect_train + init_score_train
-            }
+            fixed_effect_train <- private$fixed_effect_conditioning_data(predictor, start_iteration, num_iteration, header)
             if (private$gp_model$.__enclos_env__$private$model_has_been_loaded_from_saved_file){
               # The label is never saved in the gp_model, so we need to provide it to the predict function when the model as loaded from file
-              y <- private$train_set$.__enclos_env__$private$info$label
+              y <- cond_data$label
             }
           }
           
@@ -1016,7 +1030,7 @@ Booster <- R6::R6Class(
                                             , reshape = FALSE )
           
           if (pred_latent) {
-            
+
             nsf <- private$gp_model$.__enclos_env__$private$num_sets_fe
             if (nsf > 1) {
               np <- length(fixed_effect) / nsf
@@ -1025,9 +1039,14 @@ Booster <- R6::R6Class(
                   stop("Number of data points in fixed effect (tree ensemble) and 'offset_pred' are not equal")
                 }
               }
-              fixed_effect <- fixed_effect[(1:np)*nsf - nsf + 1] # take only predictions for the first block (the mean)
+              # The tree ensemble predictions of the location parameter blocks alternate, row k = block k
+              fixed_effect_blocks <- matrix(fixed_effect, nrow = nsf)
               if (!is.null(offset_pred)) {
-                fixed_effect <- fixed_effect + offset_pred[1:np]
+                fixed_effect_blocks <- fixed_effect_blocks + matrix(offset_pred, nrow = nsf, byrow = TRUE)
+              }
+              fixed_effect <- fixed_effect_blocks[1, ]
+              for (k in seq_len(nsf - 1L)) {
+                fixed_effect_extra[[k]] <- fixed_effect_blocks[k + 1L, ]
               }
             } else if (!is.null(offset_pred)) {
               if (length(fixed_effect) != length(offset_pred)){
@@ -1064,10 +1083,16 @@ Booster <- R6::R6Class(
             } else if(predict_var){
               pred_var_cov <- random_effect_pred$var
             }
+            for (k in seq_along(extra_suffixes)) {
+              random_effect_mean_extra[[k]] <- random_effect_pred[[paste0("mu", extra_suffixes[k])]]
+              if (predict_var) {
+                pred_var_extra[[k]] <- random_effect_pred[[paste0("var", extra_suffixes[k])]]
+              }
+            }
             if (sample_posterior) {
               posterior_samples <- sweep(random_effect_pred$posterior_samples, 1L, fixed_effect, "+")
             }
-            
+
           }# end pred_latent
           else {# predict response variable for non-Gaussian data
             nsf <- private$gp_model$.__enclos_env__$private$num_sets_fe
@@ -1108,13 +1133,19 @@ Booster <- R6::R6Class(
           
         }# end non-Gaussian data
         
-        return(list(fixed_effect = fixed_effect,
-                    random_effect_mean = random_effect_mean,
-                    random_effect_cov = pred_var_cov,
-                    response_mean = response_mean,
-                    response_var = response_var,
-                    posterior_samples = posterior_samples))
-        
+        result <- list(fixed_effect = fixed_effect,
+                       random_effect_mean = random_effect_mean,
+                       random_effect_cov = pred_var_cov,
+                       response_mean = response_mean,
+                       response_var = response_var,
+                       posterior_samples = posterior_samples)
+        for (k in seq_along(extra_suffixes)) {
+          result[[paste0("fixed_effect", extra_suffixes[k])]] <- fixed_effect_extra[[k]]
+          result[[paste0("random_effect_mean", extra_suffixes[k])]] <- random_effect_mean_extra[[k]]
+          result[[paste0("random_effect_cov", extra_suffixes[k])]] <- pred_var_extra[[k]]
+        }
+        return(result)
+
       }# end GPBoost prediction
       else if (private$is_mean_scale_regression) {
         preds <- predictor$predict(data = data, start_iteration = start_iteration
@@ -1172,7 +1203,10 @@ Booster <- R6::R6Class(
     residual_loaded_from_file = NULL,
     label_loaded_from_file = NULL,
     fixed_effect_train_loaded_from_file = NULL,
+    gp_model_pars_of_iteration_loaded_from_file = NULL,
     gp_model_prediction_data_loaded_from_file = FALSE,
+    # Features, response variable, and offset given to 'set_conditioning_data' (NULL if it has not been called)
+    conditioning_data = NULL,
     valid_sets = list(),
     name_valid_sets = list(),
     predict_buffer = list(),
@@ -1186,6 +1220,80 @@ Booster <- R6::R6Class(
     train_set_version = 0L,
     is_mean_scale_regression = FALSE,
     
+    # Features ('data'), response variable ('label'), and offset ('init_score') of the data on which the predictions
+    #   of the gp_model are conditioned: the data given to 'set_conditioning_data', otherwise the training data
+    gp_model_conditioning_data = function() {
+      if (!is.null(private$conditioning_data)) {
+        return(private$conditioning_data)
+      }
+      return(list(data = private$train_set$.__enclos_env__$private$raw_data,
+                  label = private$train_set$.__enclos_env__$private$info$label,
+                  init_score = private$train_set$.__enclos_env__$private$info$init_score))
+    },
+
+    # Fixed effects at the data on which the predictions of the gp_model are conditioned: the tree ensemble plus the
+    #   offset, one location parameter after the other
+    fixed_effect_conditioning_data = function(predictor, start_iteration, num_iteration, header) {
+      cond_data <- private$gp_model_conditioning_data()
+      fixed_effect <- predictor$predict( data = cond_data$data
+                                         , start_iteration = start_iteration
+                                         , num_iteration = num_iteration
+                                         , rawscore = TRUE
+                                         , predleaf = FALSE
+                                         , predcontrib = FALSE
+                                         , header = header
+                                         , reshape = FALSE )
+      nsf <- private$gp_model$.__enclos_env__$private$num_sets_fe
+      if (nsf > 1) {
+        nt <- length(fixed_effect) / nsf
+        fixed_effect <- fixed_effect[as.vector(sapply(1:nsf, function(k) (1:nt) * nsf - nsf + k))]
+      }
+      # Note: 'predictor$predict()' only returns the sum of the trees. The offset supplied as 'init_score' to
+      #   gpb.Dataset() for the training data is not part of the tree ensemble and needs to be added back here
+      if (!is.null(cond_data$init_score)) {
+        fixed_effect <- fixed_effect + cond_data$init_score
+      }
+      return(fixed_effect)
+    },
+
+    num_features_train = function() {
+      if (!is.null(private$train_set)) {
+        return(as.integer(private$train_set$dim()[2]))
+      }
+      return(private$num_features_train_loaded_from_file)
+    },
+
+    # The trees of independent fidelity-specific GPBoost means use the fidelity indicator, the last column of the
+    #   coordinates of a two-level autoregressive multifidelity GP, as their last feature. It is appended to 'data'
+    #   if 'data' does not contain it
+    add_fidelity_feature = function(data, gp_coords) {
+      if (!(is.matrix(data) || methods::is(data, "dgCMatrix"))) {
+        stop("Independent fidelity-specific GPBoost means require prediction data to be a numeric matrix")
+      }
+      num_features_train <- private$num_features_train()
+      if (is.null(num_features_train)) {
+        stop("predict: the number of training features of the fidelity-specific GPBoost mean is not available. ",
+             "Set ", sQuote("save_raw_data = TRUE"), " when you save the model")
+      }
+      if (ncol(data) == num_features_train - 1L) {
+        fidelity <- if (!is.null(gp_coords)) {
+          as.matrix(gp_coords)[, ncol(as.matrix(gp_coords))]
+        } else {
+          private$gp_model$get_fidelity_indicator(prediction = TRUE)
+        }
+        if (is.null(fidelity)) {
+          stop("Independent fidelity-specific GPBoost means require 'gp_coords_pred', including the fidelity indicator")
+        }
+        if (length(fidelity) != nrow(data) || any(!(fidelity %in% c(0, 1)))) {
+          stop("The prediction fidelity indicator must contain one value (0 or 1) for every prediction row")
+        }
+        data <- cbind(data, AR1_MF_fidelity = fidelity)
+      } else if (ncol(data) != num_features_train) {
+        stop("The number of prediction features is incompatible with the fitted fidelity-specific GPBoost mean")
+      }
+      return(data)
+    },
+
     # Finalize will free up the handles
     finalize = function() {
       .Call(
@@ -1196,6 +1304,130 @@ Booster <- R6::R6Class(
       return(invisible(NULL))
     },
     
+    # Number of iterations of the model whose covariance and auxiliary parameters are currently set in the gp_model, or -1
+    #   if the parameters of the iterations are not available (e.g., for a model loaded from a file)
+    gp_model_pars_iteration = function() {
+
+      pars_iter <- integer(1L)
+      .Call(
+        LGBM_GPBoosterGetGPModelParsIteration_R
+        , private$handle
+        , pars_iter
+      )
+      return(pars_iter)
+
+    },
+
+    # Default of 'num_iteration': the best iteration if it exists and the trees start at the first iteration, otherwise
+    #   all iterations
+    num_iteration_or_default = function(num_iteration, start_iteration) {
+
+      if (!is.null(num_iteration)) {
+        return(num_iteration)
+      }
+      if (start_iteration <= 0L) {
+        return(self$best_iter)
+      }
+      return(-1L)
+
+    },
+
+    # Number of iterations whose trees are used for a given 'num_iteration' (NULL or <= 0 means all iterations)
+    num_iteration_of_trees = function(num_iteration) {
+
+      num_iter_trees <- self$current_iter()
+      if (!is.null(num_iteration) && num_iteration > 0L && num_iteration < num_iter_trees) {
+        num_iter_trees <- as.integer(num_iteration)
+      }
+      return(num_iter_trees)
+
+    },
+
+    # Set the covariance and auxiliary parameters of the gp_model to their values after the iteration whose trees are used,
+    #   if these are available (for a model trained in the current session or loaded from a file saved with the raw data).
+    #   Returns a function that sets them back, or NULL if nothing has been changed
+    set_gp_model_pars_for_trees = function(start_iteration, num_iteration) {
+
+      if (!isTRUE(private$has_gp_model) || (!is.null(start_iteration) && start_iteration > 0L)) {
+        return(NULL)
+      }
+      num_iter_trees <- private$num_iteration_of_trees(num_iteration)
+      pars_iter <- private$gp_model_pars_iteration()
+      if (pars_iter > 0L) {
+        if (num_iter_trees == pars_iter) {
+          return(NULL)
+        }
+        self$set_gp_model_pars_of_iteration(num_iter_trees)
+        if (private$gp_model_pars_iteration() != num_iter_trees) {
+          return(NULL)
+        }
+        return(function() self$set_gp_model_pars_of_iteration(pars_iter))
+      }
+      pars_loaded <- private$gp_model_pars_of_iteration_loaded_from_file
+      if (is.null(pars_loaded) || is.null(private$train_set$.__enclos_env__$private$raw_data) ||
+          nrow(pars_loaded$cov_pars) != self$current_iter() || num_iter_trees == nrow(pars_loaded$cov_pars)) {
+        return(NULL)
+      }
+      # A loaded gp_model uses the covariance parameters 'cov_pars_loaded_from_file' for prediction
+      gp_model_private <- private$gp_model$.__enclos_env__$private
+      cov_pars_before <- gp_model_private$cov_pars_loaded_from_file
+      gp_model_private$cov_pars_loaded_from_file <- pars_loaded$cov_pars[num_iter_trees, ]
+      if (!is.null(pars_loaded$aux_pars)) {
+        private$gp_model$set_optim_params(params = list(init_aux_pars = pars_loaded$aux_pars[num_iter_trees, ]))
+      }
+      return(function() {
+        gp_model_private$cov_pars_loaded_from_file <- cov_pars_before
+        if (!is.null(pars_loaded$aux_pars)) {
+          private$gp_model$set_optim_params(params = list(init_aux_pars = pars_loaded$aux_pars[nrow(pars_loaded$aux_pars), ]))
+        }
+      })
+
+    },
+
+    # Covariance and auxiliary parameters of the gp_model after every saved iteration (one iteration after the other), or
+    #   NULL if these are not available
+    gp_model_pars_of_iterations = function(start_iteration, num_iteration) {
+
+      if (!isTRUE(private$has_gp_model) || (!is.null(start_iteration) && start_iteration > 0L)) {
+        return(NULL)
+      }
+      num_iter_trees <- private$num_iteration_of_trees(num_iteration)
+      has_aux_pars <- private$gp_model$get_num_aux_pars() > 0L
+      pars_iter <- private$gp_model_pars_iteration()
+      if (pars_iter > 0L) {
+        on.exit(self$set_gp_model_pars_of_iteration(pars_iter), add = TRUE)
+        cov_pars <- vector("list", num_iter_trees)
+        aux_pars <- vector("list", num_iter_trees)
+        for (k in seq_len(num_iter_trees)) {
+          self$set_gp_model_pars_of_iteration(k)
+          if (private$gp_model_pars_iteration() != k) {
+            return(NULL)
+          }
+          cov_pars[[k]] <- as.vector(private$gp_model$get_cov_pars())
+          if (has_aux_pars) {
+            aux_pars[[k]] <- as.vector(private$gp_model$get_aux_pars())
+          }
+        }
+        cov_pars <- unlist(cov_pars)
+        aux_pars <- unlist(aux_pars)
+      } else {
+        pars_loaded <- private$gp_model_pars_of_iteration_loaded_from_file
+        if (is.null(pars_loaded) || nrow(pars_loaded$cov_pars) != self$current_iter()) {
+          return(NULL)
+        }
+        cov_pars <- as.vector(t(pars_loaded$cov_pars[seq_len(num_iter_trees), , drop = FALSE]))
+        if (has_aux_pars) {
+          aux_pars <- as.vector(t(pars_loaded$aux_pars[seq_len(num_iter_trees), , drop = FALSE]))
+        }
+      }
+      pars_of_iterations <- list(num_iterations = num_iter_trees, cov_pars = cov_pars)
+      if (has_aux_pars) {
+        pars_of_iterations[["aux_pars"]] <- aux_pars
+      }
+      return(pars_of_iterations)
+
+    },
+
     # Predict data
     inner_predict = function(idx) {
       
@@ -1216,7 +1448,7 @@ Booster <- R6::R6Class(
       if (is.null(private$predict_buffer[[data_name]])) {
         
         # Store predictions
-        npred <- 0L
+        npred <- integer(1L)
         .Call(
           LGBM_BoosterGetNumPredict_R
           , private$handle
@@ -1398,6 +1630,10 @@ Booster <- R6::R6Class(
 #'                      If NULL, if the best iteration exists and start_iteration is NULL or <= 0, the
 #'                      best iteration is used; otherwise, all iterations from start_iteration are used.
 #'                      If <= 0, all iterations from start_iteration are used (no limits).
+#'                      If there is a \code{gp_model}, its covariance parameters (and auxiliary likelihood
+#'                      parameters) are those after the last iteration used, if these are available (for a model
+#'                      trained in the current session or loaded from a file saved with save_raw_data = TRUE, and
+#'                      start_iteration NULL or <= 0); otherwise, the current parameters of the \code{gp_model} are used.
 #' @param pred_latent  If TRUE latent variables, both fixed effects (tree-ensemble) 
 #' and random effects (\code{gp_model}) are predicted. Otherwise, the response variable 
 #' (label) is predicted. Depending on how the argument 'pred_latent' is set,
@@ -1441,6 +1677,12 @@ Booster <- R6::R6Class(
 #'       \item { result["random_effect_cov"] are the predictive covariances or variances of the \code{gp_model}
 #'   (only if 'predict_var' or 'predict_cov' is TRUE) }
 #'      \item { result["posterior_samples"] samples of the posterior latent variable including both the fixed effects and the \code{gp_model} (if 'sample_posterior' is TRUE) }
+#'      \item { result["fixed_effect_scale"], result["random_effect_mean_scale"], result["random_effect_cov_scale"]
+#'   (and analogously with the suffixes "_zero", "_shape", and "_dispersion"): only for likelihoods with several parameters
+#'   that are modeled with a predictor, e.g., the log-error variance for "gaussian_heteroscedastic". The same as the entries above
+#'   for these additional parameters, with the predictive variances in "random_effect_cov_scale" etc. (only if 'predict_var' is TRUE).
+#'   The suffixes are those of the names of the corresponding coefficients of a \code{GPModel}.
+#'   The entries without a suffix refer to the first parameter (e.g., the mean) }
 #'   }
 #'   }
 #'   }
@@ -1649,8 +1891,14 @@ gpb.load <- function(filename = NULL, model_str = NULL) {
 #'                      If NULL, if the best iteration exists and start_iteration is NULL or <= 0, the
 #'                      best iteration is used; otherwise, all iterations from start_iteration are used.
 #'                      If <= 0, all iterations from start_iteration are used (no limits).
+#'                      If there is a \code{gp_model}, its saved covariance parameters (and auxiliary likelihood
+#'                      parameters) are those after the last saved iteration, if these are available (for a model
+#'                      trained in the current session or loaded from a file saved with save_raw_data = TRUE, and
+#'                      start_iteration NULL or <= 0); otherwise, the current parameters of the \code{gp_model} are saved.
 #' @param save_raw_data If TRUE, the raw data (predictor / covariate data) for the Booster is also saved.
 #' Enable this option if you want to change \code{start_iteration} or \code{num_iteration} at prediction time after loading.
+#' If there is a \code{gp_model}, its covariance parameters (and auxiliary likelihood parameters) after every
+#' saved iteration are then also saved, so that a prediction with \code{num_iteration} uses those of this iteration.
 #' @param ... Additional named arguments passed to the \code{predict()} method of
 #'            the \code{gpb.Booster} object passed to \code{object}. 
 #'            This is only used when there is a gp_model and when save_raw_data=FALSE

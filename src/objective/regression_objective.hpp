@@ -8,6 +8,7 @@
 
 #include <GPBoost/re_model.h>
 #include <GPBoost/DF_utils.h>
+#include <GPBoost/parallel_sum.h>
 
 #include <LightGBM/meta.h>
 #include <LightGBM/objective_function.h>
@@ -160,7 +161,8 @@ namespace LightGBM {
 							gradients[i] = static_cast<score_t>(score[i] - label_[i]);
 							hessians[i] = 1.0f;
 						}
-						if (train_gp_model_cov_pars_) {//also train covariance parameters
+						// With maxit = 0, the covariance parameters are not trained, and the covariance matrix is factorized only once
+						if (train_gp_model_cov_pars_ && re_model_->MaxIter() > 0) {//also train covariance parameters
 							re_model_->OptimCovPar(gradients, nullptr, true, reuse_learning_rates_gp_model_);
 							re_model_->CalcGradient(gradients, nullptr, false);//calc_cov_factor = false since this has already been done in OptimCovPar()
 						}
@@ -176,7 +178,8 @@ namespace LightGBM {
 						}
 						if (train_gp_model_cov_pars_) {//also train covariance parameters
 							re_model_->OptimCovPar(nullptr, score, true, reuse_learning_rates_gp_model_);
-							re_model_->CalcGradient(gradients, score, false);//calc_cov_factor = false since this has already been done in OptimCovPar()
+							// OptimCovPar() calculates the mode for the current score, except with maxit = 0
+							re_model_->CalcGradient(gradients, score, re_model_->MaxIter() == 0);
 						}
 						else {//don't train covariance parameters
 							re_model_->CalcGradient(gradients, score, true); // calc_cov_factor = true since the "factor" (mode) depends on the value of the score / F_t
@@ -199,6 +202,22 @@ namespace LightGBM {
 				}
 			}
 		}//end GetGradients
+
+		void GetGradientsGivenGPModelPars(const double* score, score_t* gradients) const override {
+			CHECK(has_gp_model_);
+			if (re_model_->GaussLikelihood()) {
+#pragma omp parallel for schedule(static)
+				for (data_size_t i = 0; i < num_data_; ++i) {
+					gradients[i] = static_cast<score_t>(score[i] - label_[i]);
+				}
+				re_model_->CalcGradient(gradients, nullptr, true);
+			}
+			else {
+				// The response variable of the GP model can have been changed, e.g., by an evaluation of the likelihood for other data
+				re_model_->SetY(label_gp_model_);
+				re_model_->CalcGradient(gradients, score, true);// calc_cov_factor = true since the mode depends on the score
+			}
+		}
 
 		const char* GetName() const override {
 			return "regression";
@@ -247,21 +266,19 @@ namespace LightGBM {
 			double sumw = 0.0f;
 			double initscore = 0.0f;
 			if (weights_ != nullptr) {
-#pragma omp parallel for schedule(static) reduction(+:suml, sumw) if (!deterministic_)
-				for (data_size_t i = 0; i < num_data_; ++i) {
+				GPBoost::ParallelSumIf(!deterministic_, num_data_, [&](data_size_t i, double& suml, double& sumw) {
 					suml += label_[i] * weights_[i];
 					sumw += weights_[i];
-				}
+				}, suml, sumw);
 				initscore = suml / sumw;
 			}
 			else {
 				if (has_gp_model_) {
 					if (likelihood_type_ == std::string("gaussian")) {
 						sumw = static_cast<double>(num_data_);
-#pragma omp parallel for schedule(static) reduction(+:suml)
-						for (data_size_t i = 0; i < num_data_; ++i) {
+						GPBoost::ParallelSum(num_data_, [&](data_size_t i, double& suml) {
 							suml += label_[i];
-						}
+						}, suml);
 						initscore = suml / sumw;
 					}
 					else {
@@ -272,10 +289,9 @@ namespace LightGBM {
 				}//end has_gp_model_
 				else {//no gp_model
 					sumw = static_cast<double>(num_data_);
-#pragma omp parallel for schedule(static) reduction(+:suml) if (!deterministic_)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					GPBoost::ParallelSumIf(!deterministic_, num_data_, [&](data_size_t i, double& suml) {
 						suml += label_[i];
-					}
+					}, suml);
 					initscore = suml / sumw;
 				}
 			}
@@ -1057,41 +1073,37 @@ namespace LightGBM {
 			double initscore = 0.0f;
 			if (num_tree == 0) {
 				if (weights_ != nullptr) {
-#pragma omp parallel for schedule(static) reduction(+:suml, sumw) if (!deterministic_)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					GPBoost::ParallelSumIf(!deterministic_, num_data_, [&](data_size_t i, double& suml, double& sumw) {
 						suml += label_[i] * weights_[i];
 						sumw += weights_[i];
-					}
+					}, suml, sumw);
 					initscore = suml / sumw;
 				}
 				else {
 					sumw = static_cast<double>(num_data_);
-#pragma omp parallel for schedule(static) reduction(+:suml) if (!deterministic_)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					GPBoost::ParallelSumIf(!deterministic_, num_data_, [&](data_size_t i, double& suml) {
 						suml += label_[i];
-					}
+					}, suml);
 					initscore = suml / sumw;
 				}
 			}
 			else if (num_tree == 1) {
 				double sum_sq = 0.0f;
 				if (weights_ != nullptr) {
-#pragma omp parallel for schedule(static) reduction(+:suml, sum_sq, sumw) if (!deterministic_)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					GPBoost::ParallelSumIf(!deterministic_, num_data_, [&](data_size_t i, double& suml, double& sum_sq, double& sumw) {
 						suml += label_[i] * weights_[i];
 						sum_sq += label_[i] * label_[i] * weights_[i];
 						sumw += weights_[i];
-					}
+					}, suml, sum_sq, sumw);
 					double init_var = sum_sq / sumw - suml * suml / sumw / sumw;
 					initscore = std::log(std::max<double>(init_var, kEpsilon));
 				}
 				else {
 					sumw = static_cast<double>(num_data_);
-#pragma omp parallel for schedule(static) reduction(+:suml, sum_sq) if (!deterministic_)
-					for (data_size_t i = 0; i < num_data_; ++i) {
+					GPBoost::ParallelSumIf(!deterministic_, num_data_, [&](data_size_t i, double& suml, double& sum_sq) {
 						suml += label_[i];
 						sum_sq += label_[i] * label_[i];
-					}
+					}, suml, sum_sq);
 					double init_var = sum_sq / sumw - suml * suml / sumw / sumw;
 					initscore = std::log(std::max<double>(init_var, kEpsilon));
 				}

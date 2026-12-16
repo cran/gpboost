@@ -140,6 +140,25 @@ namespace GPBoost {
 		bool LikelihoodSupported(const string_t& likelihood) const;
 
 		/*!
+		* \brief Number of threads that has been specified for this model
+		* \return Number of threads, or a non-positive number if none has been specified
+		*/
+		int GetNumParallelThreads() const {
+			return num_parallel_threads_;
+		}
+
+		/*!
+		* \brief Sets the number of threads of the tree-boosting of the GPBoost algorithm in which this model is used.
+		*		If no number of threads has been specified for this model, its operations use this number, so that both
+		*		parts of the GPBoost algorithm use the same number of threads
+		* \param num_threads Parameter 'num_threads' of the boosting. If it is not positive, the default number of
+		*		threads is used
+		*/
+		void SetNumThreadsBoosting(int num_threads) {
+			num_threads_boosting_ = num_threads;
+		}
+
+		/*!
 		* \brief Transform from the latent to the response variable scale (often this is the inverse link function)
 		*			This is only used by the 'ConvertOutput()' function in regression_objective.hpp
 		*/
@@ -293,12 +312,14 @@ namespace GPBoost {
 		/*!
 		* \brief Does a line search as, e.g., in Friedman (2001) to find the optimal step length for every boosting update (only used when has_gp_model_ == true)
 		* \param score Current score
-		* \param new_score Number of leaves
+		* \param new_score Predictions of the new base learner
+		* \param set_fixed_effects Index of the set of fixed effects (e.g., the location or the log-scale parameter) whose score the new base learner changes
 		* \param reuse_learning_rates_from_previous_call If true, the learning rates for the covariance and potential auxiliary parameters are kept at the values from the previous call and not re-initialized (can only be set to true if called_in_GPBoost_algorithm is true)
-		* \param[out] lr Optimal learning rate
+		* \param[in,out] lr Optimal learning rate, the start value of the search on input
 		*/
 		void LineSearchLearningRate(const double* score,
 			const double* new_score,
+			int set_fixed_effects,
 			bool reuse_learning_rates_from_previous_call,
 			double& lr);
 
@@ -310,13 +331,17 @@ namespace GPBoost {
 		* \param fixed_effects (only used for non-Gaussian data) Fixed effects component of location parameter
 		* \param InitializeModeCovMat (only used for non-Gaussian data) If true, posterior mode is initialized to 0 and the covariance matrix is calculated. Otherwise, existing values are used
 		* \param CalcModePostRandEff_already_done (only used for non-Gaussian data) If true, it is assumed that the posterior mode of the random effects has already been calculated
+		* \param aux_pars Additional likelihood parameters on the original scale (nullptr if the current ones are used). They remain
+		*		the current auxiliary parameters (e.g., for predictions), but they are not the initial values of a later estimation,
+		*		see 'RestoreAuxParsBeforeEvaluation()'
 		*/
 		void EvalNegLogLikelihood(const double* y_data,
 			double* cov_pars,
 			double& negll,
 			const double* fixed_effects,
 			bool InitializeModeCovMat,
-			bool CalcModePostRandEff_already_done);
+			bool CalcModePostRandEff_already_done,
+			const double* aux_pars = nullptr);
 
 		/*!
 		* \brief Get the current value of the negative log-likelihood
@@ -431,13 +456,17 @@ namespace GPBoost {
 
 		/*!
 		* \brief Make predictions: calculate conditional mean and variances or covariance matrix
-		*		 Note: You should pre-allocate memory for out_predict
-		*			   Its length is equal to num_data_pred if only the conditional mean is predicted (predict_cov_mat==false && predict_var==false)
-		*			   or num_data_pred * (1 + num_data_pred) if the predictive covariance matrix is also calculated (predict_cov_mat==true)
-		*			   or num_data_pred * 2 if predictive variances are also calculated (predict_var==true)
+		*		 Note: You should pre-allocate memory for out_predict. With K = 'GetNumSetsFixedEffects()' (the number of location
+		*			   parameter blocks) if predict_response==false and K = 1 otherwise, its length is
+		*			   num_data_pred * K (predictive means, not if sample_prior==true)
+		*			   + num_data_pred * num_data_pred (if predict_cov_mat==true) or num_data_pred * K (if predict_var==true)
+		*			   + num_data_pred * num_post_samples (if sample_posterior==true) + num_data * num_prior_samples (if sample_prior==true)
 		* \param y_obs Response variable for observed data
 		* \param num_data_pred Number of data points for which predictions are made
-		* \param[out] out_predict Predictive mean at prediction points followed by the predictive covariance matrix in column-major format (if predict_cov_mat==true) or the predictive variances (if predict_var==true)
+		* \param[out] out_predict Predictive means at prediction points of the K blocks (one block after the other) followed by
+		*				the predictive covariance matrix of the first block in column-major format (if predict_cov_mat==true) or the predictive
+		*				variances of the K blocks (if predict_var==true), followed by the posterior samples of the first block (if sample_posterior==true)
+		*				or the prior samples (if sample_prior==true), see above for the lengths
 		* \param predict_cov_mat If true, the predictive/conditional covariance matrix is calculated (default=false) (predict_var and predict_cov_mat cannot be both true
 		* \param predict_var If true, the predictive/conditional variances are calculated (default=false) (predict_var and predict_cov_mat cannot be both true)
 		* \param predict_response If true, the response variable (label) is predicted, otherwise the latent random effects
@@ -480,6 +509,28 @@ namespace GPBoost {
 			bool suppress_calc_cov_factor);
 
 		/*!
+		* \brief Fatal error if a prediction simulates too many vectors for the predictive (co-)variances and the posterior
+		*		samples. 'Predict()' does the same check, and this function allows doing it before the memory for out_predict
+		*		is allocated
+		* \param num_data_pred Number of data points for which predictions are made
+		* \param predict_cov_mat If true, the predictive/conditional covariance matrix is calculated
+		* \param predict_var If true, the predictive/conditional variances are calculated
+		* \param predict_response If true, the response variable (label) is predicted, otherwise the latent random effects
+		* \param sample_posterior If true, posterior samples are generated
+		* \param num_post_samples Number of posterior samples
+		* \param cluster_ids_data_pred IDs / labels indicating independent realizations of Gaussian processes (same values = same process realization) for which predictions are to be made
+		* \param use_saved_data If true, the previously set prediction data is used, and num_data_pred and cluster_ids_data_pred are ignored
+		*/
+		void CheckNumSimulatedVectorsPred(data_size_t num_data_pred,
+			bool predict_cov_mat,
+			bool predict_var,
+			bool predict_response,
+			bool sample_posterior,
+			int num_post_samples,
+			const data_size_t* cluster_ids_data_pred,
+			bool use_saved_data) const;
+
+		/*!
 		* \brief Predict ("estimate") training data random effects
 		* \param cov_pars_pred Covariance parameters of components
 		* \param y_obs Response variable for observed data
@@ -493,7 +544,59 @@ namespace GPBoost {
 			const double* fixed_effects,
 			bool calc_var);
 
+		/*!
+		* \brief Replace the data on which predictions are conditioned without changing any parameter: the covariance parameters,
+		*		the linear regression coefficients, and the auxiliary parameters keep their current values. The random effects are
+		*		set up for the new data as by the constructor (e.g., the neighbors of a Vecchia approximation and the inducing points
+		*		are determined anew), and the settings of the optimizer and of the predictions are applied again. All data is replaced,
+		*		i.e., previous observations that should still be conditioned on have to be given again
+		* \param num_data Number of data points
+		* \param cluster_ids_data IDs / labels indicating independent realizations of random effects / Gaussian processes (same values = same process realization)
+		* \param re_group_data Labels of group levels for the grouped random effects in column-major format (i.e. first the levels for the first effect, then for the second, etc.). Every group label needs to end with the null character '\0'
+		* \param re_group_rand_coef_data Covariate data for grouped random coefficients
+		* \param gp_coords_data Coordinates (features) for Gaussian process
+		* \param gp_rand_coef_data Covariate data for Gaussian process random coefficients
+		* \param weights Sample weights (nullptr if and only if the model has no weights)
+		* \param num_additional_likelihood_data Number of columns of 'additional_likelihood_data' (0 = none), the same as for the constructor
+		* \param additional_likelihood_data Additional likelihood data (column-major, num_data x num_additional_likelihood_data)
+		* \param y_data Response variable data
+		* \param covariate_data Covariate data of the linear predictor (column-major, nullptr if and only if the model has no linear predictor)
+		* \param fixed_effects Offset of length num_data times the number of fixed effects sets (can be nullptr). It is required if the
+		*		parameters have been estimated with an offset, except in the GPBoost algorithm, where the fixed effects of the tree ensemble
+		*		are given when predicting
+		*/
+		void SetConditioningData(data_size_t num_data,
+			const data_size_t* cluster_ids_data,
+			const char* re_group_data,
+			const double* re_group_rand_coef_data,
+			const double* gp_coords_data,
+			const double* gp_rand_coef_data,
+			const double* weights,
+			int num_additional_likelihood_data,
+			const double* additional_likelihood_data,
+			const double* y_data,
+			const double* covariate_data,
+			const double* fixed_effects);
+
+		/*!
+		* \brief Fatal error if the data has been replaced with 'SetConditioningData()' since the parameters have been estimated
+		*		or since the model has become part of a GPBoost model: the training and the evaluation of a GPBoost model require the
+		*		training data
+		*/
+		void CheckConditioningDataHasNotBeenSet() const;
+
+		/*!
+		* \brief Mark the data as replaced with 'SetConditioningData()' (used when a model saved after such a replacement is loaded)
+		*/
+		void SetConditioningDataHasBeenSet();
+
 		int GetNumIt() const;
+
+		/*!
+		* \brief Maximal number of iterations of the estimation. With 0, the estimation sets the parameters to their initial
+		*		values without factorizing the covariance matrix or calculating the mode
+		*/
+		int MaxIter() const;
 
 		/*!
 		* \brief Convergence status of the last parameter estimation
@@ -537,7 +640,9 @@ namespace GPBoost {
 		/*!
 		* \brief Initial covariance parameters for likelihood = 'gaussian_heteroscedastic_fixed_and_random' from a homoscedastic
 		*		Gaussian process model with the same Gaussian process: the GP of the mean gets its parameters, the GP of the
-		*		log-error variance its ranges and small marginal variances. The estimates of this model are also kept for
+		*		log-error variance its ranges and small marginal variances of 'INIT_VAR_LOG_ERROR_VAR_GP_' (with larger variances,
+		*		the mode finding of the Laplace approximation can fail to converge at the initial values on large data sets). The
+		*		estimates of this model are also kept for
 		*		'InitCoefFromHomoscedasticModel()'. Otherwise, the default initial values explain all variation by the error
 		*		variance, and the optimization can end at a local optimum at which the GP of the log-error variance explains
 		*		part of the variation of the mean
@@ -562,7 +667,10 @@ namespace GPBoost {
 		/*!
 		* \brief Initial linear regression coefficients for likelihood = 'gaussian_heteroscedastic_fixed_and_random' from the
 		*		homoscedastic model of 'InitCovParsFromHomoscedasticModel()': its coefficients for the mean and the logarithm
-		*		of its error variance for the intercept of the log-error variance
+		*		of its error variance for the intercept of the log-error variance. This error variance is at least
+		*		'MIN_SHARE_INIT_ERROR_VAR_' times the total variance of the homoscedastic model: if it is almost zero, the
+		*		homoscedastic model interpolates the data, the residuals carry no information on the log-error variance, and
+		*		the Laplace approximation is badly conditioned
 		* \param covariate_data Covariate data (column-major)
 		* \param num_covariates Number of covariates
 		* \param fixed_effects Additional fixed effects that are added to the linear predictor (= offset), can be nullptr
@@ -618,21 +726,188 @@ namespace GPBoost {
 		void GetInitAuxPars(double* aux_pars) const;
 
 		/*!
+		* \brief Set the additional likelihood parameters
+		* \param aux_pars Additional likelihood parameters on the original scale (in contrast to 'SetAuxPars')
+		*/
+		void SetAuxParsOriginalScale(const double* aux_pars);
+
+		/*!
+		* \brief Restore the auxiliary parameters that were current before they were changed by a likelihood evaluation with
+		*		given auxiliary parameters, see 'EvalNegLogLikelihood()'. This is done at the beginning of an estimation, so that it
+		*		starts from the same values as without the evaluation: the given initial values, the estimates of a previous
+		*		estimation, or the defaults (which are then still replaced by initial values found from the data)
+		*/
+		void RestoreAuxParsBeforeEvaluation();
+
+		/*! \brief Current auxiliary parameters on the scale of 'SetAuxPars()' */
+		const double* GetAuxParsInternalScale();
+
+		/*!
+		* \brief Current covariance parameters followed by the auxiliary parameters, both on their internal scales, so that
+		*		they can be restored later with 'SetCovAuxPars()' (empty if the covariance parameters have not been initialized)
+		*/
+		std::vector<double> GetCovAuxPars();
+
+		/*!
+		* \brief Set the covariance and the auxiliary parameters to values obtained from 'GetCovAuxPars()'. The covariance
+		*		matrix is factorized anew for the next prediction
+		* \param pars Covariance parameters followed by the auxiliary parameters (nothing is done if this is empty)
+		*/
+		void SetCovAuxPars(const std::vector<double>& pars);
+
+		/*!
+		* \brief True if the factorization (or the mode) and the response variable of the model are those that 'CalcGradient()'
+		*		calculated in the GPBoost algorithm for the current parameters, i.e., if they have not been changed since then (e.g.,
+		*		by a prediction, a likelihood evaluation, or new parameters)
+		*/
+		bool BoostingStateIsCurrent() const;
+
+		/*!
 		* \brief Calculate test negative log-likelihood using adaptive GH quadrature
 		* \param y_test Test response variable
-		* \param pred_mean Predictive mean of latent random effects
-		* \param pred_var Predictive variances of latent random effects
+		* \param pred_mean Predictive means of the location parameter blocks (num_data x number of sets of fixed effects, column-major)
+		* \param pred_var Predictive variances of the location parameter blocks (num_data x number of sets of fixed effects, column-major)
 		* \param num_data Number of data points
-		* \param extra_location_par Values of the additional fixed-effects-only location parameter blocks at the test points
-		*		(num_data x (number of sets of fixed effects - 1), column-major; nullptr if there are none)
 		*/
 		double TestNegLogLikelihoodAdaptiveGHQuadrature(const label_t* y_test,
 			const double* pred_mean,
 			const double* pred_var,
-			const data_size_t num_data,
-			const double* extra_location_par = nullptr);
+			const data_size_t num_data);
 
 	private:
+
+		/*!
+		* \brief Number of threads for the operations of this model: the number that has been specified for this model,
+		*		and otherwise the one of the tree-boosting in which it is used, see 'SetNumThreadsBoosting()'
+		* \return Number of threads, or a non-positive number for the default number of threads
+		*/
+		int NumParallelThreadsOfOperations() const {
+			if (num_parallel_threads_ > 0) {
+				return num_parallel_threads_;
+			}
+			return num_threads_boosting_;
+		}
+
+		/*! \brief True if the covariance matrix has been factorized for the covariance parameters 'cov_pars' (on the transformed scale) */
+		bool CovMatrixIsFactorizedFor(const vec_t& cov_pars) const {
+			return covariance_matrix_has_been_factorized_ && cov_pars == cov_pars_factorized_;
+		}
+
+		/*!
+		* \brief Replace 're_model' by a model with the same arguments of the constructor and other data, see 'SetConditioningData()'
+		*/
+		template <typename T_mat, typename T_chol>
+		void ReplaceDataREModelTemplate(std::unique_ptr<REModelTemplate<T_mat, T_chol>>& re_model,
+			data_size_t num_data,
+			const data_size_t* cluster_ids_data,
+			const char* re_group_data,
+			const double* re_group_rand_coef_data,
+			const double* gp_coords_data,
+			const double* gp_rand_coef_data,
+			const double* weights,
+			const double* additional_likelihood_data,
+			const double* y_data,
+			const double* covariate_data,
+			const double* fixed_effects);
+
+		/*! \brief Fatal error if the data has been replaced with 'SetConditioningData()' since the parameters have been estimated */
+		void CheckStandardErrorsCanBeCalculated() const;
+
+		/*! \brief Copy of a string argument that can be nullptr */
+		struct NullableString {
+			bool is_null = true;
+			string_t value;
+			void Set(const char* str) {
+				is_null = str == nullptr;
+				value = is_null ? "" : str;
+			}
+			const char* Get() const {
+				return is_null ? nullptr : value.c_str();
+			}
+		};
+
+		/*! \brief Arguments of the constructor that do not depend on the data (except those that are kept in other members), used by 'SetConditioningData()' */
+		struct ConstructorArgs {
+			data_size_t num_re_group = 0;
+			std::vector<data_size_t> ind_effect_group_rand_coef;
+			data_size_t num_re_group_rand_coef = 0;
+			std::vector<int> drop_intercept_group_rand_effect;
+			data_size_t num_gp = 0;
+			int dim_gp_coords = 0;
+			data_size_t num_gp_rand_coef = 0;
+			NullableString cov_fct;
+			double cov_fct_shape = 0.;
+			int cov_fct_order = 1;
+			NullableString gp_approx;
+			double cov_fct_taper_range = 1.;
+			double cov_fct_taper_shape = 1.;
+			int num_neighbors = -1;
+			NullableString vecchia_ordering;
+			int num_ind_points = -1;
+			double cover_tree_radius = 1.;
+			NullableString ind_points_selection;
+			NullableString matrix_inversion_method;
+		};
+		ConstructorArgs constructor_args_;
+
+		/*!
+		* \brief Arguments of 'SetOptimConfig()' that are passed to 'REModelTemplate::SetOptimConfig()': for every argument, the value of the
+		*		last call in which it has been given. They are applied to the model for new data in 'SetConditioningData()'
+		*/
+		struct OptimConfigArgs {
+			double lr = -999.;
+			double acc_rate_cov = -999.;
+			int max_iter = -999;
+			double delta_rel_conv = -999.;
+			bool use_nesterov_acc = false;
+			int nesterov_schedule_version = -999;
+			NullableString optimizer;
+			int momentum_offset = -999;
+			NullableString convergence_criterion;
+			double lr_coef = -999.;
+			double acc_rate_coef = -999.;
+			NullableString optimizer_coef;
+			int cg_max_num_it = -999;
+			int cg_max_num_it_tridiag = -999;
+			double cg_delta_conv = -999.;
+			int num_rand_vec_trace = -999;
+			bool reuse_rand_vec_trace = false;
+			NullableString cg_preconditioner_type;
+			int seed_rand_vec_trace = 0;
+			int piv_chol_rank = -999;
+			bool estimate_aux_pars = false;
+			int m_lbfgs = -999;
+			double delta_conv_mode_finding = -999.;
+			int max_num_restarts_lbfgs = -999;
+			bool cold_restart_lbfgs = false;
+			NullableString cg_convergence_criterion;
+			double cg_rel_tol = -999.;
+			double cg_abs_tol = -999.;
+			NullableString cg_multi_rhs_convergence;
+			bool reset_modes_line_search_lbfgs = false;
+		};
+		OptimConfigArgs optim_config_args_;
+		bool optim_config_has_been_set_ = false;
+
+		/*!
+		* \brief Settings for predictions of all calls of 'SetPredictionData()' (for every argument, the value of the last call in which
+		*		it has been given). They are applied to the model for new data in 'SetConditioningData()'
+		*/
+		struct PredictionSettingsArgs {
+			NullableString vecchia_pred_type;
+			int num_neighbors_pred = -1;
+			double cg_delta_conv_pred = -1.;
+			int nsim_var_pred = -1;
+			int rank_pred_approx_matrix_lanczos = -1;
+			NullableString cg_convergence_criterion_pred;
+			double cg_rel_tol_pred = -1.;
+			double cg_abs_tol_pred = -1.;
+		};
+		PredictionSettingsArgs prediction_settings_args_;
+		bool prediction_settings_have_been_set_ = false;
+
+		/*! \brief True if the data has been replaced with 'SetConditioningData()', see 'CheckConditioningDataHasNotBeenSet()' */
+		bool conditioning_data_has_been_set_ = false;
 
 		string_t matrix_format_ = "den_mat_t";//den_mat_t, sp_mat_t, sp_mat_rm_t
 		std::unique_ptr<REModelTemplate<sp_mat_t, chol_cholmod_sp_mat_t>> re_model_sp_;
@@ -645,6 +920,8 @@ namespace GPBoost {
 		double likelihood_additional_param_ = -1.;
 		int seed_ = 0;
 		int num_parallel_threads_ = -1;
+		/*! \brief Parameter 'num_threads' of the tree-boosting in which this model is used, see 'SetNumThreadsBoosting()' */
+		int num_threads_boosting_ = -1;
 		bool GPU_use_ = false;
 		bool has_weights_ = false;
 		std::vector<double> weights_;
@@ -659,9 +936,10 @@ namespace GPBoost {
 		vec_t cov_pars_; //Covariance parameters on the transformed scale (except not log-transformed)
 		vec_t init_cov_pars_; //Initial values for covariance parameters on the transformed scale (except not log-transformed)
 		bool cov_pars_initialized_ = false; //This is true if InitializeCovParsIfNotDefined() has been called
-		bool covariance_matrix_has_been_factorized_ = false; //If true, the covariance matrix Psi has been factorized for the cov_pars_ (either through OptimCovPar/OptimLinRegrCoefCovPar or EvalNegLogLikelihood) and will not be factorized anew when making predictions in Predict
+		bool covariance_matrix_has_been_factorized_ = false; //If true, the covariance matrix Psi has been factorized for the parameters 'cov_pars_factorized_' (by OptimCovPar/OptimLinRegrCoefCovPar or by a prediction), and predictions with these parameters do not factorize it anew (Gaussian likelihood only)
+		vec_t cov_pars_factorized_; //Covariance parameters on the transformed scale for which the covariance matrix has been factorized, see 'covariance_matrix_has_been_factorized_'
 		bool init_cov_pars_provided_ = false;
-		bool cov_pars_have_been_provided_for_prediction_ = false; //This is true if Predict() has been called once with cov_pars_pred != nullptr (saved in order to determine whether covariance matrix needs to be factorized again or not)
+		bool boosting_state_is_current_ = false; //See 'BoostingStateIsCurrent()'
 		vec_t std_dev_cov_pars_;
 		bool std_dev_cov_pars_calculated_ = false;
 		int num_cov_pars_;
@@ -679,6 +957,12 @@ namespace GPBoost {
 		// Variables for additional parameters for non-Gaussian likelihoods
 		vec_t init_aux_pars_; // Additional parameters for non-Gaussian likelihoods
 		bool init_aux_pars_given_ = false;
+		/*! \brief True if the auxiliary parameters have been changed by a likelihood evaluation, see 'RestoreAuxParsBeforeEvaluation()' */
+		bool aux_pars_changed_by_evaluation_ = false;
+		/*! \brief Auxiliary parameters (on the scale of 'SetAuxPars()') before they were changed by a likelihood evaluation */
+		vec_t aux_pars_before_evaluation_;
+		/*! \brief Whether the auxiliary parameters counted as set before they were changed by a likelihood evaluation */
+		bool aux_pars_have_been_set_before_evaluation_ = false;
 		vec_t std_dev_aux_pars_;
 		bool std_dev_aux_pars_calculated_ = false;
 		bool init_coef_aux_pars_from_iid_model_ = false;
@@ -710,11 +994,15 @@ namespace GPBoost {
 		int intercept_col_homoscedastic_model_ = -1;
 		/*! \brief Error variance of the homoscedastic model (<= 0 if it has not been fitted) */
 		double error_var_homoscedastic_model_ = -1.;
+		/*! \brief Error variance plus the marginal variances of the homoscedastic model (<= 0 if it has not been fitted) */
+		double total_var_homoscedastic_model_ = -1.;
 		/*! \brief True if the initial covariance parameters of the GPBoost algorithm are obtained from the homoscedastic model in
 		*		'FindInitialValueBoosting()', where the offset (initial score) is known, and not in 'InitializeCovParsIfNotDefined()' */
 		bool homoscedastic_model_deferred_to_boosting_ = false;
 		/*! \brief Initial variance of the GP of the log-error variance when the initial values are obtained from the homoscedastic model */
 		const double INIT_VAR_LOG_ERROR_VAR_GP_ = 0.01;
+		/*! \brief Lower bound for the initial error variance from the homoscedastic model, relative to its total variance */
+		const double MIN_SHARE_INIT_ERROR_VAR_ = 0.01;
 	};
 
 }  // namespace GPBoost

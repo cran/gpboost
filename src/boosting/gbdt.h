@@ -158,6 +158,18 @@ class GBDT : public GBDTBase {
   int GetCurrentIteration() const override { return static_cast<int>(models_.size()) / num_tree_per_iteration_; }
 
   /*!
+  * \brief Set the covariance and auxiliary parameters of the GP model to their values after a boosting iteration
+  * \param num_iteration Number of iterations of the model whose parameters are set
+  * \return True if the parameters have been set
+  */
+  bool SetGPModelParsOfIteration(int num_iteration) override;
+
+  /*!
+  * \brief Number of iterations of the model whose covariance and auxiliary parameters are currently set in the GP model (-1 if not available)
+  */
+  int GetGPModelParsIteration() const override;
+
+  /*!
   * \brief Can use early stopping for prediction or not
   * \return True if cannot use early stopping for prediction
   */
@@ -450,6 +462,30 @@ class GBDT : public GBDTBase {
   virtual void Boosting();
 
   /*!
+  * \brief True if the parameters of the GP model of the current iteration are available and the GP model differs from it: either
+  *        the parameters of another iteration are set (e.g., after early stopping), or the GP model has been calculated for other
+  *        values since the last iteration (e.g., for a prediction)
+  */
+  bool GPModelDiffersFromCurrentIteration() const;
+
+  /*!
+  * \brief True if the covariance and auxiliary parameters of the GP model of the model with num_iteration iterations are available
+  */
+  bool HasGPModelParsOfIteration(int num_iteration) const;
+
+  /*!
+  * \brief Keep the current covariance and auxiliary parameters of the GP model as those of the current iteration
+  */
+  void SaveGPModelParsOfCurrentIteration();
+
+  /*!
+  * \brief Set the covariance and auxiliary parameters of the GP model to those of the current iteration and calculate the GP model
+  *        for the current training score anew (mode or factorization and gradient), without estimating its parameters
+  * \param[out] gradients Gradients with respect to the training score (length num_data_ * num_tree_per_iteration_)
+  */
+  void SetGPModelToCurrentIteration(score_t* gradients) const;
+
+  /*!
   * \brief updating score after tree was trained
   * \param tree Trained tree of this iteration
   * \param cur_tree_id Current tree for multiclass training
@@ -507,8 +543,8 @@ class GBDT : public GBDTBase {
   bool calculate_residual_variance_ = false;
   /*! \brief Variance of residuals, used for 'gausssian_log_likelihood' metric */
   double residual_variance_;
-  /*! \brief Optimal learning rate / step length for boosting updates (used only if config_->line_search_step_length == true) */
-  double optimal_lr_ = 1.;
+  /*! \brief Optimal learning rates / step lengths of the boosting updates of the trees of an iteration, one per tree (used only if config_->line_search_step_length == true) */
+  std::vector<double> optimal_lr_;
 
 #ifdef USE_CUDA
   /*! \brief First order derivative of training data */
@@ -571,6 +607,12 @@ class GBDT : public GBDTBase {
   int momentum_offset_ = 0;
   /*! \brief If true, a Newton update step is done for the tree leaves after the gradient step (only releveant for GPBoost algorithm, i.e. if objective_function_->HasGPModel()==true) */
   bool leaves_newton_update_ = false;
+  /*! \brief Covariance and auxiliary parameters of the GP model (see 'REModel::GetCovAuxPars()') after every boosting iteration of the
+  *     current training; entry i belongs to the model with i + 1 iterations and is empty for the iterations of an initial model
+  *     (only used if objective_function_->HasGPModel()==true) */
+  std::vector<std::vector<double>> gp_model_pars_of_iteration_;
+  /*! \brief Number of iterations of the model whose parameters are currently set in the GP model (see 'gp_model_pars_of_iteration_') */
+  int gp_model_pars_iteration_ = 0;
 };
 
 }  // namespace LightGBM

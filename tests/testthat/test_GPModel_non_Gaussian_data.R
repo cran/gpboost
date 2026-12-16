@@ -22,11 +22,6 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
   # a few 1e-6 occur under valgrind in particular, which does not reproduce floating point arithmetic
   # bit-wise (it rounds the 80 bit intermediate results of x87 to 64 bit and its libm differs)
   relax_tolerance_strict <- function(tol) if (USE_STRICT_TOLERANCES) tol else 100 * tol
-  # Covariance functions with a general (non-fixed) smoothness need 'std::cyl_bessel_k', which is a C++17
-  # feature that is not provided by every standard library (in particular not by libc++, which is used by
-  # clang on macOS and in the clang sanitizer containers of R-hub / CRAN)
-  SKIP_BESSEL_COV_TESTS <- !gpboost:::has_std_cyl_bessel_k() &&
-    Sys.getenv("GPBOOST_RUN_BESSEL_COV_TESTS") != "true"
 
   DEFAULT_OPTIM_PARAMS <- list(optimizer_cov = "gradient_descent", optimizer_coef = "gradient_descent",
                                use_nesterov_acc = TRUE, lr_cov=0.1, lr_coef = 0.1, maxit = 1000,
@@ -465,19 +460,17 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_lt(sum(abs(as.vector(pred$cov)-expected_cov)),TOLERANCE_STRICT)
 
     # Matern with shape estimated
-    if (!SKIP_BESSEL_COV_TESTS) {
-      params = OPTIM_PARAMS_BFGS
-      params$init_cov_pars <- c(1,mean(dist(coords))/3,1.5)
-      params$maxit=10
-      capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern_estimate_shape", matrix_inversion_method = "cholesky",
-                                             cov_fct_shape = 1.5, y = y, params = params, likelihood = "bernoulli_probit") , file='NUL')
-      cov_pars_other <- c(0.6289098, 0.1786315, 70.6673764)
-      num_it_other <- 10
-      nll_opt_other <- 63.07716
-      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_other)),TOLERANCE_MEDIUM)
-      expect_equal(gp_model$get_num_optim_iter(), num_it_other)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_other), TOLERANCE_MEDIUM)
-    }
+    params = OPTIM_PARAMS_BFGS
+    params$init_cov_pars <- c(1,mean(dist(coords))/3,1.5)
+    params$maxit=10
+    capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "matern_estimate_shape", matrix_inversion_method = "cholesky",
+                                           cov_fct_shape = 1.5, y = y, params = params, likelihood = "bernoulli_probit") , file='NUL')
+    cov_pars_other <- c(0.6289097, 0.1786315, 70.6650081)
+    num_it_other <- 10
+    nll_opt_other <- 63.07716
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_other)),TOLERANCE_MEDIUM)
+    expect_equal(gp_model$get_num_optim_iter(), num_it_other)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_other), TOLERANCE_MEDIUM)
 
     ###########################
     ## Use of weights
@@ -1274,6 +1267,129 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     coef <- c(0.2041076447, 0.5402831971, 1.4663366438, 0.3028191307)
     expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef)),TOLERANCE_MEDIUM)
 
+  })
+
+  test_that("Constant covariates other than the intercept with the lbfgs optimizers ", {
+
+    # The lbfgs optimizers standardize the covariates of non-Gaussian likelihoods. A constant column other than
+    #   the intercept, e.g. a dummy variable that is zero on a training set, had a standard deviation of zero,
+    #   and the initial negative log-likelihood was NaN. A column of zeros keeps a zero coefficient, also before
+    #   the intercept column, and for a column that is collinear with the intercept, only the combined
+    #   intercept is identified
+    probs <- pnorm(L %*% b_1 + X%*%beta)
+    y <- as.numeric(sim_rand_unif(n=n, init_c=0.199) < probs)
+    params <- OPTIM_PARAMS_BFGS
+    params$init_cov_pars <- c(1,mean(dist(coords))/3)
+    fit_X <- function(X_loc) {
+      capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "exponential", likelihood = "bernoulli_probit",
+                                             y = y, X = X_loc, params = params), file='NUL')
+      gp_model
+    }
+    gp_model <- fit_X(X)
+    nll <- gp_model$get_current_neg_log_likelihood()
+    coefs <- as.vector(gp_model$get_coef(std_err = FALSE))
+    for (X_zero in list(cbind(X, 0), cbind(0, X))) {
+      gp_model_zero <- fit_X(X_zero)
+      coefs_zero <- as.vector(gp_model_zero$get_coef(std_err = FALSE))
+      is_zero_col <- colSums(X_zero != 0) == 0
+      expect_lt(abs(gp_model_zero$get_current_neg_log_likelihood() - nll), TOLERANCE_MEDIUM)
+      expect_lt(max(abs(coefs_zero[!is_zero_col] - coefs)), TOLERANCE_MEDIUM)
+      expect_equal(coefs_zero[is_zero_col], 0)
+    }
+    gp_model_coll <- fit_X(cbind(X, 2))
+    coefs_coll <- as.vector(gp_model_coll$get_coef(std_err = FALSE))
+    expect_lt(abs(gp_model_coll$get_current_neg_log_likelihood() - nll), TOLERANCE_MEDIUM)
+    expect_lt(abs(coefs_coll[1] + 2 * coefs_coll[3] - coefs[1]), TOLERANCE_LOOSE)
+    expect_lt(abs(coefs_coll[2] - coefs[2]), TOLERANCE_LOOSE)
+    # the same for the likelihood with two linear predictors
+    x_het <- sin((1:n)^2 * 3 / n)
+    y_het <- X %*% beta + exp(0.25 * x_het) * qnorm(sim_rand_unif(n=n, init_c=0.3712))
+    for (X_het in list(cbind(1, x_het), cbind(1, x_het, 0))) {
+      capture.output( gp_model_het <- fitGPModel(gp_coords = coords, cov_function = "exponential",
+                                                 likelihood = "gaussian_heteroscedastic_fixed_and_random",
+                                                 gp_approx = "vecchia", num_neighbors = 10, vecchia_ordering = "none",
+                                                 y = y_het, X = X_het), file='NUL')
+      expect_true(is.finite(gp_model_het$get_current_neg_log_likelihood()))
+      if (ncol(X_het) == 2) {
+        nll_het <- gp_model_het$get_current_neg_log_likelihood()
+      } else {
+        expect_lt(abs(gp_model_het$get_current_neg_log_likelihood() - nll_het), TOLERANCE_LOOSE)
+      }
+    }
+  })
+
+  test_that("Step length cap of the coefficients of the lbfgs optimizers for a response with a large mean or with a variance of one ", {
+
+    # The lbfgs optimizers limit the step length of the coefficients with the mean and the variance of the response. The
+    #   variance was calculated as E[y^2] - E[y]^2, which cancels for a response with a large mean and a small spread: it
+    #   was zero for the response below, and with the initial slope of zero, the step length was limited to zero ("'step'
+    #   must be positive"). A response variance of one had the same effect for likelihoods with a log link, for which the
+    #   constant is |log(variance)| = 0
+    X_cap <- cbind(1, rep(0:1, each = 20))
+    y_cap <- 1e8 + rep(c(-1.25, -0.75, 0.75, 1.25), 10)# mean 1e8 and variance 1.0625 for both values of the covariate
+    capture.output(gp_model_cap <- fitGPModel(likelihood = "gaussian_heteroscedastic", y = y_cap, X = X_cap,
+                                              params = OPTIM_PARAMS_BFGS), file = "NUL")
+    expect_lt(sum(abs(as.vector(gp_model_cap$get_coef(std_err = FALSE)) - c(1e8, 0, log(1.0625), 0))), TOLERANCE_MEDIUM)
+    capture.output(gp_model_cap_re <- fitGPModel(group_data = rep(1:10, 4), likelihood = "gaussian_heteroscedastic",
+                                                 y = y_cap, X = X_cap, params = OPTIM_PARAMS_BFGS), file = "NUL")
+    expect_true(is.finite(gp_model_cap_re$get_current_neg_log_likelihood()))
+    y_cap_pois <- rep(c(0, 2), 20)# mean one and variance one
+    capture.output(gp_model_cap_pois <- fitGPModel(group_data = rep(1:10, 4), likelihood = "poisson", y = y_cap_pois,
+                                                   X = X_cap, params = OPTIM_PARAMS_BFGS), file = "NUL")
+    expect_true(is.finite(gp_model_cap_pois$get_current_neg_log_likelihood()))
+  })
+
+  test_that("Standardization of the covariates by the lbfgs optimizers does not change the model ", {
+
+    # The standardization is a reparametrization only if the coefficients are transformed consistently. The
+    #   correction of the intercept for the means of the other columns ignored a value of the intercept column other
+    #   than 1, the columns were centered also without an intercept, and a column with small values or with a small
+    #   variation relative to a large common offset (e.g., time stamps) was treated as constant and not scaled. The
+    #   fitted linear predictor and the negative log-likelihood at the returned coefficients thus differed from those
+    #   of the same model with other units or another coding of the intercept
+    probs <- pnorm(L %*% b_1 + X%*%beta)
+    y <- as.numeric(sim_rand_unif(n=n, init_c=0.199) < probs)
+    params <- OPTIM_PARAMS_BFGS
+    params$init_cov_pars <- c(1,mean(dist(coords))/3)
+    fit_X <- function(X_loc) {
+      capture.output( gp_model <- fitGPModel(gp_coords = coords, cov_function = "exponential", likelihood = "bernoulli_probit",
+                                             y = y, X = X_loc, params = params), file='NUL')
+      gp_model
+    }
+    nll_at_coef <- function(gp_model, X_loc) {
+      gp_model$neg_log_likelihood(cov_pars = as.vector(gp_model$get_cov_pars()), y = y,
+                                  fixed_effects = as.vector(X_loc %*% as.vector(gp_model$get_coef())))
+    }
+    gp_model <- fit_X(X)
+    nll <- gp_model$get_current_neg_log_likelihood()
+    lin_pred <- as.vector(X %*% as.vector(gp_model$get_coef()))
+    x <- X[, 2]
+    for (X_loc in list(cbind(2, x), cbind(2, 1, x), cbind(1, 1e-11 * x), cbind(1e-11 * x, 1), cbind(1, 1.7e9 + 0.05 * x))) {
+      gp_model_loc <- fit_X(X_loc)
+      expect_lt(abs(gp_model_loc$get_current_neg_log_likelihood() - nll), TOLERANCE_MEDIUM)
+      expect_lt(abs(nll_at_coef(gp_model_loc, X_loc) - nll), TOLERANCE_MEDIUM)
+      expect_lt(max(abs(as.vector(X_loc %*% as.vector(gp_model_loc$get_coef())) - lin_pred)), TOLERANCE_LOOSE)
+    }
+    X_no_intercept <- matrix(x + 2, ncol = 1)
+    gp_model_no_intercept <- fit_X(X_no_intercept)
+    expect_lt(abs(nll_at_coef(gp_model_no_intercept, X_no_intercept) - gp_model_no_intercept$get_current_neg_log_likelihood()), TOLERANCE_MEDIUM)
+  })
+
+  test_that("Standard deviations of the coefficients of a loaded model ", {
+
+    # A model is loaded with an estimation with maxit = 0. Its coefficients stayed on the scale of the standardized
+    #   covariates while the covariates were restored, and the standard deviations of the coefficients changed
+    x_load <- 2 + 2 * sim_rand_unif(n = n, init_c = 0.731)
+    y_load <- qpois(sim_rand_unif(n = n, init_c = 0.523), lambda = as.vector(exp(-0.5 + 0.5 * x_load + 0.3 * Z1 %*% b_gr_1)))
+    X_load <- cbind(1, x_load)
+    capture.output( gp_model <- fitGPModel(group_data = group, likelihood = "poisson", y = y_load, X = X_load), file='NUL')
+    filename <- tempfile(fileext = ".json")
+    saveGPModel(gp_model, filename = filename)
+    gp_model_loaded <- loadGPModel(filename)
+    unlink(filename)
+    coef <- gp_model$get_coef(std_err = TRUE)
+    coef_loaded <- gp_model_loaded$get_coef(std_err = TRUE)
+    expect_lt(max(abs(as.vector(coef_loaded) / as.vector(coef) - 1)), TOLERANCE_MEDIUM)
   })
 
   test_that("Binary classification with Gaussian process model and logit link function", {

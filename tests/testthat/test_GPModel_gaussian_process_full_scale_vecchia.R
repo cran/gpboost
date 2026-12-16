@@ -11,11 +11,6 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
   # does not reproduce floating point arithmetic bit-wise. The tight tolerances therefore only hold on the
   # reference platform on which the expected values were calculated. 'relax_tolerance*()' of
   # helper-tolerances.R relaxes them elsewhere and reports once per test run which of the two is in force.
-  # Covariance functions with a general (non-fixed) smoothness need 'std::cyl_bessel_k', which is a C++17
-  # feature that is not provided by every standard library (in particular not by libc++, which is used by
-  # clang on macOS and in the clang sanitizer containers of R-hub / CRAN)
-  SKIP_BESSEL_COV_TESTS <- !gpboost:::has_std_cyl_bessel_k() &&
-    Sys.getenv("GPBOOST_RUN_BESSEL_COV_TESTS") != "true"
   
   DEFAULT_OPTIM_PARAMS <- list(optimizer_cov = "gradient_descent",
                                lr_cov = 0.1, use_nesterov_acc = TRUE,
@@ -221,5 +216,124 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
       }
     }# end loop over i (vec_kNN_search)
   })
-  
+
+  test_that("VIF predictive covariance matrix for a large marginal variance ", {
+
+    # The predictive covariance was calculated as a sum of terms of the order of the marginal variance that cancel. For
+    #   a large marginal variance, the covariance matrix of the response variable had negative eigenvalues and
+    #   diagonal entries smaller than the error variance, which are impossible
+    n_v <- 60
+    coords_v <- matrix(sim_rand_unif(n = 2 * n_v, init_c = 0.4321), ncol = 2)
+    y_v <- qnorm(sim_rand_unif(n = n_v, init_c = 0.2468))
+    coords_pred_v <- matrix(sim_rand_unif(n = 2 * 20, init_c = 0.1357), ncol = 2)
+    for (pred_type in c("order_obs_first_cond_obs_only", "order_obs_first_cond_all")) {
+      gp_model <- GPModel(gp_coords = coords_v, cov_function = "matern", cov_fct_shape = 1.5, gp_approx = "full_scale_vecchia",
+                          num_ind_points = 5, num_neighbors = 6, vecchia_ordering = "none")
+      gp_model$set_prediction_data(vecchia_pred_type = pred_type, num_neighbors_pred = 6)
+      pred <- predict(gp_model, y = y_v, gp_coords_pred = coords_pred_v, cov_pars = c(1, 1e8, 100),
+                      predict_cov_mat = TRUE, predict_response = TRUE)
+      expect_gt(min(eigen(pred$cov, symmetric = TRUE, only.values = TRUE)$values), 0)
+      expect_gt(min(diag(pred$cov)), 1 - 1e-6)# at least the error variance
+      pred_var <- predict(gp_model, y = y_v, gp_coords_pred = coords_pred_v, cov_pars = c(1, 1e8, 100),
+                          predict_var = TRUE, predict_response = TRUE)
+      expect_lt(max(abs(pred_var$var - diag(pred$cov))), TOLERANCE_STRICT * max(diag(pred$cov)))
+    }
+  })
+
+  test_that("VIF with residual-correlation-based neighbors, a point of zero variance, and duplicate coordinates ", {
+    # The residual variance of the 'hurst' covariance is zero at the origin, and rounding errors can make the absolute
+    # residual correlations of duplicate coordinates larger than one
+    y <- eps + xi
+    coords_h <- coords
+    coords_h[60, ] <- 0
+    capture.output( gp_model <- GPModel(gp_coords = coords_h, cov_function = "hurst", gp_approx = "full_scale_vecchia_correlation_based",
+                                        num_ind_points = 10, num_neighbors = 5, vecchia_ordering = "none"), file='NUL')
+    expect_true(is.finite(gp_model$neg_log_likelihood(cov_pars = c(0.1, 1, 0.6), y = y)))
+    coords_dup <- coords
+    coords_dup[2:30, ] <- rep(coords[1, ], each = 29)
+    capture.output( gp_model <- GPModel(gp_coords = coords_dup, cov_function = "exponential", gp_approx = "full_scale_vecchia_correlation_based",
+                                        num_ind_points = 20, num_neighbors = 10, vecchia_ordering = "none"), file='NUL')
+    expect_true(is.finite(gp_model$neg_log_likelihood(cov_pars = c(0.2, 1, 0.3), y = y)))
+  })
+
+  test_that("VIF with residual-correlation-based neighbors found with a k-d tree ", {
+    # For these data, the neighbors with the largest residual correlations of the observed points and of the 500
+    # prediction points are found with a k-d tree, and the ones of fewer than 128 prediction points with brute force.
+    # The expected likelihoods are calculated with brute force. The ordering is 'none' since 'std::shuffle' gives different
+    # random orderings with different standard libraries. With neighbors among the observed points only, the predictions
+    # do not depend on the other prediction points
+    n_loc <- 150
+    n_times <- 20
+    locations <- matrix(sim_rand_unif(n = 2 * n_loc, init_c = 0.43), ncol = 2)
+    coords_space_time <- cbind(rep(1:n_times, each = n_loc), locations[rep(1:n_loc, n_times), ])
+    coords_pred_space_time <- cbind(1 + floor((n_times + 1) * sim_rand_unif(n = 500, init_c = 0.62)),
+                                    matrix(sim_rand_unif(n = 1000, init_c = 0.71), ncol = 2))
+    coords_2d <- matrix(sim_rand_unif(n = 6000, init_c = 0.38), ncol = 2)
+    coords_2d[2:30, ] <- rep(coords_2d[1, ], each = 29)
+    coords_3d <- matrix(sim_rand_unif(n = 9000, init_c = 0.52), ncol = 3)
+    settings <- list(
+      list(coords = coords_space_time, coords_pred = coords_pred_space_time, cov_function = "space_time_gneiting",
+           ind_points_selection = "space_time_kmeans++", cov_pars = c(0.1, 1, 0.5, 80, 0.5, 1.5, 0.9, 0.1), nll = 5084.8382645356),
+      list(coords = coords_space_time, coords_pred = coords_pred_space_time, cov_function = "space_time_gneiting_powered_exponential",
+           ind_points_selection = "space_time_kmeans++", cov_pars = c(0.1, 1, 0.5, 80, 0.5, 0.7, 0.9, 0.1), nll = 5039.1784581650),
+      list(coords = coords_2d, coords_pred = matrix(sim_rand_unif(n = 1000, init_c = 0.11), ncol = 2), cov_function = "matern",
+           ind_points_selection = "kmeans++", cov_pars = c(0.1, 1, 0.05), nll = 10454.8759004772),
+      list(coords = coords_3d, coords_pred = matrix(sim_rand_unif(n = 1500, init_c = 0.19), ncol = 3), cov_function = "matern_ard",
+           ind_points_selection = "kmeans++", cov_pars = c(0.1, 1, 0.05, 0.1, 0.15), nll = 6962.9807281984)
+    )
+    for (setting in settings) {
+      y <- qnorm(sim_rand_unif(n = nrow(setting$coords), init_c = 0.27))
+      capture.output( gp_model <- GPModel(gp_coords = setting$coords, cov_function = setting$cov_function, cov_fct_shape = 1.5,
+                                          gp_approx = "full_scale_vecchia_correlation_based", num_ind_points = 20, num_neighbors = 20,
+                                          ind_points_selection = setting$ind_points_selection, vecchia_ordering = "none"), file='NUL')
+      nll <- gp_model$neg_log_likelihood(cov_pars = setting$cov_pars, y = y)
+      expect_lt(abs(nll - setting$nll), relax_tolerance_nll(TOLERANCE_STRICT))
+      pred <- predict(gp_model, y = y, gp_coords_pred = setting$coords_pred, cov_pars = setting$cov_pars, predict_var = TRUE)
+      for (first in seq(1, 500, by = 100)) {
+        ind <- first:(first + 99)
+        pred_part <- predict(gp_model, y = y, gp_coords_pred = setting$coords_pred[ind, ], cov_pars = setting$cov_pars,
+                             predict_var = TRUE)
+        expect_lt(max(abs(pred$mu[ind] - pred_part$mu)), 1e-10)
+        expect_lt(max(abs(pred$var[ind] - pred_part$var)), 1e-10)
+      }
+    }
+  })
+
+  test_that("VIF with the data ordered by time ", {
+    # The inducing point and the Vecchia components have to use the same order of the data. With all previous points as
+    # neighbors, the VIF approximation is exact for every ordering. The times are distinct
+    n_time <- 90
+    time <- (order(sim_rand_unif(n = n_time, init_c = 0.4127)) - 1) / n_time
+    coords_time <- cbind(time, matrix(sim_rand_unif(n = 2 * n_time, init_c = 0.6713), ncol = 2))
+    y_time <- cos(6 * coords_time[, 1]) + 0.2 * qnorm(sim_rand_unif(n = n_time, init_c = 0.2193))
+    coords_pred_time <- coords_time[1:5, ] + 0.01
+    cov_pars_time <- c(0.12, 1, 0.3, 0.5)
+    capture.output( gp_model <- GPModel(gp_coords = coords_time, cov_function = "matern_space_time", cov_fct_shape = 1.5,
+                                        gp_approx = "none"), file='NUL')
+    nll_exact <- gp_model$neg_log_likelihood(cov_pars = cov_pars_time, y = y_time)
+    sorted <- order(coords_time[, 1])
+    for (gp_approx in c("full_scale_vecchia", "full_scale_vecchia_correlation_based")) {
+      for (vecchia_ordering in c("time", "time_random_space")) {
+        capture.output( gp_model <- GPModel(gp_coords = coords_time, cov_function = "matern_space_time", cov_fct_shape = 1.5,
+                                            gp_approx = gp_approx, num_neighbors = n_time - 1, num_ind_points = 8,
+                                            vecchia_ordering = vecchia_ordering), file='NUL')
+        expect_lt(abs(gp_model$neg_log_likelihood(cov_pars = cov_pars_time, y = y_time) - nll_exact), TOLERANCE_STRICT)
+      }
+      # With fewer neighbors, the ordering by time gives the same likelihood and predictions as data that are sorted by time
+      capture.output( gp_model <- GPModel(gp_coords = coords_time, cov_function = "matern_space_time", cov_fct_shape = 1.5,
+                                          gp_approx = gp_approx, num_neighbors = 10, num_ind_points = 8,
+                                          vecchia_ordering = "time"), file='NUL')
+      nll <- gp_model$neg_log_likelihood(cov_pars = cov_pars_time, y = y_time)
+      pred <- predict(gp_model, y = y_time, gp_coords_pred = coords_pred_time, cov_pars = cov_pars_time, predict_var = TRUE)
+      capture.output( gp_model <- GPModel(gp_coords = coords_time[sorted, ], cov_function = "matern_space_time", cov_fct_shape = 1.5,
+                                          gp_approx = gp_approx, num_neighbors = 10, num_ind_points = 8,
+                                          vecchia_ordering = "none"), file='NUL')
+      expect_lt(abs(nll - gp_model$neg_log_likelihood(cov_pars = cov_pars_time, y = y_time[sorted])), 1e-10)
+      pred_sorted <- predict(gp_model, y = y_time[sorted], gp_coords_pred = coords_pred_time, cov_pars = cov_pars_time,
+                             predict_var = TRUE)
+      expect_lt(max(abs(pred$mu - pred_sorted$mu)), 1e-10)
+      expect_lt(max(abs(pred$var - pred_sorted$var)), 1e-10)
+    }
+  })
+
 }

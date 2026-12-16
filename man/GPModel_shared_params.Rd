@@ -50,7 +50,7 @@ and the "_regression" variants of the two-part likelihoods are documented in the
 \strong{Continuous response: y in (-inf, inf)}
 \itemize{
 \item{ "gaussian": Gaussian likelihood }
-\item{ "t": t-distribution (e.g., for robust regression). The default approximation is Fisher-Laplace, i.e., the Fisher information is used instead of the observed Hessian in the Laplace approximation of the marginal likelihood. }
+\item{ "t": t-distribution (e.g., for robust regression). The default approximation is Fisher-Laplace, i.e., the Fisher information is used instead of the observed Hessian in the Laplace approximation of the marginal likelihood. For small data sets or data with little noise, this approximation can favor fits that interpolate the data, with df below 2 and a scale close to zero. The likelihood "t_fisher_laplace_combined" uses the Fisher information for finding the mode and the observed Hessian for the log-determinant (the usual Laplace approximation) and does not have this tendency. Some iterative methods do not allow a negative Hessian. In this case, use \code{matrix_inversion_method = "cholesky"}. }
 \item{ "t_fix_df": t-distribution with the degrees-of-freedom (df) held fixed and not estimated
 \itemize{ \item{ The degrees-of-freedom (df) can be set via the \code{likelihood_additional_param} parameter. The default is df = 2 }}
 }
@@ -62,13 +62,9 @@ for example, "quantile_regression_tkc" or "asymmetric_laplace_triangular_kernel_
 \itemize{ \item{ experimental: the log-likelihood is not differentiable at the kinks where 'y_i' equals the location parameter, and the
 quasi-Newton mode finding can therefore stall at a point that is not the exact posterior mode. Appending "_ssn_alm", for example
 "quantile_regression_ssn_alm", enables an exact check of the (non-smooth) optimality conditions after the mode finding and, if the check
-fails, a refinement of the mode with a semismooth Newton method applied to the subproblems of an augmented Lagrangian method.
-This makes the approximate marginal likelihood a well-defined function of the parameters, i.e., independent of the path taken by the
-optimizer and of the number of threads, at the price of additional linear solves during mode finding. This matters for standard errors
-and for likelihood-based model comparison, but it does not necessarily improve predictive accuracy; increasing
-\code{max_num_restarts_lbfgs} can be a cheaper way of avoiding poor optima.
-Appending "_admm_ssn_alm" instead warm starts the refinement with an ADMM phase, which typically halves its cost when
-\code{matrix_inversion_method = "cholesky"} and is not recommended for iterative methods }}
+fails, a refinement of the mode with a semismooth Newton method applied to the subproblems of an augmented Lagrangian method (SSN-ALM).
+Appending "_admm_ssn_alm" additionally runs an alternating direction method of multipliers (ADMM) phase before the SSN-ALM, which
+typically halves its cost when \code{matrix_inversion_method = "cholesky"} and is not recommended for iterative methods }}
 }
 \item{ "gaussian_heteroscedastic": Gaussian likelihood where the mean is related to fixed and random effects and
 the log-error variance is related to fixed effects only (linear predictor or GPBoost algorithm). The estimated coefficients of the
@@ -98,8 +94,8 @@ alongside the mean-model coefficients (with the suffix "_shape"). See also the c
 
 \strong{Non-negative continuous / semicontinuous response: y in [0, inf) with point mass at 0}
 \itemize{
-\item{ "tweedie": Compound Poisson--Gamma Tweedie likelihood with a log link, variance phi * mu^p, and 1.01 < p < 1.99. The dispersion phi and power p are estimated }
-\item{ "tweedie_fixed_p": The same Tweedie likelihood with p fixed through \code{likelihood_additional_param}; only phi is estimated. The fixed power must satisfy 1.01 < p < 1.99 }
+\item{ "tweedie": Compound Poisson--Gamma Tweedie likelihood with a log link, variance phi * mu^p, and 1.001 < p < 1.999. The dispersion phi and power p are estimated }
+\item{ "tweedie_fixed_p": The same Tweedie likelihood with p fixed through \code{likelihood_additional_param}; only phi is estimated. The fixed power must satisfy 1.001 < p < 1.999 }
 \item{ "tweedie_joint", "tweedie_joint_fixed_p": The same Tweedie model, but the observed number of events (e.g., claims) N, given in the first
 column of \code{additional_likelihood_data}, is used jointly with the aggregate response y. The likelihood is the joint density of (y, N) of the
 compound Poisson--Gamma representation, N ~ Poisson(mu^(2-p) / (phi * (2-p))) and y | N = n ~ Gamma(n * (2-p) / (p-1), scale = phi * (p-1) * mu^(p-1)),
@@ -219,7 +215,7 @@ If \code{likelihood_additional_param = NULL}, the following default and mandator
 \itemize{
 \item{ df = 2 for likelihood = "t_fix_df" }
 \item{ No default is used for likelihood = "asymmetric_laplace"; a quantile strictly between 0 and 1 is required }
-\item{ No default is used for the Tweedie likelihoods with a fixed power ("tweedie_fixed_p" and the other "_fixed_p" variants); a power strictly between 1.01 and 1.99 is required }
+\item{ No default is used for the Tweedie likelihoods with a fixed power ("tweedie_fixed_p" and the other "_fixed_p" variants); a power strictly between 1.001 and 1.999 is required }
 }}
 
 \item{group_data}{A \code{vector} or \code{matrix} whose columns are categorical grouping variables. 
@@ -252,16 +248,26 @@ Gaussian process random coefficients}
 \item{cov_function}{A \code{string} specifying the covariance function for the Gaussian process. 
 Available options:
 \itemize{
-\item{ "matern": Matern covariance function with the smoothness specified by 
-the \code{cov_fct_shape} parameter (using the parametrization of Rasmussen and Williams, 2006) }
-\item{ "matern_estimate_shape": same as "matern" but the smoothness parameter is also estimated }
-\item{ "matern_space_time": Spatio-temporal Matern covariance function with different range parameters for space and time. 
+\item{ "matern": Matern covariance function with the smoothness specified by
+the \code{cov_fct_shape} parameter (using the parametrization of Rasmussen and Williams, 2006).
+For a half-integer smoothness (0.5, 1.5, 2.5, 3.5, ...), the covariance is calculated in closed form. Other values
+require Bessel functions, which are slower to evaluate.
+This also holds for "matern_space_time" and "matern_ard" }
+\item{ "matern_estimate_shape": same as "matern" but the smoothness parameter is also estimated.
+The estimated smoothness is at most 100, for which the covariance is practically the Gaussian one (this also holds for the other covariance functions with an estimated smoothness) }
+\item{ "matern_space_time": Spatio-temporal Matern covariance function with different range parameters for space and time.
 Note that the first column in \code{gp_coords} must correspond to the time dimension }
+\item{ "matern_space_time_estimate_shape": same as "matern_space_time" but the smoothness parameter is also estimated }
 \item{ "space_time_gneiting": Spatio-temporal covariance function given in Eq. (16) of Gneiting (2002). 
 Note that the first column in \code{gp_coords} must correspond to the time dimension. 
 This covariance has seven parameters (in the following order: sigma2, a, c, alpha, nu, beta, delta) which are all estimated by default. 
 You can disable the estimation of some of these parameter using the 'estimate_cov_par_index' argument of the \code{params} argument in either 
 the \code{fit} function of a \code{gp_model} object or the \code{set_optim_params} function prior to estimation. }
+\item{ "space_time_gneiting_powered_exponential": same as "space_time_gneiting", but with the powered exponential spatial
+correlation exp(-x^(2 * gamma)), 0 < gamma <= 1, in place of the Matern correlation: C(h, u) = sigma2 / psi(u)^(delta + beta * d / 2) *
+exp(-x^(2 * gamma)) with x = c * |h| / psi(u)^(beta / 2), psi(u) = a * |u|^(2 * alpha) + 1, and the spatial dimension d. gamma = 1/2
+gives "space_time_gneiting" with nu = 1/2, and gamma = 1 a Gaussian spatial correlation. The seven parameters are, in this order,
+sigma2, a, c, alpha, gamma, beta, delta. }
 \item{ "matern_ard": anisotropic Matern covariance function with Automatic Relevance Determination (ARD), 
 i.e., with a different range parameter for every coordinate of \code{gp_coords} }
 \item{ "matern_ard_estimate_shape": same as "matern_ard" but the smoothness parameter is also estimated }
@@ -303,7 +309,9 @@ Gaussian-process random coefficients are currently not supported for this model.
 whether marginal mean models are fitted independently for low and high fidelity. If \code{TRUE}
 (the default), linear covariates supplied to \code{fit()} are internally expanded into separate
 low- and high-fidelity coefficient blocks, and the fidelity indicator is automatically added as
-a feature when the model is used in the GPBoost algorithm. Ignored for other covariance functions.}
+a feature to the training and validation \code{gpb.Dataset}s when the model is used in the GPBoost
+algorithm; these \code{gpb.Dataset}s can then not be used with models without a fidelity-specific mean.
+Ignored for other covariance functions.}
 
 \item{cov_fct_shape}{A \code{numeric} specifying the shape parameter of the covariance function 
 (e.g., smoothness parameter for Matern and Wendland covariance)  
@@ -336,13 +344,21 @@ for Gaussian processes. Available options:
 \itemize{
 \item{"none": No approximation }
 \item{"vecchia": Vecchia approximation; see Sigrist (2022, JMLR) for more details.
-For "matern_space_time" and the anisotropic ARD covariance functions ("matern_ard", "gaussian_ard",
-"matern_ard_estimate_shape"), neighbors are selected by absolute correlation, i.e., using distances in
-coordinates scaled by the range parameters, and they are redetermined during parameter estimation.
-For "space_time_gneiting" and "ar1_mf_<base>", neighbors are also selected by absolute correlation by default.
-Use gp_approx = "vecchia_euclidean" for Euclidean-distance selection. }
+For "matern_space_time", "matern_space_time_estimate_shape", "matern_ard", "gaussian_ard", "matern_ard_estimate_shape",
+"space_time_gneiting", "space_time_gneiting_powered_exponential", and "ar1_mf_<base>", neighbors are the points with the
+largest absolute correlations and are redetermined during parameter estimation. For "space_time_gneiting",
+"space_time_gneiting_powered_exponential", and "ar1_mf_<base>", gp_approx = "vecchia_euclidean" selects the nearest neighbors in
+Euclidean distance instead. }
 \item{"full_scale_vecchia": Vecchia-inducing points full-scale (VIF) approximation; 
-see Gyger, Furrer, and Sigrist (2026, JMLR) for more details }
+see Gyger, Furrer, and Sigrist (2026, JMLR) for more details. gp_approx = "vif" is an alias.
+By default, the neighbors of the Vecchia part are the nearest points in Euclidean distance, except for "matern_space_time",
+"matern_space_time_estimate_shape", "matern_ard", "gaussian_ard", and "matern_ard_estimate_shape", for which they are the
+points with the largest absolute correlations and are redetermined during parameter estimation.
+gp_approx = "vif_correlation_based" selects the points with the largest absolute correlations of the residual process,
+i.e., of the Gaussian process minus its predictive process approximation given the inducing points, for all covariance
+functions. These neighbors are also redetermined during parameter estimation. gp_approx = "vif_correlation_based" can be
+more accurate. For large data, however, its neighbor searches can take much longer, since their time can grow
+quadratically with the number of data points, depending on the covariance parameters and the inducing points. }
 \item{"tapering": The covariance function is multiplied by 
 a compactly supported Wendland correlation function }
 \item{"fitc": Fully Independent Training Conditional approximation aka 
@@ -373,9 +389,11 @@ of threads, or with \code{\link{gpb.set.default.num.threads}}. Setting
 num_parallel_threads = 1 disables the OpenMP parallelization of the model and can substantially
 increase the runtime. A single thread should be chosen deliberately, e.g., to distribute the
 resources among concurrent model fits or for a specific test; it is not required for correctness
-or reproducibility}
+or reproducibility. In the GPBoost algorithm, a number of threads that is specified only for the
+GPModel or only for the tree-boosting (parameter num_threads) is used for both of them}
 
-\item{GPU_use}{A \code{boolean}. If TRUE, GPU acceleration will be used if supported}
+\item{GPU_use}{A \code{boolean}. If TRUE, GPU acceleration will be used if supported, see
+\code{\link{gpb.cuda.available}}}
 
 \item{cov_fct_taper_range}{A \code{numeric} specifying the range parameter 
 of the Wendland covariance function and Wendland correlation taper function. 
@@ -443,7 +461,7 @@ This is currently only supported for the following cases:
 }}
 
 \item{seed}{An \code{integer} specifying the seed used for model creation 
-(e.g., random ordering in Vecchia approximation)}
+(e.g., random ordering in Vecchia approximation) and for posterior and prior samples}
 
 \item{vecchia_pred_type}{A \code{string} specifying the type of Vecchia approximation used for making predictions.
 Default value if vecchia_pred_type = NULL: "order_obs_first_cond_obs_only". 
@@ -505,13 +523,10 @@ The elements of 'cluster_ids' can be integer, double, or character.}
 
 \item{weights}{A \code{vector} with sample weights. For a Gaussian likelihood, the error variance ("nugget") for
 observation \code{i} is divided by \code{weights[i]}. For non-Gaussian likelihoods, the conditional
-log-likelihood contribution of observation \code{i} is multiplied by \code{weights[i]}. Consequently,
-weights affect the estimation of both random and fixed effects. Note that a Gaussian likelihood is
-calculated via the Laplace approximation when \code{gp_approx = "vecchia_latent"}, when
+log-likelihood contribution of observation \code{i} is multiplied by \code{weights[i]}. Note that a Gaussian
+likelihood is calculated via the Laplace approximation when \code{gp_approx = "vecchia_latent"}, when
 \code{likelihood = "gaussian_latent"}, and when grouped random effects are combined with a
-Vecchia-approximated Gaussian process. In these cases, the weights act as for a non-Gaussian likelihood,
-i.e., the Gaussian log-likelihood contribution of observation \code{i} is multiplied by
-\code{weights[i]} instead of the error variance being divided by it.}
+Vecchia-approximated Gaussian process. In these cases, the weights act as for a non-Gaussian likelihood.}
 
 \item{additional_likelihood_data}{A \code{vector} or \code{matrix} with observation-level data that some
 likelihoods require in addition to the response variable \code{y} (one row per data point). Currently, this is only
@@ -552,7 +567,7 @@ fixed effects linear regression term (if there is one)}
     (e.g., shape parameter of a gamma or negative_binomial likelihood) }
     \item{init_coef_aux_pars_from_iid_model: \code{boolean} (default = TRUE).
     If TRUE, regression coefficients and auxiliary parameters are initialized from an iid model (only for models with a linear regression term).
-    This option is ignored if init_coef is provided. If init_aux_pars is provided but init_coef is not, only regression coefficients are initialized from an iid model. For likelihood = "gaussian_heteroscedastic_fixed_and_random", if init_cov_pars is not provided, the initial covariance parameters are obtained from a homoscedastic Gaussian process model, and the regression coefficients are then initialized from this model instead: the coefficients of the mean from its coefficients and the intercept of the log-error variance from the logarithm of its error variance. }
+    This option is ignored if init_coef is provided. If init_aux_pars is provided but init_coef is not, only regression coefficients are initialized from an iid model. }
     \item{estimate_cov_par_index: \code{vector} with \code{integer} (default = -1). 
     This allows for disabling the estimation of some (or all) covariance parameters. 
     If 'estimate_cov_par_index' = -1, all covariance parameters are estimated. 

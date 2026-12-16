@@ -22,6 +22,7 @@
 #include <GPBoost/GP_utils.h>
 #include <GPBoost/likelihoods.h>
 #include <GPBoost/utils.h>
+#include <GPBoost/phase_timer.h>
 #include <GPBoost/optim_utils.h>
 #include <LBFGSpp/BFGSMat.h>
 //#include <Eigen/src/misc/lapack.h>
@@ -46,10 +47,6 @@ using LightGBM::LogLevelRE;
 #include <LightGBM/utils/common.h>
 #include <LightGBM/meta.h>
 using LightGBM::label_t;
-
-#ifdef USE_CUDA_GP
-#include <cuda_runtime.h>
-#endif
 
 namespace GPBoost {
 
@@ -138,16 +135,12 @@ namespace GPBoost {
 			double likelihood_learning_rate,
 			int num_additional_likelihood_data = 0,
 			const double* additional_likelihood_data = nullptr) {
-			// Check if cuda device is available
 			bool can_use_cuda = false;
 			if (GPU_use) {
 #ifdef USE_CUDA_GP
-				int device_count = 0;
-				cudaError_t err = cudaGetDeviceCount(&device_count);
-
-				if (err == cudaSuccess && device_count > 0) {
+				if (CUDAAvailable()) {
 					can_use_cuda = true;
-					Log::REInfo("CUDA device detected (%i device(s)). GPU acceleration will be used where supported.",device_count);
+					Log::REInfo("CUDA device detected. GPU acceleration will be used where supported.");
 				}
 				else {
 					Log::REWarning("CUDA requested but no compatible device found. Falling back to CPU.");
@@ -222,9 +215,14 @@ namespace GPBoost {
 				}
 				if (gp_approx_ == "vecchia_correlation_based" || gp_approx_ == "vecchia_correlation") {
 					gp_approx_ = "vecchia";
-					vecchia_neighbor_selection_ = "correlation";
+					// If the correlation decreases with the scaled distance, the neighbors with the largest correlations are the nearest
+					//	neighbors in the scaled coordinates, which the Euclidean search finds faster
+					if (!CovFunction<T_mat>::CorrelationDecreasesWithScaledDistance(cov_fct_strg)) {
+						vecchia_neighbor_selection_ = "correlation";
+					}
 				}
-				if (cov_fct_strg == "space_time_gneiting" || cov_fct_strg.rfind("ar1_mf_", 0) == 0) {
+				if (cov_fct_strg == "space_time_gneiting" || cov_fct_strg == "space_time_gneiting_powered_exponential" ||
+					cov_fct_strg.rfind("ar1_mf_", 0) == 0) {
 					if (gp_approx_ == "vecchia") {
 						vecchia_neighbor_selection_ = "correlation";//default is correlation-based neighbor search
 					}
@@ -361,17 +359,25 @@ namespace GPBoost {
 				num_gp_total_ = num_gp_ + num_gp_rand_coef_;
 				num_comps_total_ += num_gp_total_;
 			}//end num_gp > 0
+			CheckNumDataTimesNumColumns(num_data_);
 			DetermineSpecialCasesModelsEstimationPrediction(cov_fct_strg);
+			// The approximation and the taper range are the same for all clusters, so this is decided before any cluster is constructed
+			if (gp_approx_ == "fitc" && gauss_likelihood_ && SomeClusterHasDuplicateCoords(gp_coords_data)) {
+				Log::REWarning("There are duplicate coordinates. Currently, this is not well handled when 'gp_approx = fitc' and 'likelihood = gaussian'. "
+					"For this reason, 'gp_approx' is internally changed to 'full_scale_tapering' with a very small taper range. "
+					"Note that this is just a technical trick that results in an equivalent model and you don't need to do something ");
+				gp_approx_changed_to_FSA_from_FITC_ = true;
+				gp_approx_ = "full_scale_tapering";
+				cov_fct_taper_range = 1e-8;
+			}
 			for (const auto& cluster_i : unique_clusters_) {
+				if (gp_approx_ == "vecchia" || gp_approx_ == "full_scale_vecchia") {
+					OrderDataVecchia(vecchia_ordering_, gp_coords_data, rng_, data_indices_per_cluster_[cluster_i]);
+				}
 				if (gp_approx_ == "fitc" || gp_approx_ == "full_scale_tapering" || gp_approx_ == "full_scale_vecchia") {
 					std::vector<std::shared_ptr<RECompGP<den_mat_t>>> re_comps_ip_cluster_i;
 					std::vector<std::shared_ptr<RECompGP<den_mat_t>>> re_comps_cross_cov_cluster_i;
 					std::vector<std::shared_ptr<RECompGP<T_mat>>> re_comps_resid_cluster_i;
-					if (gp_approx_ == "full_scale_vecchia") {
-						if (vecchia_ordering_ == "random" || vecchia_ordering_ == "time_random_space") {
-							std::shuffle(data_indices_per_cluster_[cluster_i].begin(), data_indices_per_cluster_[cluster_i].end(), rng_);
-						}
-					}
 					CreateREComponentsFITC_FSA(num_data_, data_indices_per_cluster_, cluster_i, gp_coords_data,
 						cov_fct_strg, cov_fct_shape, cov_fct_order, cov_fct_taper_range, cov_fct_taper_shape,
 						re_comps_ip_cluster_i, re_comps_cross_cov_cluster_i, re_comps_resid_cluster_i, false);
@@ -386,10 +392,6 @@ namespace GPBoost {
 					std::vector<den_mat_t> dist_between_neighbors_cluster_i;
 					std::vector<Triplet_t> entries_init_B_cluster_i;
 					std::vector<std::vector<den_mat_t>> z_outer_z_obs_neighbors_cluster_i;
-					if (gp_approx_ == "vecchia" && num_data_per_cluster_[cluster_i] > 300000 && dim_gp_coords_ > 30 && vecchia_neighbor_selection_ != "correlation" && !GPU_use_) {
-						Log::REInfo("Because many high-dimensional GP coordinates are used, we recommend setting gp_approx = 'vecchia_correlation_based'."
-							"This option exploits a cover-tree algorithm to accelerate the Vecchia neighbor search.");
-					}
 					bool Vecchia_calculations_on_RE_scale_cluster_i = false;
 					CreateREComponentsVecchia(num_data_, dim_gp_coords_, data_indices_per_cluster_, cluster_i,
 						num_data_per_cluster_, gp_coords_data, gp_rand_coef_data,
@@ -397,16 +399,16 @@ namespace GPBoost {
 						entries_init_B_cluster_i, z_outer_z_obs_neighbors_cluster_i, Vecchia_calculations_on_RE_scale_cluster_i, has_duplicates_coords_,
 						vecchia_ordering_, num_neighbors_, vecchia_neighbor_selection_, true, rng_, num_gp_rand_coef_, num_gp_total_, num_comps_total_, gauss_likelihood_,
 						cov_fct_strg, cov_fct_shape, cov_fct_order, cov_fct_taper_range, cov_fct_taper_shape, gp_approx_ == "tapering", save_distances_isotropic_cov_fct_Vecchia_,
-						gp_approx_, nearest_neighbors_determined_, GPU_use_, grouped_RE_and_vecchia_GP_);
+						nearest_neighbors_determined_, GPU_use_, grouped_RE_and_vecchia_GP_);
 					// The calculations are done on the random effects scale for all clusters if any cluster has duplicate coordinates
 					Vecchia_calculations_on_RE_scale_ = Vecchia_calculations_on_RE_scale_ || Vecchia_calculations_on_RE_scale_cluster_i;
 					only_one_GP_calculations_on_RE_scale_ = Vecchia_calculations_on_RE_scale_;
-					nearest_neighbors_[cluster_i][0] = nearest_neighbors_cluster_i;
-					dist_obs_neighbors_[cluster_i][0] = dist_obs_neighbors_cluster_i;
-					dist_between_neighbors_[cluster_i][0] = dist_between_neighbors_cluster_i;
-					entries_init_B_[cluster_i][0] = entries_init_B_cluster_i;
-					z_outer_z_obs_neighbors_[cluster_i][0] = z_outer_z_obs_neighbors_cluster_i;
-					re_comps_vecchia_[cluster_i][0] = re_comps_cluster_i;
+					nearest_neighbors_[cluster_i][0] = std::move(nearest_neighbors_cluster_i);
+					dist_obs_neighbors_[cluster_i][0] = std::move(dist_obs_neighbors_cluster_i);
+					dist_between_neighbors_[cluster_i][0] = std::move(dist_between_neighbors_cluster_i);
+					entries_init_B_[cluster_i][0] = std::move(entries_init_B_cluster_i);
+					z_outer_z_obs_neighbors_[cluster_i][0] = std::move(z_outer_z_obs_neighbors_cluster_i);
+					re_comps_vecchia_[cluster_i][0] = std::move(re_comps_cluster_i);
 				}//end gp_approx_ == "vecchia"
 				if ((gp_approx_ != "vecchia" && gp_approx_ != "full_scale_vecchia" && gp_approx_ != "fitc" && gp_approx_ != "full_scale_tapering") ||
 					grouped_RE_and_vecchia_GP_) {
@@ -442,10 +444,9 @@ namespace GPBoost {
 					Log::REFatal("Found zero values in 'weights'. For likelihood = 'gaussian', all weights must be strictly positive ");
 				}
 				double sum_weights = 0.;
-#pragma omp parallel for schedule(static) reduction(+:sum_weights)
-				for (data_size_t i = 0; i < num_data_; ++i) {
+				ParallelSum(num_data_, [&](data_size_t i, double& sum_weights) {
 					sum_weights += weights[i];
-				}
+				}, sum_weights);
 				if (GPBoost::IsZero(sum_weights)) {
 					Log::REFatal("The total sum of the 'weights' is zero ");
 				}
@@ -657,6 +658,14 @@ namespace GPBoost {
 		}
 
 		/*!
+		* \brief True if the last call of 'Predict()' or 'PredictTrainingDataRandomEffects()' has factorized the covariance matrix of
+		*		the observed data
+		*/
+		bool CovFactorCalculatedByLastPrediction() const {
+			return(cov_factor_calculated_by_last_prediction_);
+		}
+
+		/*!
 		* \brief Get the current value of the negative log-likelihood
 		*/
 		double GetCurrentNegLogLikelihood() {
@@ -757,18 +766,15 @@ namespace GPBoost {
 		/*!
 		* \brief Calculate test negative log-likelihood using adaptive GH quadrature
 		* \param y_test Test response variable
-		* \param pred_mean Predictive mean of latent random effects
-		* \param pred_var Predictive variances of latent random effects
+		* \param pred_mean Predictive means of the location parameter blocks (num_data x number of sets of fixed effects, column-major)
+		* \param pred_var Predictive variances of the location parameter blocks (num_data x number of sets of fixed effects, column-major)
 		* \param num_data Number of data points
-		* \param extra_location_par Values of the additional fixed-effects-only location parameter blocks at the test points
-		*		(num_data x (number of sets of fixed effects - 1), column-major; nullptr if there are none)
 		*/
 		double TestNegLogLikelihoodAdaptiveGHQuadrature(const label_t* y_test,
 			const double* pred_mean,
 			const double* pred_var,
-			const data_size_t num_data,
-			const double* extra_location_par = nullptr) {
-			return(likelihood_[unique_clusters_[0]]->TestNegLogLikelihoodAdaptiveGHQuadrature(y_test, pred_mean, pred_var, num_data, extra_location_par));
+			const data_size_t num_data) {
+			return(likelihood_[unique_clusters_[0]]->TestNegLogLikelihoodAdaptiveGHQuadrature(y_test, pred_mean, pred_var, num_data));
 		}
 
 		LBFGSpp::BFGSMat<double>& GetMBFGS() {
@@ -787,13 +793,14 @@ namespace GPBoost {
 		}
 
 		/*!
-		* \brief Set whether a warning is written when the parameter estimation has not converged. This is
-		*		disabled for auxiliary models that are estimated internally to obtain initial values, since
-		*		their convergence status does not say anything about the model of the user
-		* \param report_convergence_warnings If true, a warning is written when the estimation has not converged
+		* \brief Set whether warnings about the estimation (e.g., on its convergence or on a missing intercept) are written.
+		*		This is disabled for auxiliary models that are estimated internally to obtain initial values, since their
+		*		convergence status does not say anything about the model of the user, and since the warnings on their
+		*		data repeat those of the model of the user
+		* \param report_warnings If true, warnings about the estimation are written
 		*/
-		void SetReportConvergenceWarnings(bool report_convergence_warnings) {
-			report_convergence_warnings_ = report_convergence_warnings;
+		void SetReportWarnings(bool report_warnings) {
+			report_warnings_ = report_warnings;
 		}
 
 		/*!
@@ -951,10 +958,15 @@ namespace GPBoost {
 			else if (!TwoNumbersAreEqual<double>(acc_rate_cov, -999.)) {
 				Log::REFatal("acc_rate_cov is not > 0, found = %g ", acc_rate_cov);
 			}
+			// Unlike for the other arguments, -999 sets the default and does not keep the current value, which can be
+			//	the 0 of the fit that loads a saved model
 			if (max_iter >= 0) {
 				max_iter_ = max_iter;
 			}
-			else if (max_iter != -999) {
+			else if (max_iter == -999) {
+				max_iter_ = MAX_ITER_DEFAULT_;
+			}
+			else {
 				Log::REFatal("max_iter is not >= 0, found = %d ", max_iter);
 			}
 			use_nesterov_acc_ = use_nesterov_acc;
@@ -1052,6 +1064,12 @@ namespace GPBoost {
 			reuse_rand_vec_trace_ = reuse_rand_vec_trace;
 			// Conjugate gradient algorithm related parameters
 			if (matrix_inversion_method_ == "iterative") {
+#ifdef USE_CUDA_GP
+				if (GPU_use_ && num_rand_vec_trace_ > CGDevice::MaxColumns()) {
+					Log::REWarning("The stochastic log-determinants are calculated on the CPU and not on the GPU since num_rand_vec_trace = %d "
+						"is larger than %d ", num_rand_vec_trace_, CGDevice::MaxColumns());
+				}
+#endif
 				if (cg_max_num_it > 0) {
 					cg_max_num_it_ = cg_max_num_it;
 				}
@@ -1196,6 +1214,9 @@ namespace GPBoost {
 		*			not re-initialized (can only be set to true if called_in_GPBoost_algorithm is true). This option is only used for "gradient_descent"
 		* \param only_intercept_for_GPBoost_algo True if the covariates contain only an intercept and this function is called from the GPBoost algorithm for finding an initial score
 		* \param find_learning_rate_for_GPBoost_algo True if this function is called from the GPBoost algorithm for finding an optimal learning rate
+		* \param set_fixed_effects_learning_rate Index of the set of fixed effects whose score the new base learner changes when
+		*			find_learning_rate_for_GPBoost_algo is true. The base learner is the only covariate, and its coefficients for
+		*			the other sets remain zero
 		*/
 		void OptimLinRegrCoefCovPar(const double* y_data,
 			const double* covariate_data,
@@ -1210,7 +1231,8 @@ namespace GPBoost {
 			bool called_in_GPBoost_algorithm,
 			bool reuse_learning_rates_from_previous_call,
 			bool only_intercept_for_GPBoost_algo,
-			bool find_learning_rate_for_GPBoost_algo) {
+			bool find_learning_rate_for_GPBoost_algo,
+			int set_fixed_effects_learning_rate = 0) {
 			if (iid_model_) {
 				if (gauss_likelihood_) {
 					estimate_cov_par_index_[1] = 0;
@@ -1225,6 +1247,7 @@ namespace GPBoost {
 			if (NumAuxPars() == 0) {
 				estimate_aux_pars_ = false;
 			}
+			CheckNumDataTimesNumColumns(num_data_);
 			if (covariate_data == nullptr) {
 				has_covariates_ = false;
 			}
@@ -1325,6 +1348,12 @@ namespace GPBoost {
 				}
 			}
 			// Initialization of variables
+			// With maxit = 0, the covariance parameters are not estimated, but the initial intercept and the step length of
+			//	the GPBoost algorithm are
+			int max_iter = max_iter_;
+			if (max_iter == 0 && (only_intercept_for_GPBoost_algo || find_learning_rate_for_GPBoost_algo)) {
+				max_iter = MAX_ITER_DEFAULT_;
+			}
 			bool use_nesterov_acc = use_nesterov_acc_;
 			bool use_nesterov_acc_coef = use_nesterov_acc_;
 			//Nesterov acceleration is only used for gradient descent and not for other methods
@@ -1340,7 +1369,7 @@ namespace GPBoost {
 			learning_rate_decreased_after_increase_ = false;
 			num_ll_evaluations_ = 0;
 			num_iter_ = 0;
-			num_it = max_iter_;
+			num_it = max_iter;
 			if (!gauss_likelihood_) {
 				for (const auto& cluster_i : unique_clusters_) {
 					likelihood_[cluster_i]->ResetCGStatistics();// for 'SlowIterativeMethodsWarning()'
@@ -1348,25 +1377,32 @@ namespace GPBoost {
 			}
 			has_intercept_ = false; //If true, the covariates contain an intercept column (only relevant if there are covariates)
 			intercept_col_ = -1;
-			// Check whether one of the columns contains only 1's (-> has_intercept_)
+			// Check which columns are constant. The first constant column that is not zero is the intercept (-> has_intercept_).
+			//	A column is only constant if all its values are equal: small values or a large common offset (e.g., time stamps)
+			//	do not make it constant
+			std::vector<bool> covariate_is_constant;
+			intercept_value_ = 1.;
 			if (has_covariates_) {
 				num_covariates_ = num_covariates;
 				X_ = Eigen::Map<const den_mat_t>(covariate_data, num_data_, num_covariates_);
+				covariate_is_constant = std::vector<bool>(num_covariates_);
 				for (int icol = 0; icol < num_covariates_; ++icol) {
+					const double x_first = X_.coeff(0, icol);
 					//atomic: written and read concurrently in the parallel loop below
 					std::atomic<bool> var_is_constant(true);
 #pragma omp parallel for schedule(static)
 					for (data_size_t i = 1; i < num_data_; ++i) {
 						if (var_is_constant.load(std::memory_order_relaxed)) {
-							if (!(TwoNumbersAreEqual<double>(X_.coeff(i, icol), X_.coeff(0, icol)))) {
+							if (X_.coeff(i, icol) != x_first) {
 								var_is_constant.store(false, std::memory_order_relaxed);
 							}
 						}
 					}
-					if (var_is_constant) {
+					covariate_is_constant[icol] = var_is_constant;
+					if (var_is_constant && !has_intercept_ && x_first != 0.) {
 						has_intercept_ = true;
 						intercept_col_ = icol;
-						break;
+						intercept_value_ = x_first;
 					}
 				}
 				if (num_covariates_ > 1) {
@@ -1388,6 +1424,10 @@ namespace GPBoost {
 			}
 			if (find_learning_rate_for_GPBoost_algo) {
 				CHECK(!only_intercept_for_GPBoost_algo);
+				set_fixed_effects_with_covariates_ = set_fixed_effects_learning_rate;
+			}
+			else {
+				set_fixed_effects_with_covariates_ = -1;
 			}
 			if (only_intercept_for_GPBoost_algo || find_learning_rate_for_GPBoost_algo) {
 				CHECK(has_covariates_);
@@ -1421,9 +1461,14 @@ namespace GPBoost {
 			// Assume that this function is only called for initialization of the GPBoost algorithm
 			//	when (i) there is only an intercept (and not other covariates) and (ii) the covariance parameters are not learned
 			const double* fixed_effects_ptr = fixed_effects;
-			if (fixed_effects != nullptr && !called_in_GPBoost_algorithm) {//save offset / fixed_effects for prediction
-				has_fixed_effects_ = true;
-				fixed_effects_ = Eigen::Map<const vec_t>(fixed_effects, num_data_ * num_sets_fixed_effects_);
+			if (!called_in_GPBoost_algorithm) {//save offset / fixed_effects for prediction, this replaces the offset of a previous estimation
+				has_fixed_effects_ = fixed_effects != nullptr;
+				if (has_fixed_effects_) {
+					fixed_effects_ = Eigen::Map<const vec_t>(fixed_effects, num_data_ * num_sets_fixed_effects_);
+				}
+				else {
+					fixed_effects_.resize(0);
+				}
 			}
 			if (called_in_GPBoost_algorithm) {
 				used_in_GPBoost_algorithm_ = true;
@@ -1433,15 +1478,27 @@ namespace GPBoost {
 			if (estimate_aux_pars_) {
 				num_cov_par_estimate += NumAuxPars();
 			}
+			// The optimization starts from the capped values: beyond a cap, the objective function does not change with a parameter.
+			//	Initial values on a bound are only moved into the interior if the covariance parameters are estimated
+			vec_t init_cov_pars_capped = Eigen::Map<const vec_t>(init_cov_pars, num_cov_par_);
+			CapCovPars(init_cov_pars_capped, learn_covariance_parameters && max_iter > 0);
 			vec_t cov_aux_pars = vec_t(num_cov_par_estimate);
-			for (int i = 0; i < num_cov_par_; ++i) {
-				cov_aux_pars[i] = init_cov_pars[i];
-			}
+			cov_aux_pars.segment(0, num_cov_par_) = init_cov_pars_capped;
 			if (gauss_likelihood_) {
 				sigma2_ = cov_aux_pars[0];
 			}
 			cov_pars_set_first_time_ = cov_aux_pars.segment(0, num_cov_par_);
-			optimization_running_currently_ = true;
+			// The flag is reset also when the optimization stops with an error, since later calculations would otherwise be done
+			//	as during the optimization (e.g., with the marginal variances of 'cov_pars_set_first_time_', see 'MaybeKeepVarianceConstant')
+			struct OptimizationRunningFlag {
+				bool& running;
+				explicit OptimizationRunningFlag(bool& flag) : running(flag) {
+					running = true;
+				}
+				~OptimizationRunningFlag() {
+					running = false;
+				}
+			} optimization_running(optimization_running_currently_);
 			// Set response variabla data (if needed). Note: for the GPBoost algorithm this is set a prior by calling SetY. For Gaussian data with covariates, this is set later repeatedly.
 			if ((!has_covariates_ || !gauss_likelihood_) && y_data != nullptr) {
 				SetY(y_data);
@@ -1468,17 +1525,19 @@ namespace GPBoost {
 					scale_transf_ = vec_t(num_covariates_);
 					vec_t col_i_centered;
 					for (int icol = 0; icol < num_covariates_; ++icol) {
-						if (!has_intercept_ || icol != intercept_col_) {
-							loc_transf_[icol] = X_.col(icol).mean();
+						if (covariate_is_constant[icol]) {
+							// the intercept and other constant columns (zero or collinear with the intercept) are not scaled
+							loc_transf_[icol] = 0.;
+							scale_transf_[icol] = 1.;
+						}
+						else {
+							// without an intercept, the columns are only scaled: there is no coefficient that absorbs the means
+							loc_transf_[icol] = has_intercept_ ? X_.col(icol).mean() : 0.;
 							col_i_centered = X_.col(icol);
 							col_i_centered.array() -= loc_transf_[icol];
 							scale_transf_[icol] = std::sqrt(col_i_centered.array().square().sum() / num_data_);
 							X_.col(icol) = col_i_centered / scale_transf_[icol];
 						}
-					}
-					if (has_intercept_) {
-						loc_transf_[intercept_col_] = 0.;
-						scale_transf_[intercept_col_] = 1.;
 					}
 				}
 				beta_ = vec_t(num_covariates_ * num_sets_fixed_effects_);
@@ -1500,13 +1559,14 @@ namespace GPBoost {
 							CHECK(num_sets_re_ == 2); // check whether this makes sense if other models with num_sets_re_> 1 are implemented in the future
 						}
 						for (int igp = 0; igp < num_sets_fixed_effects_; ++igp) {
+							// the intercept column has the value 'intercept_value_'
 							if (y_data == nullptr) {
 								vec_t y_temp(num_data_);
 								GetY(y_temp.data());
-								beta_[num_covariates * igp + intercept_col_] = likelihood_[unique_clusters_[0]]->FindInitialIntercept(y_temp.data(), num_data_, tot_var_mean_re, fixed_effects, igp, weights_all_ptr);
+								beta_[num_covariates * igp + intercept_col_] = likelihood_[unique_clusters_[0]]->FindInitialIntercept(y_temp.data(), num_data_, tot_var_mean_re, fixed_effects, igp, weights_all_ptr) / intercept_value_;
 							}
 							else {
-								beta_[num_covariates * igp + intercept_col_] = likelihood_[unique_clusters_[0]]->FindInitialIntercept(y_data, num_data_, tot_var_mean_re, fixed_effects, igp, weights_all_ptr);
+								beta_[num_covariates * igp + intercept_col_] = likelihood_[unique_clusters_[0]]->FindInitialIntercept(y_data, num_data_, tot_var_mean_re, fixed_effects, igp, weights_all_ptr) / intercept_value_;
 							}
 						}
 					}
@@ -1542,19 +1602,20 @@ namespace GPBoost {
 					C_mu_C_sigma2_have_been_calculated_ = true;
 				}
 			}//end if has_covariates_
-			if (!has_intercept_ && !called_in_GPBoost_algorithm && !find_learning_rate_for_GPBoost_algo && fixed_effects == nullptr) {
+			if (!has_intercept_ && !called_in_GPBoost_algorithm && !find_learning_rate_for_GPBoost_algo && report_warnings_) {
 				CHECK(y_data != nullptr);
 				string_t cov_function_name = CovFunctionName();
 				if (cov_function_name == "hurst" || cov_function_name == "hurst_ard") {
-					const string_t covariates_msg = (cov_fct_order_ == 1) ? "an intercept" : "an intercept and the coordinates as linear covariates";
-					Log::REWarning("There is no intercept (= a column of 1's) included in the covariates 'X' or there are no covariates. For the '%s' covariance, it is recommended to include %s since the GP is anchored at 0 (i.e., %s) ",
-						cov_function_name.c_str(), covariates_msg.c_str(), HurstAnchorConditions().c_str());
+					if (fixed_effects == nullptr) {
+						const string_t covariates_msg = (cov_fct_order_ == 1) ? "an intercept" : "an intercept and the coordinates as linear covariates";
+						Log::REWarning("There is no intercept (= a column of 1's) included in the covariates 'X' or there are no covariates. For the '%s' covariance, it is recommended to include %s since the GP is anchored at 0 (i.e., %s) ",
+							cov_function_name.c_str(), covariates_msg.c_str(), HurstAnchorConditions().c_str());
+					}
 				}
 				else {
-					double tot_var = GetTotalVarComps(cov_aux_pars.segment(0, num_cov_par_), 0);
 					vec_t weights_all_ic;
 					const double* weights_all_ic_ptr = GetWeightsAllClusters(weights_all_ic);
-					if (likelihood_[unique_clusters_[0]]->ShouldHaveIntercept(y_data, num_data_, tot_var, fixed_effects, weights_all_ic_ptr)) {
+					if (likelihood_[unique_clusters_[0]]->ShouldHaveIntercept(y_data, num_data_, fixed_effects, weights_all_ic_ptr)) {
 						string_t msg = "There is no intercept (= a column of 1's) included in the covariates 'X' or there are no covariates. Consider including an intercept ";
 						if (has_covariates_) {
 							Log::REWarning(msg.c_str());
@@ -1614,7 +1675,7 @@ namespace GPBoost {
 			Log::REDebug("GPModel: initial parameters: ");
 			PrintTraceParameters(cov_aux_pars.segment(0, num_cov_par_), beta_, cov_aux_pars.data() + num_cov_par_, true);
 
-			if (max_iter_ > 0) {
+			if (max_iter > 0) {
 				// Initialize optimizer:
 				// - factorize the covariance matrix (Gaussian data) or calculate the posterior mode of the random effects for use in the Laplace approximation (non-Gaussian likelihoods)
 				// - calculate initial value of objective function
@@ -1669,7 +1730,7 @@ namespace GPBoost {
 					//	(cold_restart_lbfgs_ = true, done here: the regression coefficients, the auxiliary parameters, and
 					//	the modes are reset to their initial values, only the covariance parameters are kept). Cold restarts
 					//	can escape a local optimum in which the optimizer is stuck, warm restarts cannot. Every cold restart
-					//	is a full optimization with up to 'max_iter_' iterations, and the number of iterations reported is
+					//	is a full optimization with up to 'max_iter' iterations, and the number of iterations reported is
 					//	the sum over all restarts. The parameters of the best restart are returned
 					bool do_cold_restarts = cold_restart_lbfgs_ && max_num_restarts_lbfgs_ > 0 &&
 						(optimizer_cov_pars_ == "lbfgs" || optimizer_cov_pars_ == "lbfgs_linesearch_nocedal_wright");
@@ -1706,7 +1767,18 @@ namespace GPBoost {
 								reset_str + "their initial values, the covariance parameters are kept. Current " + ll_str + ": %g ").c_str(),
 								cold_restart, num_it_total, neg_log_likelihood_);
 						}
-						OptimExternal<T_mat, T_chol>(this, cov_aux_pars, beta_, fixed_effects, max_iter_,
+						// reset also when the optimization stops with an error
+						struct VecchiaGradientWithFactor {
+							bool& calc;
+							VecchiaGradientWithFactor(bool& flag, bool value) : calc(flag) {
+								calc = value;
+							}
+							~VecchiaGradientWithFactor() {
+								calc = false;
+							}
+						} vecchia_gradient_with_factor(calc_vecchia_gradient_with_factor_, learn_covariance_parameters &&
+							(optimizer_cov_pars_ == "lbfgs" || optimizer_cov_pars_ == "lbfgs_linesearch_nocedal_wright"));
+						OptimExternal<T_mat, T_chol>(this, cov_aux_pars, beta_, fixed_effects, max_iter,
 							delta_rel_conv_, convergence_criterion_, num_it, learn_covariance_parameters,
 							optimizer_cov_pars_, profile_out_error_variance_, profile_out_coef,
 							neg_log_likelihood_, num_cov_par_, NumAuxPars(), GetAuxPars(), has_covariates_, lr_cov_init_,
@@ -1717,7 +1789,7 @@ namespace GPBoost {
 						if (optimizer_cov_pars_ == "bfgs_optim_lib" || optimizer_cov_pars_ == "lbfgs" || optimizer_cov_pars_ == "lbfgs_linesearch_nocedal_wright") {
 							if (learn_covariance_parameters) {
 								for (int i = 0; i < (int)cov_aux_pars.size(); ++i) {
-									if (std::isnan(cov_aux_pars[i]) || std::isinf(cov_aux_pars[i])) {
+									if (CovParIsEstimated(i) && (std::isnan(cov_aux_pars[i]) || std::isinf(cov_aux_pars[i]))) {//parameters that are not estimated can be infinite (see 'SetFixedCovPars')
 										na_or_inf_occurred = true;
 									}
 								}
@@ -1779,7 +1851,7 @@ namespace GPBoost {
 				else {
 					// Start optimization with internal optimizers such as "gradient_descent" or "fisher_scoring"
 					bool lr_cov_is_small = false, lr_aux_pars_is_small = false, lr_coef_is_small = false;
-					for (num_iter_ = 0; num_iter_ < max_iter_; ++num_iter_) {
+					for (num_iter_ = 0; num_iter_ < max_iter; ++num_iter_) {
 						if (reset_learning_rate_every_iteration_) {
 							InitializeOptimSettings(reuse_learning_rates_from_previous_call);//reset learning rates to their initial values
 						}
@@ -1976,7 +2048,7 @@ namespace GPBoost {
 						else {
 							if (learn_covariance_parameters) {
 								for (int i = 0; i < (int)cov_aux_pars.size(); ++i) {
-									if (std::isnan(cov_aux_pars[i]) || std::isinf(cov_aux_pars[i])) {
+									if (CovParIsEstimated(i) && (std::isnan(cov_aux_pars[i]) || std::isinf(cov_aux_pars[i]))) {//parameters that are not estimated can be infinite (see 'SetFixedCovPars')
 										na_or_inf_occurred = true;
 										terminate_optim = true;
 									}
@@ -1986,33 +2058,30 @@ namespace GPBoost {
 						if (!na_or_inf_occurred) {
 							// Check convergence
 							terminate_optim = CheckOptimizerHasConverged(cov_aux_pars, cov_aux_pars_lag1, beta_lag1);
-							if (learn_covariance_parameters && ShouldRedetermineNearestNeighborsVecchiaInducingPointsFITC(terminate_optim)) {
-								RedetermineNearestNeighborsVecchiaInducingPointsFITC(terminate_optim);//called only in certain iterations if gp_approx_ == "vecchia" and neighbors are selected based on correlations and not distances
-								if (convergence_criterion_ == "relative_change_in_log_likelihood") {
-									//recalculate old and new objective function when neighbors have been redetermined
-									if (has_covariates_) {
-										UpdateFixedEffects(beta_lag1, fixed_effects, fixed_effects_vec);
-										fixed_effects_ptr = fixed_effects_vec.data();
-									}
-									if (estimate_aux_pars_) {
-										SetAuxPars(cov_aux_pars_lag1.data() + num_cov_par_);
-									}
-									CalcCovFactorOrModeAndNegLL(cov_aux_pars_lag1.segment(0, num_cov_par_), fixed_effects_ptr);//recalculate old log-likelihood
-									neg_log_likelihood_lag1_ = neg_log_likelihood_;
-									if (has_covariates_) {
-										UpdateFixedEffects(beta_, fixed_effects, fixed_effects_vec);
-										fixed_effects_ptr = fixed_effects_vec.data();
-									}
-									if (estimate_aux_pars_) {
-										SetAuxPars(cov_aux_pars.data() + num_cov_par_);
-									}
-									CalcCovFactorOrModeAndNegLL(cov_aux_pars.segment(0, num_cov_par_), fixed_effects_ptr);//recalculate new log-likelihood
+							// Neighbors / inducing points are redetermined in certain iterations and for the returned parameters, i.e., when
+							//	the optimizer has converged (also after a redetermination in a certain iteration) and in the last iteration
+							bool final_redetermination = terminate_optim || num_iter_ == max_iter - 1;
+							if (learn_covariance_parameters && ShouldRedetermineNearestNeighborsVecchiaInducingPointsFITC(final_redetermination)) {
+								bool ind_points_redetermined = redetermine_inducing_points_;
+								RedetermineNeighborsIndPointsAndRecalcNegLL(final_redetermination, cov_aux_pars, cov_aux_pars_lag1, beta_lag1,
+									fixed_effects, fixed_effects_vec, fixed_effects_ptr);
+								terminate_optim = CheckOptimizerHasConverged(cov_aux_pars, cov_aux_pars_lag1, beta_lag1);
+								if (terminate_optim && !final_redetermination && ShouldRedetermineNearestNeighborsVecchiaInducingPointsFITC(true)) {
+									final_redetermination = true;
+									ind_points_redetermined = redetermine_inducing_points_;
+									RedetermineNeighborsIndPointsAndRecalcNegLL(true, cov_aux_pars, cov_aux_pars_lag1, beta_lag1,
+										fixed_effects, fixed_effects_vec, fixed_effects_ptr);
 									terminate_optim = CheckOptimizerHasConverged(cov_aux_pars, cov_aux_pars_lag1, beta_lag1);
+								}
+								// The regression coefficients and the error variance of this iteration have been estimated for the previous
+								//	inducing points
+								if (final_redetermination && ind_points_redetermined && (terminate_optim || num_iter_ == max_iter - 1) && gauss_likelihood_) {
+									ProfileOutCoefAndErrorVarianceForFinalIndPoints(cov_aux_pars, fixed_effects, fixed_effects_vec);
 								}
 							}
 							// Trace output for convergence monitoring
 							if ((num_iter_ < 10 || ((num_iter_ + 1) % 10 == 0 && (num_iter_ + 1) < 100) || ((num_iter_ + 1) % 100 == 0 && (num_iter_ + 1) < 1000) ||
-								((num_iter_ + 1) % 1000 == 0 && (num_iter_ + 1) < 10000) || ((num_iter_ + 1) % 10000 == 0)) && (num_iter_ != (max_iter_ - 1)) && !terminate_optim) {
+								((num_iter_ + 1) % 1000 == 0 && (num_iter_ + 1) < 10000) || ((num_iter_ + 1) % 10000 == 0)) && (num_iter_ != (max_iter - 1)) && !terminate_optim) {
 								Log::REDebug("GPModel: parameters after optimization iteration number %d: ", num_iter_ + 1);
 								PrintTraceParameters(cov_aux_pars.segment(0, num_cov_par_), beta_, cov_aux_pars.data() + num_cov_par_, learn_covariance_parameters);
 								if (gauss_likelihood_) {
@@ -2070,21 +2139,42 @@ namespace GPBoost {
 						}
 					}
 					delta_rel_conv_ = delta_rel_conv_init_;
-					OptimExternal<T_mat, T_chol>(this, cov_aux_pars, beta_, fixed_effects, max_iter_,
+					OptimExternal<T_mat, T_chol>(this, cov_aux_pars, beta_, fixed_effects, max_iter,
 						delta_rel_conv_, convergence_criterion_, num_it,
 						learn_covariance_parameters, "nelder_mead", profile_out_error_variance_, false,
 						neg_log_likelihood_, num_cov_par_, NumAuxPars(), GetAuxPars(), has_covariates_, lr_cov_init_, reuse_m_bfgs_from_previous_call,
 						m_lbfgs_, 0, convergence_criterion_satisfied);
 				}
+				// The neighbors / inducing points correspond to the returned parameters. An optimizer can return other parameters than
+				//	those of its last redetermination (e.g., the best vertex of 'nelder_mead' or the best restart of 'lbfgs'), and 'adam'
+				//	does not redetermine them
+				if (learn_covariance_parameters) {
+					SetCovParsComps(cov_aux_pars.segment(0, num_cov_par_));
+					if (ShouldRedetermineNearestNeighborsVecchiaInducingPointsFITC(true) &&
+						!NeighborsIndPointsDeterminedForCovPars(cov_aux_pars.segment(0, num_cov_par_))) {
+						RedetermineNearestNeighborsVecchiaInducingPointsFITC(true);
+						if (has_covariates_) {
+							UpdateFixedEffects(beta_, fixed_effects, fixed_effects_vec);
+							fixed_effects_ptr = fixed_effects_vec.data();
+						}
+						if (estimate_aux_pars_) {
+							SetAuxPars(cov_aux_pars.data() + num_cov_par_);
+						}
+						CalcCovFactorOrModeAndNegLL(cov_aux_pars.segment(0, num_cov_par_), fixed_effects_ptr);
+						if (gauss_likelihood_) {
+							ProfileOutCoefAndErrorVarianceForFinalIndPoints(cov_aux_pars, fixed_effects, fixed_effects_vec);
+						}
+					}
+				}
 				if (!convergence_criterion_satisfied) {
 					convergence_status_ = 1;
-					if (called_in_GPBoost_algorithm || !report_convergence_warnings_) {
+					if (called_in_GPBoost_algorithm || !report_warnings_) {
 						Log::REDebug("GPModel: no convergence after the maximal number of iterations "
-							"(%d, nb. likelihood evaluations = %d) ", max_iter_, num_ll_evaluations_);
+							"(%d, nb. likelihood evaluations = %d) ", max_iter, num_ll_evaluations_);
 					}
 					else {
 						Log::REWarning("GPModel: parameter estimation did not converge after the maximum number of iterations "
-							"(%d, nb. likelihood evaluations = %d). Consider increasing 'maxit' ", max_iter_, num_ll_evaluations_);
+							"(%d, nb. likelihood evaluations = %d). Consider increasing 'maxit' ", max_iter, num_ll_evaluations_);
 					}
 				}
 				else {
@@ -2104,7 +2194,7 @@ namespace GPBoost {
 						"has shortened the step. Since the first step is not based on curvature information, the convergence criterion "
 						"can be satisfied far away from the optimum. Consider restarting the optimizer by setting the parameter "
 						"'max_num_restarts_lbfgs' to a value larger than 0 (see also 'cold_restart_lbfgs') to check this ";
-					if (report_convergence_warnings_) {
+					if (report_warnings_) {
 						Log::REWarning(message.c_str(), optimizer_cov_pars_.c_str());
 					}
 					else {
@@ -2123,7 +2213,7 @@ namespace GPBoost {
 						string_t message = "GPModel: the optimizer '%s' has terminated since its line search has not been successful. "
 							"This can mean that no further progress is possible (the parameters are then essentially a local "
 							"optimum) or that the optimizer has stopped prematurely." + restart_str + " ";
-						if (report_convergence_warnings_) {
+						if (report_warnings_) {
 							Log::REWarning(message.c_str(), optimizer_cov_pars_.c_str());
 						}
 						else {
@@ -2145,7 +2235,7 @@ namespace GPBoost {
 				else {
 					Log::REDebug("Approximate negative marginal log-likelihood: %g", neg_log_likelihood_);
 				}
-				CovarianceParameterRangeWarning(cov_aux_pars.segment(0, num_cov_par_));
+				CovarianceParameterRangeWarning(cov_aux_pars.segment(0, num_cov_par_), called_in_GPBoost_algorithm);
 				SlowIterativeMethodsWarning(called_in_GPBoost_algorithm);
 				vec_t cov_pars_var_const_maybe;
 				MaybeKeepVarianceConstant(cov_aux_pars.segment(0, num_cov_par_), cov_pars_var_const_maybe);
@@ -2156,6 +2246,7 @@ namespace GPBoost {
 				if (estimate_aux_pars_) {
 					SetAuxPars(cov_aux_pars.data() + num_cov_par_);
 				}
+				CensoredLikelihoodSmallSigmaWarning(cov_aux_pars.segment(0, num_cov_par_), called_in_GPBoost_algorithm);
 				if (has_covariates_) {
 					if (scale_covariates_) {
 						// transform coefficients back to original scale
@@ -2176,7 +2267,7 @@ namespace GPBoost {
 				if (has_covariates_ && !only_intercept_for_GPBoost_algo) {
 					coef_have_been_estimated_once_ = true;
 				}
-			}//end max_iter_ > 0
+			}//end max_iter > 0
 			if (has_covariates_) {
 				if (called_in_GPBoost_algorithm) {
 					has_covariates_ = false;
@@ -2186,19 +2277,26 @@ namespace GPBoost {
 					//	but this function is called for initialization of the GPBoost algorithm.
 				}
 				if (scale_covariates_) {
+					// With max_iter = 0 (e.g., when a saved model is loaded), the coefficients are still on the scale of the scaled
+					//	covariates, and they have to be consistent with the covariates in later calculations (e.g., of standard deviations)
+					if (max_iter <= 0) {
+						TransformBackCoef(beta_, beta_);
+					}
 					//transform covariates back
 					for (int icol = 0; icol < num_covariates_; ++icol) {
 						if (!has_intercept_ || icol != intercept_col_) {
 							X_.col(icol).array() *= scale_transf_[icol];
 							X_.col(icol).array() += loc_transf_[icol];
-			}
-					}
-					if (has_intercept_) {
-						X_.col(intercept_col_).array() = 1.;
+						}
 					}
 				}//end scale_covariates_
+				// With max_iter = 0, the coefficients are their initial values, which have been calculated above if none are given
+				if (max_iter <= 0 && init_coef == nullptr) {
+					for (int i = 0; i < num_covariates_ * num_sets_fixed_effects_; ++i) {
+						optim_coef[i] = beta_[i];
+					}
+				}
 			}//end has_covariates_
-			optimization_running_currently_ = false;
 		}//end OptimLinRegrCoefCovPar
 
 		/*!
@@ -2342,13 +2440,24 @@ namespace GPBoost {
 			const vec_t& cov_aux_pars_lag1,
 			const vec_t& beta_lag1) const {
 			if (convergence_criterion_ == "relative_change_in_parameters") {
+				// Parameters that do not change up to rounding errors (e.g., parameters that are not estimated or the range of a
+				//	constant ARD feature, which can be very large) are left out, so that they do not dominate the norm of the others
+				double norm_change_sq = 0., norm_lag1_sq = 0.;
+				for (int i = 0; i < (int)cov_aux_pars.size(); ++i) {
+					if (std::abs(cov_aux_pars[i] - cov_aux_pars_lag1[i]) > 1e-12 * std::abs(cov_aux_pars_lag1[i])) {
+						norm_change_sq += (cov_aux_pars[i] - cov_aux_pars_lag1[i]) * (cov_aux_pars[i] - cov_aux_pars_lag1[i]);
+						norm_lag1_sq += cov_aux_pars_lag1[i] * cov_aux_pars_lag1[i];
+					}
+				}
+				const double norm_change_cov_aux = std::sqrt(norm_change_sq), norm_lag1_cov_aux = std::sqrt(norm_lag1_sq);
 				if (has_covariates_) {
-					if (((beta_ - beta_lag1).norm() <= delta_rel_conv_ * beta_lag1.norm()) && ((cov_aux_pars - cov_aux_pars_lag1).norm() < delta_rel_conv_ * cov_aux_pars_lag1.norm())) {
+					if (((beta_ - beta_lag1).norm() <= delta_rel_conv_ * beta_lag1.norm()) && (norm_change_cov_aux < delta_rel_conv_ * norm_lag1_cov_aux ||
+						norm_change_cov_aux == 0.)) {
 						return true;
 					}
 				}
 				else {
-					if ((cov_aux_pars - cov_aux_pars_lag1).norm() <= delta_rel_conv_ * cov_aux_pars_lag1.norm()) {
+					if (norm_change_cov_aux <= delta_rel_conv_ * norm_lag1_cov_aux) {
 						return true;
 					}
 				}
@@ -2360,6 +2469,70 @@ namespace GPBoost {
 			} // end check convergence
 			return false;
 		}//CheckOptimizerHasConverged
+
+		/*!
+		* \brief Redetermine inducing points or/and correlation-based nearest neighbors in the internal optimizers and recalculate the
+		*		covariance factor (or mode) and the negative log-likelihood for them at the current parameters and, for the convergence
+		*		criterion 'relative_change_in_log_likelihood', at the parameters of the previous iteration
+		* \param force_redermination See 'RedetermineNearestNeighborsVecchiaInducingPointsFITC()'
+		* \param cov_aux_pars Covariance and auxiliary parameters
+		* \param cov_aux_pars_lag1 Covariance and auxiliary parameters of the previous iteration
+		* \param beta_lag1 Linear regression coefficients of the previous iteration
+		* \param fixed_effects Externally provided fixed effects component of location parameter
+		* \param[out] fixed_effects_vec Fixed effects including the linear regression term
+		* \param[out] fixed_effects_ptr Pointer to the fixed effects
+		*/
+		void RedetermineNeighborsIndPointsAndRecalcNegLL(bool force_redermination,
+			const vec_t& cov_aux_pars,
+			const vec_t& cov_aux_pars_lag1,
+			const vec_t& beta_lag1,
+			const double* fixed_effects,
+			vec_t& fixed_effects_vec,
+			const double*& fixed_effects_ptr) {
+			RedetermineNearestNeighborsVecchiaInducingPointsFITC(force_redermination);
+			if (convergence_criterion_ == "relative_change_in_log_likelihood") {
+				if (has_covariates_) {
+					UpdateFixedEffects(beta_lag1, fixed_effects, fixed_effects_vec);
+					fixed_effects_ptr = fixed_effects_vec.data();
+				}
+				if (estimate_aux_pars_) {
+					SetAuxPars(cov_aux_pars_lag1.data() + num_cov_par_);
+				}
+				CalcCovFactorOrModeAndNegLL(cov_aux_pars_lag1.segment(0, num_cov_par_), fixed_effects_ptr);
+				neg_log_likelihood_lag1_ = neg_log_likelihood_;
+				if (has_covariates_) {
+					UpdateFixedEffects(beta_, fixed_effects, fixed_effects_vec);
+					fixed_effects_ptr = fixed_effects_vec.data();
+				}
+				if (estimate_aux_pars_) {
+					SetAuxPars(cov_aux_pars.data() + num_cov_par_);
+				}
+			}
+			// The next gradient, the convergence check, and later predictions need the factorization (or mode) for the new neighbors / inducing points
+			CalcCovFactorOrModeAndNegLL(cov_aux_pars.segment(0, num_cov_par_), fixed_effects_ptr);
+		}//end RedetermineNeighborsIndPointsAndRecalcNegLL
+
+		/*!
+		* \brief Profile out the linear regression coefficients (if 'optimizer_coef_' is 'wls') and the error variance (if no marginal
+		*		variance is kept constant) for the current factorization and update the negative log-likelihood. Used for Gaussian
+		*		likelihoods after the final redetermination of the inducing points
+		* \param[out] cov_aux_pars Covariance and auxiliary parameters, the error variance is updated
+		* \param fixed_effects Externally provided fixed effects component of location parameter
+		* \param[out] fixed_effects_vec Fixed effects including the linear regression term (not used for Gaussian likelihoods)
+		*/
+		void ProfileOutCoefAndErrorVarianceForFinalIndPoints(vec_t& cov_aux_pars,
+			const double* fixed_effects,
+			vec_t& fixed_effects_vec) {
+			CHECK(gauss_likelihood_);
+			if (has_covariates_ && optimizer_coef_ == "wls") {
+				ProfileOutCoef(fixed_effects, fixed_effects_vec);
+				EvalNegLogLikelihoodOnlyUpdateFixedEffects(cov_aux_pars[0], neg_log_likelihood_);
+			}
+			if (!AnyMarginalVarianceKeptConstant()) {
+				ProfileOutSigma2(cov_aux_pars);
+				EvalNegLogLikelihoodOnlyUpdateNuggetVariance(cov_aux_pars[0], neg_log_likelihood_);
+			}
+		}//end ProfileOutCoefAndErrorVarianceForFinalIndPoints
 
 		/*!
 		* \brief Calculate gradient of the negative log-marginal likelihood wrt the covariance and auxiliary parameters and regression coefficients
@@ -2388,6 +2561,7 @@ namespace GPBoost {
 			bool save_psi_inv_for_FI,
 			const double* fixed_effects,
 			bool call_for_std_dev_coef) {
+			GPB_PHASE_TIMER("gradient_evaluation");
 			if (!gauss_likelihood_ && modes_have_been_reset_) {
 				// The gradients are calculated below without finding the modes of the Laplace approximations anew, i.e.,
 				//	using quantities that have been calculated when the modes have been found the last time
@@ -2418,7 +2592,7 @@ namespace GPBoost {
 								u = D_inv_[cluster_i][0] * u;
 							}
 							else {
-								u = D_inv_[cluster_i][0] * B_[cluster_i][0] * y_[cluster_i];//TODO: this is already calculated in CalcYAux -> save it there and re-use here?
+								u = D_inv_[cluster_i][0] * (B_[cluster_i][0] * y_[cluster_i]);//TODO: this is already calculated in CalcYAux -> save it there and re-use here?
 							}
 							for (int j = 0; j < num_comps_total_; ++j) {
 								int num_par_comp = GetForCluster(re_comps_vecchia_, cluster_i, 0)[j]->num_cov_par_;
@@ -2590,7 +2764,12 @@ namespace GPBoost {
 				if (calc_beta_grad) {
 					grad_beta = vec_t(num_sets_fixed_effects_ * num_covariates_);
 					for (int igp = 0; igp < num_sets_fixed_effects_; ++igp) {
-						grad_beta.segment(igp * num_covariates_, num_covariates_) = (X_.transpose()) * (grad_F.segment(igp * num_data_, num_data_));
+						if (CovariatesEnterSetFixedEffects(igp)) {
+							grad_beta.segment(igp * num_covariates_, num_covariates_) = (X_.transpose()) * (grad_F.segment(igp * num_data_, num_data_));
+						}
+						else {
+							grad_beta.segment(igp * num_covariates_, num_covariates_).setZero();
+						}
 					}
 				}
 			}//end not gauss_likelihood_
@@ -2663,12 +2842,7 @@ namespace GPBoost {
 					sigma_resid_inv_cross_cov_T = chol_fact_resid_[cluster_i].solve((*cross_cov));
 					sigma_resid = GetForCluster(re_comps_resid_, cluster_i, 0)[j]->GetZSigmaZt();
 					// sigma_resid^-1 with sparsity pattern of sigma_resid
-					T_mat Identity(num_data_per_cluster_[cluster_i], num_data_per_cluster_[cluster_i]);
-					Identity.setIdentity();
-					T_mat chol_fact_resid_inv;
-					TriangularSolveGivenCholesky<T_chol, T_mat, T_mat, T_mat>(chol_fact_resid_[cluster_i], Identity, chol_fact_resid_inv, false);
-					CalcLtLGivenSparsityPattern<T_mat>(chol_fact_resid_inv, (*sigma_resid), true);
-					chol_fact_resid_inv.resize(0, 0);
+					CalcInverseOnSparsityPattern<T_chol, T_mat>(chol_fact_resid_[cluster_i], *sigma_resid);
 				}
 				else if (matrix_inversion_method_ == "iterative") {
 					if (gp_approx_ == "fitc" || gp_approx_ == "full_scale_vecchia") {
@@ -2691,6 +2865,10 @@ namespace GPBoost {
 						rand_vec_probe_P_inv = rand_vec_probe_[cluster_i];
 					}
 				}
+				// sigma_ip^-1 * sigma_cross_cov, the same for all parameters, calculated when it is first needed
+				den_mat_t sigma_ip_inv_sigma_cross_cov;
+				// version of sigma_cross_cov * sigma_ip^-1, which FITCGradTermsGPU() keeps on the GPU for all parameters
+				const int64_t cross_cov_sigma_ip_inv_version = NewMatrixVersion();
 				vec_t vecchia_y, cross_cov_vecchia_y, woodbury_vecchia_y;
 				if (gp_approx_ == "full_scale_vecchia") {
 					vecchia_y = D_inv_rm_[cluster_i][0] * (B_rm_[cluster_i][0] * y_[cluster_i]);
@@ -2702,14 +2880,16 @@ namespace GPBoost {
 						// Derivative of Components
 						std::shared_ptr<den_mat_t> cross_cov_grad = GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->GetZSigmaZtGrad(ipar, true, 0.);
 						den_mat_t sigma_ip_stable_grad = *(GetForCluster(re_comps_ip_, cluster_i, 0)[j]->GetZSigmaZtGrad(ipar, true, 0.));
-						den_mat_t cross_cov_grad_t = (*cross_cov_grad).transpose();
+						// derivative of the marginal variance, which has no jitter, and of the inducing point matrix with the jitter
+						const double marg_var_grad = sigma_ip_stable_grad.coeff(0, 0);
+						JitterInducingPointsGrad(*(GetForCluster(re_comps_ip_, cluster_i, 0)[j]->GetZSigmaZt()), gauss_likelihood_, sigma_ip_stable_grad);
 						// Trace of sigma_ip^-1 * sigma_ip_grad
 						if (matrix_inversion_method_ == "cholesky") {
 							den_mat_t sigma_ip_inv_sigma_ip_stable_grad = GetForCluster(chol_fact_sigma_ip_, cluster_i, 0).solve(sigma_ip_stable_grad);
 							grad_cov_aux_par[first_cov_par + ind_par_[j] - 1 + ipar] -= 0.5 * sigma_ip_inv_sigma_ip_stable_grad.trace();
 						}
 						grad_cov_aux_par[first_cov_par + ind_par_[j] - 1 + ipar] += ((0.5 * sigma_ip_inv_cross_cov_y_aux.dot((sigma_ip_stable_grad)*sigma_ip_inv_cross_cov_y_aux)
-							- ((cross_cov_grad_t)*y_aux_[cluster_i]).dot(sigma_ip_inv_cross_cov_y_aux)) / error_var);
+							- ((*cross_cov_grad).transpose() * y_aux_[cluster_i]).dot(sigma_ip_inv_cross_cov_y_aux)) / error_var);
 						// sigma_woodbury_grad
 						den_mat_t sigma_woodbury_grad;
 						den_mat_t cross_cov_grad_sigma_resid_inv_cross_cov_T;
@@ -2725,40 +2905,36 @@ namespace GPBoost {
 							}
 							// row-major
 							sp_mat_rm_t D_grad_rm = sp_mat_rm_t(D_grad_[cluster_i][0][num_par_comp * j + ipar]);
-							// D_grad * D^-1 * B * t(cross_cov)
-							den_mat_t D_grad_sigma_resid_inv_cross_cov_T(num_data_per_cluster_[cluster_i], num_ind_points_cluster_i);
-#pragma omp parallel for schedule(static)
-							for (int i = 0; i < num_ind_points_cluster_i; ++i) {
-								D_grad_sigma_resid_inv_cross_cov_T.col(i) = D_grad_rm * D_inv_B_cross_cov_[cluster_i][0].col(i);
-							}
+							const vec_t D_grad_diag = D_grad_rm.diagonal();
 							// cross_crov_grad *  sigma_resid^-1 * t(cross_cov)
-							//cross_cov_grad_sigma_resid_inv_cross_cov_T = (*cross_cov_grad).transpose() * B_T_D_inv_B_cross_cov_[cluster_i][0];
-							GPBoost::matmul(cross_cov_grad_t, B_T_D_inv_B_cross_cov_[cluster_i][0], cross_cov_grad_sigma_resid_inv_cross_cov_T, GPU_use_);
+							GPBoost::matmul((*cross_cov_grad).transpose(), B_T_D_inv_B_cross_cov_[cluster_i][0], cross_cov_grad_sigma_resid_inv_cross_cov_T, GPU_use_);
 							// cross_cov * B_grad * D^-1 * B * t(cross_cov)
-							//den_mat_t cross_cov_B_grad_cross_cov_T = cross_cov_B_grad.transpose() * D_inv_B_cross_cov_[cluster_i][0];
 							den_mat_t cross_cov_B_grad_cross_cov_T;
 							GPBoost::matmul(cross_cov_B_grad.transpose(), D_inv_B_cross_cov_[cluster_i][0], cross_cov_B_grad_cross_cov_T, GPU_use_);
 							// cross_crov_grad *  sigma_resid^-1 * t(cross_cov) + cross_crov *  sigma_resid^-1 * t(cross_cov_grad) - cross_cov * sigma_resid^-1 * sigma_resid_grad * sigma_resid^-1 * t(cross_cov)
 							den_mat_t cross_cov_D_grad_cross_cov_T;
-							GPBoost::matmul(D_inv_B_cross_cov_[cluster_i][0].transpose(), D_grad_sigma_resid_inv_cross_cov_T, cross_cov_D_grad_cross_cov_T, GPU_use_);
+							GPBoost::matmul_AtDA(D_inv_B_cross_cov_[cluster_i][0], &D_grad_diag, cross_cov_D_grad_cross_cov_T, GPU_use_);
 							sigma_woodbury_grad = cross_cov_grad_sigma_resid_inv_cross_cov_T + cross_cov_grad_sigma_resid_inv_cross_cov_T.transpose() +
 								cross_cov_B_grad_cross_cov_T.transpose() + cross_cov_B_grad_cross_cov_T - cross_cov_D_grad_cross_cov_T;
 							// t(y) * (vecchia^-1)_grad * y
 							vec_t vecchia_grad_y = (B_grad_rm.transpose() * vecchia_y) - (B_t_D_inv_rm_[cluster_i][0] * (D_grad_rm * vecchia_y)) +
 								(B_t_D_inv_rm_[cluster_i][0] * (B_grad_rm * y_[cluster_i]));
 							grad_cov_aux_par[first_cov_par + ind_par_[j] - 1 + ipar] += 0.5 * (D_inv_rm_[cluster_i][0].diagonal()).dot(D_grad_rm.diagonal());
+							const vec_t D_inv_B_cross_cov_woodbury_vecchia_y = D_inv_B_cross_cov_[cluster_i][0] * woodbury_vecchia_y;
 							grad_cov_aux_par[first_cov_par + ind_par_[j] - 1 + ipar] += (0.5 * y_[cluster_i].dot(vecchia_grad_y) - ((*cross_cov).transpose() * vecchia_grad_y).dot(woodbury_vecchia_y) +
 								woodbury_vecchia_y.dot(cross_cov_B_grad_cross_cov_T * woodbury_vecchia_y) -
-								0.5 * (D_inv_B_cross_cov_[cluster_i][0] * woodbury_vecchia_y).dot((D_grad_sigma_resid_inv_cross_cov_T * woodbury_vecchia_y))) / error_var;
+								0.5 * D_inv_B_cross_cov_woodbury_vecchia_y.dot(D_grad_diag.cwiseProduct(D_inv_B_cross_cov_woodbury_vecchia_y))) / error_var;
 						}
 						else if (gp_approx_ == "full_scale_tapering") {
+							den_mat_t cross_cov_grad_t;
+							CalcTranspose(*cross_cov_grad, cross_cov_grad_t);
 							// Initialize Residual Process
 							GetForCluster(re_comps_resid_, cluster_i, 0)[j]->CalcSigma();
 							std::shared_ptr<T_mat> sigma_resid_grad = GetForCluster(re_comps_resid_, cluster_i, 0)[j]->GetZSigmaZtGrad(ipar, true, 1.);
-							// sigma_ip^-1 * sigma_cross_cov
-							//den_mat_t sigma_ip_inv_sigma_cross_cov = GetForCluster(chol_fact_sigma_ip_, cluster_i, 0).solve((*cross_cov).transpose());
-							den_mat_t sigma_ip_inv_sigma_cross_cov;
-							GPBoost::solve_linear_sys(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0), (*cross_cov).transpose(), sigma_ip_inv_sigma_cross_cov, GPU_use_);
+							if (sigma_ip_inv_sigma_cross_cov.size() == 0) {
+								CalcTranspose(*cross_cov, sigma_ip_inv_sigma_cross_cov);
+								GPBoost::solve_linear_sys(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0), sigma_ip_inv_sigma_cross_cov, sigma_ip_inv_sigma_cross_cov, GPU_use_);
+							}
 							// Subtract gradient of predictive process covariance
 							den_mat_t sigma_ip_stable_grad_sigma_ip_inv_sigma_cross_cov;// = sigma_ip_stable_grad * sigma_ip_inv_sigma_cross_cov;
 							GPBoost::matmul(sigma_ip_stable_grad, sigma_ip_inv_sigma_cross_cov, sigma_ip_stable_grad_sigma_ip_inv_sigma_cross_cov, GPU_use_);
@@ -2780,21 +2956,18 @@ namespace GPBoost {
 								den_mat_t sigma_woodbury_preconditioner_grad;
 								vec_t diagonal_approx_grad_preconditioner;
 								den_mat_t sigma_ip_stable_grad_preconditioner;
-								std::shared_ptr<den_mat_t> cross_cov_grad_preconditioner;
 								if (cg_preconditioner_type_ == "fitc") {
 									const den_mat_t* cross_cov_preconditioner = GetForCluster(re_comps_cross_cov_preconditioner_, cluster_i, 0)[j]->GetSigmaPtr();
 									sigma_ip_stable_grad_preconditioner = sigma_ip_stable_grad;
-									cross_cov_grad_preconditioner = cross_cov_grad;
 									diagonal_approx_grad_preconditioner = (*sigma_resid_grad).diagonal();
-									den_mat_t sigma_cross_cov_diag_sigma_resid_inv = (*cross_cov_preconditioner).transpose() * diagonal_approx_inv_preconditioner_[cluster_i].asDiagonal();
-									den_mat_t D_cross_cov = (diagonal_approx_inv_preconditioner_[cluster_i].asDiagonal() * (*cross_cov_preconditioner));
-									//den_mat_t cross_cov_grad_d_inv_cross_cov = (*cross_cov_grad).transpose() * (diagonal_approx_inv_preconditioner_[cluster_i].asDiagonal() * (*cross_cov_preconditioner));
 									den_mat_t cross_cov_grad_d_inv_cross_cov;
-									GPBoost::matmul((*cross_cov_grad).transpose(), D_cross_cov, cross_cov_grad_d_inv_cross_cov, GPU_use_);
-									den_mat_t D_grad_cross_cov = (diagonal_approx_grad_preconditioner.asDiagonal()) * sigma_cross_cov_diag_sigma_resid_inv.transpose();
-									den_mat_t cross_cov_grad_d_inv_grad_cross_cov;
-									GPBoost::matmul(sigma_cross_cov_diag_sigma_resid_inv, D_grad_cross_cov, cross_cov_grad_d_inv_grad_cross_cov, GPU_use_);
-									sigma_woodbury_preconditioner_grad = sigma_ip_stable_grad_preconditioner + cross_cov_grad_d_inv_cross_cov + cross_cov_grad_d_inv_cross_cov.transpose() - sigma_cross_cov_diag_sigma_resid_inv * ((diagonal_approx_grad_preconditioner.asDiagonal()) * sigma_cross_cov_diag_sigma_resid_inv.transpose());
+									GPBoost::matmul_AtDB(*cross_cov_grad, diagonal_approx_inv_preconditioner_[cluster_i], *cross_cov_preconditioner, cross_cov_grad_d_inv_cross_cov, GPU_use_);
+									// Cmn * diag(Cs)^-1 * diag(Cs)_grad * diag(Cs)^-1 * Cnm
+									const vec_t diag_inv_grad_diag_inv = diagonal_approx_inv_preconditioner_[cluster_i].cwiseProduct(diagonal_approx_grad_preconditioner).cwiseProduct(diagonal_approx_inv_preconditioner_[cluster_i]);
+									den_mat_t cross_cov_d_inv_grad_cross_cov;
+									GPBoost::matmul_AtDA(*cross_cov_preconditioner, &diag_inv_grad_diag_inv, cross_cov_d_inv_grad_cross_cov, GPU_use_,
+										GetForCluster(re_comps_cross_cov_preconditioner_, cluster_i, 0)[j]->SigmaVersion());
+									sigma_woodbury_preconditioner_grad = sigma_ip_stable_grad_preconditioner + cross_cov_grad_d_inv_cross_cov + cross_cov_grad_d_inv_cross_cov.transpose() - cross_cov_d_inv_grad_cross_cov;
 								}
 								den_mat_t sigma_ip_inv_sigma_ip_stable_grad;
 								sigma_ip_inv_sigma_ip_stable_grad = GetForCluster(chol_fact_sigma_ip_, cluster_i, 0).solve(sigma_ip_stable_grad);
@@ -2814,9 +2987,6 @@ namespace GPBoost {
 								double stochastic_tr = sample_Sigma.mean();
 								// Variance Reduction 
 								if (cg_preconditioner_type_ == "fitc") {
-									const den_mat_t* cross_cov_preconditioner = GetForCluster(re_comps_cross_cov_preconditioner_, cluster_i, 0)[j]->GetSigmaPtr();
-									den_mat_t sigma_cross_cov_diag_sigma_resid_inv = (*cross_cov_preconditioner).transpose() * diagonal_approx_inv_preconditioner_[cluster_i].asDiagonal();
-									den_mat_t cross_cov_grad_d_inv_cross_cov = (*cross_cov_grad_preconditioner).transpose() * (diagonal_approx_inv_preconditioner_[cluster_i].asDiagonal() * (*cross_cov_preconditioner));
 									// (Derivative of P) * P^-1 * sample vectors
 									den_mat_t P_G_Z = sigma_grad_Z + (diagonal_approx_grad_preconditioner.asDiagonal()) * rand_vec_probe_P_inv - sigma_resid_grad_Z;
 									// Stochastic Trace (Preconditioner)
@@ -2830,7 +3000,7 @@ namespace GPBoost {
 									Tr_P += sigma_woodbury_inv_sigma_woodbury_stable_grad.trace();
 									// Calculate optimal c
 									double c_opt;
-									CalcOptimalC(sample_Sigma, sample_P, stochastic_tr, Tr_P, c_opt);
+									CalcOptimalC(sample_Sigma, sample_P, c_opt);
 									// Reduce variance
 									stochastic_tr += c_opt * (Tr_P - Tr_P_stoch);
 								}
@@ -2842,7 +3012,7 @@ namespace GPBoost {
 							// Derivative of diagonal part
 							vec_t FITC_Diag_grad = vec_t::Zero(num_data_per_cluster_[cluster_i]);
 							if (GetForCluster(re_comps_cross_cov_, cluster_i, 0)[0]->VarianceOnDiagonal()) {
-								FITC_Diag_grad.array() += sigma_ip_stable_grad.coeffRef(0, 0);
+								FITC_Diag_grad.array() += marg_var_grad;
 							}
 							else {
 								CHECK(num_data_per_cluster_[cluster_i] == GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->GetNumUniqueREs());
@@ -2851,32 +3021,42 @@ namespace GPBoost {
 									FITC_Diag_grad[ii] += GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->GetZSigmaZtGradDiagonal_ii(ii, ipar, true, 0.);//uses coords of all data points to calculate Sigma[ii,ii]
 								}
 							}
-							//den_mat_t sigma_ip_inv_sigma_cross_cov = GetForCluster(chol_fact_sigma_ip_, cluster_i, 0).solve((*cross_cov).transpose());
-							den_mat_t sigma_ip_inv_sigma_cross_cov;
-							GPBoost::solve_linear_sys(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0), (*cross_cov).transpose(), sigma_ip_inv_sigma_cross_cov, GPU_use_);
-							//den_mat_t sigma_ip_grad_inv_sigma_cross_cov = sigma_ip_stable_grad * sigma_ip_inv_sigma_cross_cov;
-							den_mat_t sigma_ip_grad_inv_sigma_cross_cov;
-							GPBoost::matmul(sigma_ip_stable_grad, sigma_ip_inv_sigma_cross_cov, sigma_ip_grad_inv_sigma_cross_cov, GPU_use_);
-#pragma omp parallel for schedule(static)
-							for (int ii = 0; ii < num_data_per_cluster_[cluster_i]; ++ii) {
-								FITC_Diag_grad[ii] -= 2 * sigma_ip_inv_sigma_cross_cov.col(ii).dot((*cross_cov_grad).transpose().col(ii))
-									- sigma_ip_inv_sigma_cross_cov.col(ii).dot(sigma_ip_grad_inv_sigma_cross_cov.col(ii));
+							// FITC_Diag_grad -= 2 * a_i^T * c_i - a_i^T * sigma_ip_stable_grad * a_i for the columns a_i of sigma_ip^-1 * sigma_cross_cov
+							//	and the rows c_i of cross_cov_grad, and cross_cov^T * fitc_resid_diag^-1 * cross_cov_grad for the derivative of the
+							//	Woodbury matrix
+							vec_t fitc_resid_diag_I = fitc_resid_diag_[cluster_i].cwiseInverse();
+							vec_t FITC_Diag_grad_terms;
+							if (GPU_use_ && FITCGradTermsGPU(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0), *cross_cov,
+								GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->SigmaVersion(), cross_cov_sigma_ip_inv_version, sigma_ip_stable_grad,
+								*cross_cov_grad, fitc_resid_diag_I, FITC_Diag_grad_terms, cross_cov_grad_sigma_resid_inv_cross_cov_T)) {
+								FITC_Diag_grad -= FITC_Diag_grad_terms;
 							}
-							sigma_ip_inv_sigma_cross_cov.resize(0, 0);
-							sigma_ip_grad_inv_sigma_cross_cov.resize(0, 0);
+							else {
+								if (sigma_ip_inv_sigma_cross_cov.size() == 0) {
+									CalcTranspose(*cross_cov, sigma_ip_inv_sigma_cross_cov);
+									GPBoost::solve_linear_sys(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0), sigma_ip_inv_sigma_cross_cov, sigma_ip_inv_sigma_cross_cov, GPU_use_);
+								}
+								//den_mat_t sigma_ip_grad_inv_sigma_cross_cov = sigma_ip_stable_grad * sigma_ip_inv_sigma_cross_cov;
+								den_mat_t sigma_ip_grad_inv_sigma_cross_cov;
+								GPBoost::matmul(sigma_ip_stable_grad, sigma_ip_inv_sigma_cross_cov, sigma_ip_grad_inv_sigma_cross_cov, GPU_use_);
+#pragma omp parallel for schedule(static)
+								for (int ii = 0; ii < num_data_per_cluster_[cluster_i]; ++ii) {
+									FITC_Diag_grad[ii] -= 2 * sigma_ip_inv_sigma_cross_cov.col(ii).dot((*cross_cov_grad).transpose().col(ii))
+										- sigma_ip_inv_sigma_cross_cov.col(ii).dot(sigma_ip_grad_inv_sigma_cross_cov.col(ii));
+								}
+								sigma_ip_grad_inv_sigma_cross_cov.resize(0, 0);
+								GPBoost::matmul_AtDB(*cross_cov, fitc_resid_diag_I, *cross_cov_grad, cross_cov_grad_sigma_resid_inv_cross_cov_T, GPU_use_,
+									GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->SigmaVersion());
+							}
 							grad_cov_aux_par[first_cov_par + ind_par_[j] - 1 + ipar] -= 0.5 * y_aux_[cluster_i].dot(FITC_Diag_grad.asDiagonal() * y_aux_[cluster_i]) / error_var;
 							grad_cov_aux_par[first_cov_par + ind_par_[j] - 1 + ipar] += 0.5 * FITC_Diag_grad.dot(fitc_resid_diag_[cluster_i].cwiseInverse());
 							// Derivative of Woodbury Matrix
-							vec_t fitc_resid_diag_I = fitc_resid_diag_[cluster_i].cwiseInverse();
-							//cross_cov_grad_sigma_resid_inv_cross_cov_T = (*cross_cov).transpose() * fitc_resid_diag_I.asDiagonal() * (*cross_cov_grad);
-							den_mat_t D_cross_cov_grad = fitc_resid_diag_I.asDiagonal() * (*cross_cov_grad);
-							GPBoost::matmul((*cross_cov).transpose(), D_cross_cov_grad, cross_cov_grad_sigma_resid_inv_cross_cov_T, GPU_use_);
 							sigma_woodbury_grad = cross_cov_grad_sigma_resid_inv_cross_cov_T + cross_cov_grad_sigma_resid_inv_cross_cov_T.transpose();
 							fitc_resid_diag_I.array() *= fitc_resid_diag_I.array();
 							fitc_resid_diag_I.array() *= FITC_Diag_grad.array();
-							den_mat_t D_cross_cov = fitc_resid_diag_I.asDiagonal() * (*cross_cov);
 							den_mat_t cross_cov_D_cross_cov;
-							GPBoost::matmul((*cross_cov).transpose(), D_cross_cov, cross_cov_D_cross_cov, GPU_use_);
+							GPBoost::matmul_AtDA(*cross_cov, &fitc_resid_diag_I, cross_cov_D_cross_cov, GPU_use_,
+								GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->SigmaVersion());
 							sigma_woodbury_grad -= cross_cov_D_cross_cov;
 						}
 						// sigma_woodbury^-1 * sigma_woodbury_grad
@@ -2887,6 +3067,13 @@ namespace GPBoost {
 						}
 					}//end NeedCovParGrad(ind_par_[j] + ipar)
 				}//end loop over ipar
+				if (gp_approx_ == "full_scale_tapering") {
+					// The derivatives have replaced the covariance matrix of the residual process by the covariance matrix of the
+					//	component, which the iterative methods would otherwise use in later calculations (e.g., in predictions
+					//	and in the GPBoost algorithm after an estimation that ends with a gradient)
+					CalcCovMatResidFullScaleTapering(cluster_i, j);
+				}
+				ReleaseMatrixOnGPU(cross_cov_sigma_ip_inv_version);
 			}//end loop over comps	
 		}//end CalcGradPars_FITC_FSA_GaussLikelihood_Cluster_i
 
@@ -2915,6 +3102,12 @@ namespace GPBoost {
 					LInvZtZj_[cluster_i].clear();
 					LInvZtZj_cluster_i = std::vector<T_mat>(num_comps_total_);
 				}
+				// The trace term sigma_j^2 * tr(Psi^-1 Z_j Z_j^T) of component j equals tr(E_j^T Z^T R^-1 Z M^-1 E_j) with
+				//	M = Sigma^-1 + Z^T R^-1 Z and the columns E_j of the identity matrix that belong to component j, since
+				//	Z^T R^-1 Z_j = (M - Sigma^-1) E_j. This needs M^-1 only on the sparsity pattern of Z^T R^-1 Z. L^-1 P Z^T R^-1 Z_j,
+				//	whose fill-in can be large, is calculated only if it is saved for the Fisher information or if M is diagonal
+				const bool calc_LInvZtZj = save_psi_inv_for_FI || (num_re_group_total_ == 1 && num_comps_total_ == 1);
+				vec_t diag_ZtZ_MInv;
 				for (int j = 0; j < num_comps_total_; ++j) {
 					if (NeedCovParGrad(ind_par_[j])) {
 						vec_t y_tilde_j, y_tilde2_j;
@@ -2934,27 +3127,37 @@ namespace GPBoost {
 								y_tilde2_j = (*Z_j).transpose() * y_tilde2_[cluster_i];
 							}
 						}
-						double yTPsiIGradPsiPsiIy = y_tilde_j.transpose() * y_tilde_j - 2. * (double)(y_tilde_j.transpose() * y_tilde2_j) + y_tilde2_j.transpose() * y_tilde2_j;
+						double yTPsiIGradPsiPsiIy = (y_tilde_j - y_tilde2_j).squaredNorm();
 						yTPsiIGradPsiPsiIy *= cov_pars[j + 1];
-						T_mat LInvZtZj;
-						if (num_re_group_total_ == 1 && num_comps_total_ == 1) {//only one random effect -> ZtZ_ == ZtZj_ and L_inv are diagonal  
-							LInvZtZj = ZtZ_[cluster_i];
-							LInvZtZj.diagonal().array() /= sqrt_diag_SigmaI_plus_ZtZ_[cluster_i].array();
-						}
-						else {
-							// Note: the following is often the bottleneck (= slower than Cholesky dec.) when there are multiple REs and the number of random effects is large
-							if (CholeskyHasPermutation<T_chol>(chol_facts_[cluster_i])) {
-								TriangularSolve<T_mat, sp_mat_t, T_mat>(chol_facts_[cluster_i].CholFactMatrix(), P_ZtZj_[cluster_i][j], LInvZtZj, false);
+						double trace_PsiInvGradPsi;
+						if (calc_LInvZtZj) {
+							T_mat LInvZtZj;
+							if (num_re_group_total_ == 1 && num_comps_total_ == 1) {//only one random effect -> ZtZ_ == ZtZj_ and L_inv are diagonal
+								LInvZtZj = ZtZ_[cluster_i];
+								LInvZtZj.diagonal().array() /= sqrt_diag_SigmaI_plus_ZtZ_[cluster_i].array();
 							}
 							else {
-								TriangularSolve<T_mat, sp_mat_t, T_mat>(chol_facts_[cluster_i].CholFactMatrix(), ZtZj_[cluster_i][j], LInvZtZj, false);
+								// Note: the following is often the bottleneck (= slower than Cholesky dec.) when there are multiple REs and the number of random effects is large
+								if (CholeskyHasPermutation<T_chol>(chol_facts_[cluster_i])) {
+									TriangularSolve<T_mat, sp_mat_t, T_mat>(chol_facts_[cluster_i].CholFactMatrix(), P_ZtZj_[cluster_i][j], LInvZtZj, false);
+								}
+								else {
+									TriangularSolve<T_mat, sp_mat_t, T_mat>(chol_facts_[cluster_i].CholFactMatrix(), ZtZj_[cluster_i][j], LInvZtZj, false);
+								}
 							}
+							if (save_psi_inv_for_FI) {//save for latter use when calculating the Fisher information
+								LInvZtZj_cluster_i[j] = LInvZtZj;
+							}
+							trace_PsiInvGradPsi = Zj_square_sum_[cluster_i][j] - LInvZtZj.squaredNorm();
+							trace_PsiInvGradPsi *= cov_pars[j + 1];
 						}
-						if (save_psi_inv_for_FI) {//save for latter use when calculating the Fisher information
-							LInvZtZj_cluster_i[j] = LInvZtZj;
+						else {
+							if (diag_ZtZ_MInv.size() == 0) {
+								CalcDiagSymMatTimesInverse<T_chol>(chol_facts_[cluster_i], ZtZ_[cluster_i], diag_ZtZ_MInv);
+							}
+							const int first_re = cum_num_rand_eff_[cluster_i][j];
+							trace_PsiInvGradPsi = diag_ZtZ_MInv.segment(first_re, cum_num_rand_eff_[cluster_i][j + 1] - first_re).sum();
 						}
-						double trace_PsiInvGradPsi = Zj_square_sum_[cluster_i][j] - LInvZtZj.squaredNorm();
-						trace_PsiInvGradPsi *= cov_pars[j + 1];
 						grad_cov_aux_par[first_cov_par + j] += -1. * yTPsiIGradPsiPsiIy / cov_pars[0] / 2. + trace_PsiInvGradPsi / 2.;
 					}// end NeedCovParGrad(ind_par_[j])
 				}//end loop over comps
@@ -3019,7 +3222,7 @@ namespace GPBoost {
 								y_tilde2_j = (*Z_j).transpose() * y_tilde2_[cluster_i];
 							}
 						}
-						double yTPsiIGradPsiPsiIy = y_tilde_j.transpose() * y_tilde_j - 2. * (double)(y_tilde_j.transpose() * y_tilde2_j) + y_tilde2_j.transpose() * y_tilde2_j;
+						double yTPsiIGradPsiPsiIy = (y_tilde_j - y_tilde2_j).squaredNorm();
 						yTPsiIGradPsiPsiIy *= cov_pars[j + 1];
 						//-dSigma^(-1)/dtheta_j
 						vec_t neg_SigmaI_deriv = vec_t::Zero(cum_num_rand_eff_[cluster_i][num_comps_total_]);
@@ -3041,7 +3244,7 @@ namespace GPBoost {
 							double tr_PI_P_deriv = zt_PI_P_deriv_PI_z.mean();
 							//optimal c
 							double c_opt;
-							CalcOptimalC(zt_SigmaI_plus_ZtZ_inv_SigmaI_deriv_PI_z, zt_PI_P_deriv_PI_z, trace_PsiInvGradPsi, tr_PI_P_deriv, c_opt);
+							CalcOptimalC(zt_SigmaI_plus_ZtZ_inv_SigmaI_deriv_PI_z, zt_PI_P_deriv_PI_z, c_opt);
 							trace_PsiInvGradPsi += c_opt * (tr_D_inv_SigmaI_deriv - tr_PI_P_deriv);
 						}
 						trace_PsiInvGradPsi += cum_num_rand_eff_[cluster_i][j + 1] - cum_num_rand_eff_[cluster_i][j]; //tr(Sigma)^(-1) dSigma/dtheta_j)
@@ -3143,6 +3346,34 @@ namespace GPBoost {
 		}
 
 		/*!
+		* \brief True if the covariance parameter 'par_index' is estimated, false if it is held fixed (see 'estimate_cov_par_index')
+		* \param par_index Index of a covariance parameter, the nugget effect variance of a Gaussian likelihood having the index 0
+		*/
+		bool CovParIsEstimated(int par_index) const {
+			return(par_index >= (int)estimate_cov_par_index_.size() || estimate_cov_par_index_[par_index] > 0);
+		}
+
+		/*!
+		* \brief Set the covariance parameters that are not estimated to their values in 'cov_pars_fixed'. The optimizers work on the
+		*		logarithm of the covariance parameters (on the transformed scale, see 'TransformCovPars'), but not of those that are not
+		*		estimated: these keep their values, which can thus also be zero, infinite, or negative on the transformed scale (e.g.,
+		*		beta = 0 or 1, alpha = 1, or a smoothness nu >= 'MAX_ESTIMATED_MATERN_SHAPE' of the 'space_time_gneiting' covariance
+		*		function and gamma = 1 of 'space_time_gneiting_powered_exponential'), where the logarithm is not finite or not defined
+		* \param cov_pars_fixed Covariance parameters from which the values of the parameters that are not estimated are taken
+		* \param first_par Index of the first covariance parameter that is set (1 if the error variance is profiled out, else 0)
+		* \param[out] cov_pars Covariance parameters (possibly followed by auxiliary parameters, which are not changed)
+		*/
+		void SetFixedCovPars(const vec_t& cov_pars_fixed,
+			int first_par,
+			vec_t& cov_pars) const {
+			for (int i = first_par; i < num_cov_par_ && i < (int)cov_pars.size(); ++i) {
+				if (!CovParIsEstimated(i)) {
+					cov_pars[i] = cov_pars_fixed[i];
+				}
+			}
+		}
+
+		/*!
 		* \brief Return num_covariates_
 		* \return num_covariates_
 		*/
@@ -3202,6 +3433,14 @@ namespace GPBoost {
 			return likelihood_[unique_clusters_[0]]->GetAuxPars();
 		}
 
+		/*!
+		* \brief Limit initial values of additional likelihood parameters that come from an auxiliary model without the random effects
+		* \param[out] aux_pars Additional likelihood parameters
+		*/
+		void LimitInitialAuxParsFromModelWithoutRandomEffects(double* aux_pars) const {
+			likelihood_.at(unique_clusters_[0])->LimitInitialAuxParsFromModelWithoutRandomEffects(aux_pars);
+		}
+
 		void WarnIfTweediePowerAtBoundary() const {
 			likelihood_.at(unique_clusters_[0])->WarnIfTweediePowerAtBoundary();
 		}
@@ -3213,6 +3452,12 @@ namespace GPBoost {
 		void SetAuxPars(const double* aux_pars) {
 			for (const auto& cluster_i : unique_clusters_) {
 				likelihood_[cluster_i]->SetAuxPars(aux_pars);
+			}
+		}
+
+		void SetAuxParsHaveBeenSet(bool aux_pars_have_been_set) {
+			for (const auto& cluster_i : unique_clusters_) {
+				likelihood_[cluster_i]->SetAuxParsHaveBeenSet(aux_pars_have_been_set);
 			}
 		}
 
@@ -3305,6 +3550,7 @@ namespace GPBoost {
 		*/
 		void CalcCovFactorOrModeAndNegLL(const vec_t& cov_pars_in,
 			const double* fixed_effects) {
+			GPB_PHASE_TIMER("nll_evaluation");
 			vec_t cov_pars;
 			MaybeKeepVarianceConstant(cov_pars_in, cov_pars);
 			ApplyGaussianNuggetLowerBound(cov_pars, "evaluating the Gaussian likelihood");
@@ -3323,6 +3569,13 @@ namespace GPBoost {
 				neg_log_likelihood_ = -CalcModePostRandEffCalcMLL(fixed_effects, true);//calculate mode and approximate marginal likelihood
 			}//end not gauss_likelihood_
 		}//end CalcCovFactorOrModeAndNegLL
+
+		/*!
+		* \brief True if the covariates enter the linear predictor of the set of fixed effects 'igp', see 'set_fixed_effects_with_covariates_'
+		*/
+		bool CovariatesEnterSetFixedEffects(int igp) const {
+			return set_fixed_effects_with_covariates_ < 0 || igp == set_fixed_effects_with_covariates_;
+		}
 
 		/*!
 		* \brief Update fixed effects with new linear regression coefficients
@@ -3346,7 +3599,12 @@ namespace GPBoost {
 			else {
 				fixed_effects_vec = vec_t(num_data_ * num_sets_fixed_effects_);
 				for (int igp = 0; igp < num_sets_fixed_effects_; ++igp) {
-					fixed_effects_vec.segment(igp * num_data_, num_data_) = X_ * (beta.segment(num_covariates_ * igp, num_covariates_));
+					if (CovariatesEnterSetFixedEffects(igp)) {
+						fixed_effects_vec.segment(igp * num_data_, num_data_) = X_ * (beta.segment(num_covariates_ * igp, num_covariates_));
+					}
+					else {
+						fixed_effects_vec.segment(igp * num_data_, num_data_).setZero();
+					}
 				}
 				if (fixed_effects != nullptr) {//add external fixed effects to linear predictor
 #pragma omp parallel for schedule(static)
@@ -3376,6 +3634,7 @@ namespace GPBoost {
 			bool CalcYAux_already_done,
 			bool CalcYtilde_already_done,
 			bool redetermine_neighbors_vecchia) {
+			GPB_PHASE_TIMER("gauss_nll");
 			CHECK(gauss_likelihood_);
 			CHECK(!(CalcYAux_already_done && !CalcCovFactor_already_done));// CalcYAux_already_done && !CalcCovFactor_already_done makes no sense
 			if (fixed_effects != nullptr) {
@@ -3399,9 +3658,7 @@ namespace GPBoost {
 			if (!CalcCovFactor_already_done) {
 				SetCovParsComps(cov_pars_vec_eval);
 				if (redetermine_neighbors_vecchia) {
-					if (ShouldRedetermineNearestNeighborsVecchiaInducingPointsFITC(true)) {
-						RedetermineNearestNeighborsVecchiaInducingPointsFITC(true);//called if gp_approx_ == "vecchia" or  gp_approx_ == "full_scale_vecchia" and neighbors are selected based on correlations and not distances or gp_approx_ == "fitc" with ard kernel
-					}
+					RedetermineNearestNeighborsVecchiaInducingPointsFITCForGivenPars();
 				}
 				CalcCovFactor(true, 1.);//Create covariance matrix and factorize it
 			}
@@ -3423,12 +3680,12 @@ namespace GPBoost {
 				else {
 					if (gp_approx_ == "fitc" || gp_approx_ == "full_scale_tapering" || gp_approx_ == "full_scale_vecchia") {
 						if (matrix_inversion_method_ == "cholesky") {//Cholesky
-							log_det_Psi_ -= 2. * (((den_mat_t)GetForCluster(chol_fact_sigma_ip_, cluster_i, 0).matrixL()).diagonal().array().log().sum());
-							log_det_Psi_ += 2. * (((den_mat_t)chol_fact_sigma_woodbury_[cluster_i].matrixL()).diagonal().array().log().sum());
+							log_det_Psi_ -= 2. * LogDetCholFactor(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0));
+							log_det_Psi_ += 2. * LogDetCholFactor(chol_fact_sigma_woodbury_[cluster_i]);
 							////alternative way for calculating determinants with Woodbury (does not solve numerical stability issue, 05.06.2024)
 							//log_det_Psi_ += 2. * (((den_mat_t)chol_fact_sigma_woodbury_stable_[cluster_i].matrixL()).diagonal().array().log().sum());
 							if (gp_approx_ == "full_scale_tapering") {
-								log_det_Psi_ += 2. * (((T_mat)chol_fact_resid_[cluster_i].matrixL()).diagonal().array().log().sum());
+								log_det_Psi_ += 2. * LogDetCholFactor(chol_fact_resid_[cluster_i]);
 							}
 							else if (gp_approx_ == "full_scale_vecchia") {
 								log_det_Psi_ -= D_inv_rm_[cluster_i][0].diagonal().array().log().sum();
@@ -3500,8 +3757,8 @@ namespace GPBoost {
 							log_det_Psi_ += log_det_Psi_stoch;
 							// Correction for Preconditioner (necessary if using preconditioner)
 							if (cg_preconditioner_type_ == "fitc") {
-								log_det_Psi_ -= 2. * (((den_mat_t)GetForCluster(chol_fact_sigma_ip_preconditioner_, cluster_i, 0).matrixL()).diagonal().array().log().sum());
-								log_det_Psi_ += 2. * (((den_mat_t)chol_fact_woodbury_preconditioner_[cluster_i].matrixL()).diagonal().array().log().sum());
+								log_det_Psi_ -= 2. * LogDetCholFactor(GetForCluster(chol_fact_sigma_ip_preconditioner_, cluster_i, 0));
+								log_det_Psi_ += 2. * LogDetCholFactor(chol_fact_woodbury_preconditioner_[cluster_i]);
 								log_det_Psi_ -= diagonal_approx_inv_preconditioner_[cluster_i].array().log().sum();
 							}
 						}//end Conjugate Gradient
@@ -3518,7 +3775,7 @@ namespace GPBoost {
 							else {
 								log_det_Psi_ += LogDetR(cluster_i);
 								if (matrix_inversion_method_ == "cholesky") {
-									log_det_Psi_ += (2. * chol_facts_[cluster_i].CholFactMatrix().diagonal().array().log().sum());
+									log_det_Psi_ += 2. * LogDetCholFactor(chol_facts_[cluster_i]);
 								}//end cholesky
 								else if (matrix_inversion_method_ == "iterative") {
 									// Sample probe vectors
@@ -3613,7 +3870,7 @@ namespace GPBoost {
 							}
 						}
 						else {
-							log_det_Psi_ += (2. * chol_facts_[cluster_i].CholFactMatrix().diagonal().array().log().sum());
+							log_det_Psi_ += 2. * LogDetCholFactor(chol_facts_[cluster_i]);
 						}
 					}
 				}//end not "vecchia"
@@ -3692,9 +3949,7 @@ namespace GPBoost {
 					const vec_t cov_pars_vec = Eigen::Map<const vec_t>(cov_pars, num_cov_par_);
 					SetCovParsComps(cov_pars_vec);
 					if (redetermine_neighbors_vecchia) {
-						if (ShouldRedetermineNearestNeighborsVecchiaInducingPointsFITC(true)) {
-							RedetermineNearestNeighborsVecchiaInducingPointsFITC(true);//called if gp_approx_ == "vecchia" or  gp_approx_ == "full_scale_vecchia" and neighbors are selected based on correlations and not distances or gp_approx_ == "fitc" with ard kernel
-						}
+						RedetermineNearestNeighborsVecchiaInducingPointsFITCForGivenPars();
 					}
 					CalcCovFactor(true, 1.);
 				}//end InitializeModeCovMat
@@ -3717,6 +3972,9 @@ namespace GPBoost {
 			const double* fixed_effects,
 			bool InitializeModeCovMat,
 			bool CalcModePostRandEff_already_done) {
+			// The evaluation does not replace the response variable data on which the predictions of the model are conditioned
+			RestoreResponse restore_response(*this);
+			restore_response.SaveIfReplaced(y_data, fixed_effects);
 			if (gauss_likelihood_) {
 				EvalNegLogLikelihoodGauss(y_data, cov_pars, fixed_effects, negll,
 					false, false, false, true);
@@ -3815,7 +4073,8 @@ namespace GPBoost {
 		}// end CalcGradientF
 
 		/*!
-		* \brief Set the data used for making predictions (useful if the same data is used repeatedly, e.g., in validation of GPBoost)
+		* \brief Set the data used for making predictions (useful if the same data is used repeatedly, e.g., in validation of GPBoost).
+		*		Data that is not given is kept if the number of data points is the same as before, and removed otherwise
 		* \param num_data_pred Number of data points for which predictions are made
 		* \param cluster_ids_data_pred IDs / labels indicating independent realizations of Gaussian processes (same values = same process realization) for which predictions are to be made
 		* \param re_group_data_pred Labels of group levels for the grouped random effects in column-major format (i.e. first the levels for the first effect, then for the second, etc.). Every group label needs to end with the null character '\0'
@@ -3847,6 +4106,16 @@ namespace GPBoost {
 			if (!(gp_coords_data_pred == nullptr && re_group_data_pred == nullptr && re_group_rand_coef_data_pred == nullptr
 				&& cluster_ids_data_pred == nullptr && gp_rand_coef_data_pred == nullptr && covariate_data_pred == nullptr)) {
 				CHECK(num_data_pred > 0);
+				CheckNumDataTimesNumColumns(num_data_pred);
+				// Saved data for another number of points does not belong to the new data, also the parts that are not given anew
+				if (num_data_pred != num_data_pred_) {
+					cluster_ids_data_pred_.clear();
+					re_group_levels_pred_.clear();
+					re_group_rand_coef_data_pred_.clear();
+					gp_coords_data_pred_.clear();
+					gp_rand_coef_data_pred_.clear();
+					covariate_data_pred_.clear();
+				}
 				num_data_pred_ = num_data_pred;
 			}
 			if (cluster_ids_data_pred != nullptr) {
@@ -3867,7 +4136,7 @@ namespace GPBoost {
 				gp_rand_coef_data_pred_ = std::vector<double>(gp_rand_coef_data_pred, gp_rand_coef_data_pred + num_data_pred * num_gp_rand_coef_);
 			}
 			if (covariate_data_pred != nullptr) {
-				covariate_data_pred_ = std::vector<double>(covariate_data_pred, covariate_data_pred + num_data_pred * num_covariates_);
+				covariate_data_pred_ = std::vector<double>(covariate_data_pred, covariate_data_pred + (int64_t)num_data_pred * num_covariates_);
 			}
 			if (gp_approx_ == "vecchia" || gp_approx_ == "full_scale_vecchia") {
 				if (vecchia_pred_type != nullptr) {
@@ -3918,6 +4187,149 @@ namespace GPBoost {
 		}//end SetPredictionData
 
 		/*!
+		* \brief Number of location parameter blocks whose predictions are written on the output of 'Predict': all blocks
+		*		(num_sets_fixed_effects_) for the latent location parameters, and one block for the response variable
+		* \param predict_response If true, the response variable is predicted, otherwise the latent location parameters
+		*/
+		int NumBlocksPredOutput(bool predict_response) const {
+			return(predict_response ? 1 : num_sets_fixed_effects_);
+		}
+
+		/*!
+		* \brief True if a prediction needs the predictive variances of the latent variables: if they are requested, or if the
+		*		response variable is predicted and its predictive mean depends on them (most non-Gaussian likelihoods)
+		*/
+		bool NeedPredLatentVar(bool predict_var,
+			bool predict_response) const {
+			return(predict_var || (!gauss_likelihood_ && predict_response && likelihood_.at(unique_clusters_[0])->NeedPredLatentVarForResponseMean()));
+		}
+
+		/*!
+		* \brief True if some prediction points belong to a cluster with observed data
+		* \param num_data_pred Number of prediction points
+		* \param cluster_ids_data_pred Cluster IDs of the prediction points (nullptr: all points belong to cluster 0)
+		*/
+		bool PredForObservedData(data_size_t num_data_pred,
+			const data_size_t* cluster_ids_data_pred) const {
+			// The keys of 'num_data_per_cluster_' are the clusters with observed data
+			if (cluster_ids_data_pred == nullptr) {
+				return(num_data_per_cluster_.count(0) > 0);
+			}
+			for (data_size_t i = 0; i < num_data_pred; ++i) {
+				if (num_data_per_cluster_.count(cluster_ids_data_pred[i]) > 0) {
+					return(true);
+				}
+			}
+			return(false);
+		}
+
+		/*!
+		* \brief Fatal error if the positions in the coordinates, the data of random coefficients, or the fixed effects of several sets,
+		*		which are calculated with int, can exceed the largest int. Many covariates for a linear predictor are supported
+		* \param num_data Number of data points (rows of these data)
+		*/
+		void CheckNumDataTimesNumColumns(data_size_t num_data) const {
+			const int num_columns = std::max({ dim_gp_coords_, num_gp_rand_coef_, num_re_group_rand_coef_, num_sets_fixed_effects_ });
+			if ((int64_t)num_data * num_columns > std::numeric_limits<int>::max()) {
+				Log::REFatal("The number of data points (%d) times the number of coordinates, of covariate data for random coefficients, "
+					"or of sets of fixed effects (%d) exceeds the largest integer (%d) ", num_data, num_columns, std::numeric_limits<int>::max());
+			}
+		}
+
+		/*!
+		* \brief Fatal error if a prediction simulates too many vectors for the predictive (co-)variances and the posterior
+		*		samples. This is done at the start of 'Predict()', and it can also be done before the memory for the output of
+		*		'Predict()' is allocated
+		* \param num_data_pred Number of data points for which predictions are made
+		* \param predict_cov_mat If true, the predictive/conditional covariance matrix is calculated
+		* \param predict_var If true, the predictive/conditional variances are calculated
+		* \param predict_response If true, the response variable (label) is predicted, otherwise the latent random effects
+		* \param sample_posterior If true, posterior samples are generated
+		* \param num_post_samples Number of posterior samples
+		* \param cluster_ids_data_pred IDs / labels indicating independent realizations of Gaussian processes (same values = same process realization) for which predictions are to be made
+		* \param use_saved_data If true, the previously set prediction data is used, and num_data_pred and cluster_ids_data_pred are ignored
+		*/
+		void CheckNumSimulatedVectorsPred(data_size_t num_data_pred,
+			bool predict_cov_mat,
+			bool predict_var,
+			bool predict_response,
+			bool sample_posterior,
+			int num_post_samples,
+			const data_size_t* cluster_ids_data_pred,
+			bool use_saved_data) const {
+			if (use_saved_data) {
+				num_data_pred = num_data_pred_;
+				cluster_ids_data_pred = nullptr;
+				if (!cluster_ids_data_pred_.empty()) {
+					cluster_ids_data_pred = cluster_ids_data_pred_.data();
+				}
+			}
+			// Only the iterative methods and the stochastic version of the full-scale tapering approximation with a Cholesky
+			//	decomposition simulate the predictive (co-)variances, and only for clusters with observed data
+			bool var_pred_is_simulated = matrix_inversion_method_ == "iterative" ||
+				(gp_approx_ == "full_scale_tapering" && calc_pred_cov_var_FSA_cholesky_ == "stochastic_stable");
+			int num_sim_var_pred = 0;
+			if ((predict_cov_mat || NeedPredLatentVar(predict_var, predict_response)) && var_pred_is_simulated &&
+				PredForObservedData(num_data_pred, cluster_ids_data_pred)) {
+				num_sim_var_pred = nsim_var_pred_;
+			}
+			int num_sim_post_samples = 0;
+			if (sample_posterior) {
+				if (num_post_samples < 1) {
+					Log::REFatal("The number of posterior samples needs to be positive, but it is %d ", num_post_samples);
+				}
+				num_sim_post_samples = num_post_samples;
+			}
+			// The simulated vectors have int indices, and they are simulated in batches of 16 vectors per thread. The limit
+			//	leaves room for the end of the last batch
+			const int max_num_sim_vectors = 1 << 30;
+			if ((int64_t)num_sim_var_pred + num_sim_post_samples > max_num_sim_vectors) {
+				Log::REFatal("The number of simulated vectors for the predictive (co-)variances (%d, 'nsim_var_pred') plus the "
+					"number of posterior samples (%d) exceeds the maximum of %d ", num_sim_var_pred, num_sim_post_samples, max_num_sim_vectors);
+			}
+		}
+
+		/*!
+		* \brief Calculate the predictive means and variances of the location parameter blocks that are related to fixed
+		*		effects only (blocks num_sets_re_, ..., num_sets_fixed_effects_ - 1, e.g., the log-error variance for
+		*		'gaussian_heteroscedastic'). These blocks are deterministic given the fixed effects, i.e., their predictive
+		*		variances are zero
+		* \param cluster_i Index / label of the cluster for which predictions are made
+		* \param num_data_pred Total number of prediction points (over all clusters)
+		* \param data_indices_per_cluster_pred Keys: labels of independent clusters, values: vectors with indices of the prediction points of every cluster
+		* \param num_data_per_cluster_pred Keys: labels of independent clusters, values: number of prediction points per cluster
+		* \param mu Linear regression predictor (only used if 'has_covariates_')
+		* \param fixed_effects_pred Externally provided fixed effects for the prediction points
+		* \param[out] mean_pred_id Predictive means of the location parameter blocks of this cluster
+		* \param[out] var_pred_id Predictive variances of the location parameter blocks of this cluster
+		*/
+		void PredictFixedEffectsOnlyBlocks(data_size_t cluster_i,
+			data_size_t num_data_pred,
+			std::map<data_size_t, std::vector<int>>& data_indices_per_cluster_pred,
+			std::map<data_size_t, int>& num_data_per_cluster_pred,
+			const vec_t& mu,
+			const double* fixed_effects_pred,
+			std::map<int, vec_t>& mean_pred_id,
+			std::map<int, vec_t>& var_pred_id) const {
+			for (int igp = num_sets_re_; igp < num_sets_fixed_effects_; ++igp) {
+				mean_pred_id[igp] = vec_t::Zero(num_data_per_cluster_pred[cluster_i]);
+				var_pred_id[igp] = vec_t::Zero(num_data_per_cluster_pred[cluster_i]);
+				if (fixed_effects_pred != nullptr) {
+#pragma omp parallel for schedule(static)
+					for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
+						mean_pred_id[igp][i] += fixed_effects_pred[data_indices_per_cluster_pred[cluster_i][i] + (int64_t)num_data_pred * igp];
+					}
+				}
+				if (has_covariates_) {
+#pragma omp parallel for schedule(static)
+					for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
+						mean_pred_id[igp][i] += mu[data_indices_per_cluster_pred[cluster_i][i] + (int64_t)num_data_pred * igp];
+					}
+				}
+			}
+		}//end PredictFixedEffectsOnlyBlocks
+
+		/*!
 		* \brief Calculate predictions for a cluster ('cluster_ids_pred') for which there is no observed data.
 		*		The predictive distribution of the latent random effects / GPs is then their prior, and everything
 		*		is calculated from the prediction data of this cluster only. In particular, none of the containers
@@ -3965,11 +4377,7 @@ namespace GPBoost {
 			// The random number generator (used, e.g., for selecting inducing points and for the ordering and the neighbors of
 			//	a Vecchia approximation) is seeded for every call, such that the predictions for a new cluster do not depend on
 			//	previous calls, and its previous state is restored afterwards
-			struct RestoreRNG {
-				RNG_t& rng;
-				const RNG_t state;
-				~RestoreRNG() { rng = state; }
-			} restore_rng{ rng_, rng_ };
+			RestoreRNG restore_rng{ rng_, rng_ };
 			std::seed_seq seed_seq_new_cluster{ (uint32_t)seed_rng_, (uint32_t)cluster_i };
 			rng_ = RNG_t(seed_seq_new_cluster);
 			if (grouped_RE_and_vecchia_GP_) {
@@ -4017,7 +4425,7 @@ namespace GPBoost {
 							entries_init_B_cluster_i, z_outer_z_obs_neighbors_cluster_i, only_one_GP_calculations_on_RE_scale_dummy, has_duplicates_coords_,
 							"none", num_neighbors_pred_, vecchia_neighbor_selection_, false, rng_, num_gp_rand_coef_, num_gp_total_, num_comps_total_, gauss_likelihood_,
 							re_comp_gp_clus0->CovFunctionName(), re_comp_gp_clus0->CovFunctionShape(), re_comp_gp_clus0->CovFunctionOrder(), re_comp_gp_clus0->CovFunctionTaperRange(), re_comp_gp_clus0->CovFunctionTaperShape(),
-							gp_approx_ == "tapering", save_distances_isotropic_cov_fct_Vecchia_, gp_approx_, nearest_neighbors_determined, GPU_use_, grouped_RE_and_vecchia_GP_);//TODO: maybe also use ordering for making predictions? (need to check that there are not errors)
+							gp_approx_ == "tapering", save_distances_isotropic_cov_fct_Vecchia_, nearest_neighbors_determined, GPU_use_, grouped_RE_and_vecchia_GP_);//TODO: maybe also use ordering for making predictions? (need to check that there are not errors)
 						// Duplicate coordinates are collapsed to unique locations for non-Gaussian likelihoods
 						num_REs_pred = re_comps_vecchia_cluster_i[0]->GetNumUniqueREs();
 						if (num_REs_pred != num_data_per_cluster_pred[cluster_i]) {
@@ -4038,7 +4446,7 @@ namespace GPBoost {
 						if (re_comp_gp_clus0->RedetermineVecchiaNeighborsInTransformedSpace() || vecchia_neighbor_selection_ == "correlation") {//determine nearest neighbors when using correlation-based approach
 							UpdateNearestNeighbors(re_comps_vecchia_cluster_i, nearest_neighbors_cluster_i,
 								entries_init_B_cluster_i, num_neighbors_pred_, vecchia_neighbor_selection_, rng_,
-								has_duplicates_coords_, false, gauss_likelihood_, gp_approx_, chol_ip_cross_cov_unused,
+								has_duplicates_coords_, false, gauss_likelihood_, gp_approx_, chol_ip_cross_cov_unused, nullptr,
 								dist_obs_neighbors_cluster_i, dist_between_neighbors_cluster_i, z_outer_z_obs_neighbors_cluster_i,
 								save_distances_isotropic_cov_fct_Vecchia_, GPU_use_);
 							nearest_neighbors_determined = true;
@@ -4127,16 +4535,16 @@ namespace GPBoost {
 							re_comps_cross_cov_cluster_i[j]->SetCovPars(pars);
 							re_comps_ip_cluster_i[j]->CalcSigma();
 							den_mat_t sigma_ip_stable = *(re_comps_ip_cluster_i[j]->GetZSigmaZt());
-							sigma_ip_stable.diagonal().array() *= JITTER_MULT_IP_FITC_FSA;
+							sigma_ip_stable.diagonal().array() *= JitterMultInducingPoints(sigma_ip_stable, gauss_likelihood_);
 							// Marginal variances at the prediction points. For 'fitc', they are the diagonal of psi, which the diagonal
-							//	correction of the predictive process restores, and they contain the jitter of the inducing point matrix
-							//	as this correction does. For 'full_scale_tapering', the diagonal of psi is also the marginal variance
+							//	correction of the predictive process restores; they are those without the jitter of the inducing point matrix,
+							//	as in the estimation. For 'full_scale_tapering', the diagonal of psi is also the marginal variance
 							//	since the taper function is one on the diagonal
 							vec_t marginal_var;
 							if (only_diag_of_psi || gp_approx_ == "fitc") {
 								marginal_var = vec_t::Zero(re_comps_cross_cov_cluster_i[j]->GetNumUniqueREs());
 								if (gp_approx_ == "fitc" && re_comps_cross_cov_cluster_i[j]->VarianceOnDiagonal()) {
-									marginal_var.array() += sigma_ip_stable.coeffRef(0, 0);
+									marginal_var.array() += (*(re_comps_ip_cluster_i[j]->GetZSigmaZt())).coeff(0, 0);// without jitter
 								}
 								else {
 #pragma omp parallel for schedule(static)
@@ -4202,7 +4610,7 @@ namespace GPBoost {
 							re_comps_ip_cluster_i[j]->CalcSigma();
 							re_comps_cross_cov_cluster_i[j]->CalcSigma();
 							den_mat_t sigma_ip_stable = *(re_comps_ip_cluster_i[j]->GetZSigmaZt());
-							sigma_ip_stable.diagonal().array() *= JITTER_MULT_IP_FITC_FSA;
+							sigma_ip_stable.diagonal().array() *= JitterMultInducingPoints(sigma_ip_stable, gauss_likelihood_);
 							chol_den_mat_t chol_fact_sigma_ip;
 							chol_fact_sigma_ip.compute(sigma_ip_stable);
 							den_mat_t cross_cov = *(re_comps_cross_cov_cluster_i[j]->GetZSigmaZt());
@@ -4221,7 +4629,7 @@ namespace GPBoost {
 						// Cholesky factor of the inducing point matrix and the corresponding cross-covariance. These are
 						// calculated here since the member variables have no entry for a cluster without observed data
 						den_mat_t sigma_ip_stable_pred = *(re_comps_ip_cluster_i[0]->GetZSigmaZt());
-						sigma_ip_stable_pred.diagonal().array() *= JITTER_MULT_IP_FITC_FSA;
+						sigma_ip_stable_pred.diagonal().array() *= JitterMultInducingPoints(sigma_ip_stable_pred, gauss_likelihood_);
 						chol_den_mat_t chol_fact_sigma_ip_pred;
 						chol_fact_sigma_ip_pred.compute(sigma_ip_stable_pred);
 						den_mat_t chol_ip_cross_cov_pred = (*(re_comps_cross_cov_cluster_i[0]->GetZSigmaZt())).transpose();
@@ -4244,7 +4652,7 @@ namespace GPBoost {
 							entries_init_B_cluster_i, z_outer_z_obs_neighbors_cluster_i, only_one_GP_calculations_on_RE_scale_dummy, has_duplicates_coords_,
 							"none", num_neighbors_pred_, vecchia_neighbor_selection_, false, rng_, num_gp_rand_coef_, num_gp_total_, num_comps_total_, gauss_likelihood_,
 							re_comp_gp_clus0->CovFunctionName(), re_comp_gp_clus0->CovFunctionShape(), re_comp_gp_clus0->CovFunctionOrder(), re_comp_gp_clus0->CovFunctionTaperRange(), re_comp_gp_clus0->CovFunctionTaperShape(),
-							gp_approx_ == "tapering", save_distances_isotropic_cov_fct_Vecchia_, gp_approx_, nearest_neighbors_determined, GPU_use_, grouped_RE_and_vecchia_GP_);//TODO: maybe also use ordering for making predictions? (need to check that there are not errors)
+							gp_approx_ == "tapering", save_distances_isotropic_cov_fct_Vecchia_, nearest_neighbors_determined, GPU_use_, grouped_RE_and_vecchia_GP_);//TODO: maybe also use ordering for making predictions? (need to check that there are not errors)
 						if (re_comps_vecchia_cluster_i[0]->GetNumUniqueREs() != num_data_per_cluster_pred[cluster_i]) {
 							Log::REFatal("Duplicates found in the prediction coordinates for the Gaussian process. This is currently not supported "
 								"for the '%s' approximation for non-Gaussian likelihoods ", gp_approx_.c_str());
@@ -4256,7 +4664,7 @@ namespace GPBoost {
 						if (re_comp_gp_clus0->RedetermineVecchiaNeighborsInTransformedSpace() || vecchia_neighbor_selection_ == "residual_correlation") {//determine nearest neighbors when using correlation-based approach
 							UpdateNearestNeighbors(re_comps_vecchia_cluster_i, nearest_neighbors_cluster_i,
 								entries_init_B_cluster_i, num_neighbors_pred_, vecchia_neighbor_selection_, rng_,
-								has_duplicates_coords_, false, gauss_likelihood_, gp_approx_, chol_ip_cross_cov_pred,
+								has_duplicates_coords_, false, gauss_likelihood_, gp_approx_, chol_ip_cross_cov_pred, &chol_fact_sigma_ip_pred,
 								dist_obs_neighbors_cluster_i, dist_between_neighbors_cluster_i, z_outer_z_obs_neighbors_cluster_i,
 								save_distances_isotropic_cov_fct_Vecchia_, GPU_use_);
 							nearest_neighbors_determined = true;
@@ -4379,14 +4787,14 @@ namespace GPBoost {
 				if (fixed_effects_pred != nullptr) {//add externaly provided fixed effects
 #pragma omp parallel for schedule(static)
 					for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-						mean_pred_id[igp][i] += fixed_effects_pred[data_indices_per_cluster_pred[cluster_i][i] + num_data_pred * igp];
+						mean_pred_id[igp][i] += fixed_effects_pred[data_indices_per_cluster_pred[cluster_i][i] + (int64_t)num_data_pred * igp];
 					}
 				}
 				// Add linear regression predictor
 				if (has_covariates_) {
 #pragma omp parallel for schedule(static)
 					for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-						mean_pred_id[igp][i] += mu[data_indices_per_cluster_pred[cluster_i][i] + num_data_pred * igp];
+						mean_pred_id[igp][i] += mu[data_indices_per_cluster_pred[cluster_i][i] + (int64_t)num_data_pred * igp];
 					}
 				}
 				if (predict_var_or_response) {
@@ -4423,73 +4831,55 @@ namespace GPBoost {
 					cov_mat_pred_id = psi;
 				}
 			}//end loop over num_sets_re_
+			if (num_sets_fixed_effects_ > num_sets_re_) {
+				PredictFixedEffectsOnlyBlocks(cluster_i, num_data_pred, data_indices_per_cluster_pred, num_data_per_cluster_pred,
+					mu, fixed_effects_pred, mean_pred_id, var_pred_id);
+			}
 			// Transform to response scale for non-Gaussian likelihoods if needed
 			if (!gauss_likelihood_ && predict_response) {
-				if (num_sets_fixed_effects_ > num_sets_re_) {
-					// Additional location parameter blocks related to fixed effects only (e.g., the log-error variance for 'gaussian_heteroscedastic')
-					// are deterministic given the fixed effects (there are no random effects / GPs for these blocks)
-					for (int igp = num_sets_re_; igp < num_sets_fixed_effects_; ++igp) {
-						mean_pred_id[igp] = vec_t::Zero(num_data_per_cluster_pred[cluster_i]);
-						var_pred_id[igp] = vec_t::Zero(num_data_per_cluster_pred[cluster_i]);
-						if (fixed_effects_pred != nullptr) {
-#pragma omp parallel for schedule(static)
-							for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-								mean_pred_id[igp][i] += fixed_effects_pred[data_indices_per_cluster_pred[cluster_i][i] + num_data_pred * igp];
-							}
-						}
-						if (has_covariates_) {
-#pragma omp parallel for schedule(static)
-							for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-								mean_pred_id[igp][i] += mu[data_indices_per_cluster_pred[cluster_i][i] + num_data_pred * igp];
-							}
-						}
-					}
-				}
 				likelihood_[unique_clusters_[0]]->PredictResponse(mean_pred_id[0], var_pred_id[0], mean_pred_id[1], var_pred_id[1], predict_var, mean_pred_id[2]);
 			}
-			// Write on output
+			// Write on output: the means of all blocks, followed by the covariance matrix of the first block or the variances of all blocks
+			const int num_blocks_out = NumBlocksPredOutput(predict_response);
+			for (int igp = 0; igp < num_blocks_out; ++igp) {
 #pragma omp parallel for schedule(static)
-			for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-				out_predict[data_indices_per_cluster_pred[cluster_i][i]] = mean_pred_id[0][i];
+				for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
+					out_predict[data_indices_per_cluster_pred[cluster_i][i] + (int64_t)num_data_pred * igp] = mean_pred_id[igp][i];
+				}
 			}
-			// Write covariance / variance on output
-			if (!predict_response || gauss_likelihood_) {//this is not done if predict_response==true for non-Gaussian likelihoods 
-				if (predict_cov_mat) {
+			if (predict_cov_mat && (!predict_response || gauss_likelihood_)) {
 #pragma omp parallel for schedule(static)
-					for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {//column index
-						for (int j = 0; j < num_data_per_cluster_pred[cluster_i]; ++j) {//row index
-							out_predict[data_indices_per_cluster_pred[cluster_i][i] * num_data_pred + data_indices_per_cluster_pred[cluster_i][j] + num_data_pred] = cov_mat_pred_id.coeff(j, i);
-						}
+				for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {//column index
+					for (int j = 0; j < num_data_per_cluster_pred[cluster_i]; ++j) {//row index
+						out_predict[(int64_t)data_indices_per_cluster_pred[cluster_i][i] * num_data_pred + data_indices_per_cluster_pred[cluster_i][j] + (int64_t)num_data_pred * num_blocks_out] = cov_mat_pred_id.coeff(j, i);
 					}
-				}//end predict_cov_mat
-				if (predict_var) {
-#pragma omp parallel for schedule(static)
-					for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-						out_predict[data_indices_per_cluster_pred[cluster_i][i] + num_data_pred] = var_pred_id[0][i];
-					}
-				}//end predict_var
-			}//end !predict_response || gauss_likelihood_
-			else { // predict_response && !gauss_likelihood_
-				if (predict_var) {
+				}
+			}//end predict_cov_mat
+			if (predict_var) {
+				for (int igp = 0; igp < num_blocks_out; ++igp) {
 #pragma omp parallel for schedule(static)
 					for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-						out_predict[data_indices_per_cluster_pred[cluster_i][i] + num_data_pred] = var_pred_id[0][i];
+						out_predict[data_indices_per_cluster_pred[cluster_i][i] + (int64_t)num_data_pred * (num_blocks_out + igp)] = var_pred_id[igp][i];
 					}
-				}//end predict_var
-			}//end write covariance / variance on output
+				}
+			}//end predict_var
 
 		}//end PredictNewCluster
 
 		/*!
 		* \brief Make predictions: calculate conditional mean and variances or covariance matrix
-		*		 Note: You should pre-allocate memory for out_predict
-		*			   Its length is equal to num_data_pred if only the conditional mean is predicted (predict_cov_mat==false && predict_var==false)
-		*			   or num_data_pred * (1 + num_data_pred) if the predictive covariance matrix is also calculated (predict_cov_mat==true)
-		*			   or num_data_pred * 2 if predictive variances are also calculated (predict_var==true)
+		*		 Note: You should pre-allocate memory for out_predict. With K = 'NumBlocksPredOutput(predict_response)' (the number
+		*			   of location parameter blocks if predict_response==false, otherwise 1), its length is
+		*			   num_data_pred * K (predictive means, not if sample_prior==true)
+		*			   + num_data_pred * num_data_pred (if predict_cov_mat==true) or num_data_pred * K (if predict_var==true)
+		*			   + num_data_pred * num_post_samples (if sample_posterior==true) + num_data_ * num_prior_samples (if sample_prior==true)
 		* \param cov_pars_pred Covariance parameters of components
 		* \param y_obs Response variable for observed data
 		* \param num_data_pred Number of data points for which predictions are made
-		* \param[out] out_predict Predictive/conditional mean at prediciton points followed by the predictive covariance matrix in column-major format (if predict_cov_mat==true) or the predictive variances (if predict_var==true)
+		* \param[out] out_predict Predictive/conditional means at prediction points of the K blocks (one block after the other) followed by
+		*				the predictive covariance matrix of the first block in column-major format (if predict_cov_mat==true) or the predictive
+		*				variances of the K blocks (if predict_var==true), followed by the posterior samples of the first block (if sample_posterior==true)
+		*				or the prior samples (if sample_prior==true), see above for the lengths
 		* \param calc_cov_factor If true, the covariance matrix of the observed data is factorized otherwise a previously done factorization is used (default=true)
 		* \param predict_cov_mat If true, the predictive/conditional covariance matrix is calculated (default=false) (predict_var and predict_cov_mat cannot be both true)
 		* \param predict_var If true, the predictive/conditional variances are calculated (default=false) (predict_var and predict_cov_mat cannot be both true)
@@ -4531,6 +4921,9 @@ namespace GPBoost {
 			bool use_saved_data,
 			const double* fixed_effects,
 			const double* fixed_effects_pred) {
+			cov_factor_calculated_by_last_prediction_ = false;
+			CheckNumSimulatedVectorsPred(num_data_pred, predict_cov_mat, predict_var, predict_response, sample_posterior,
+				num_post_samples, cluster_ids_data_pred, use_saved_data);
 			//First check whether previously set data should be used and load it if required
 			std::vector<std::vector<re_group_t>> re_group_levels_pred, re_group_levels_pred_orig;//Matrix with group levels for the grouped random effects (re_group_levels_pred[j] contains the levels for RE number j)
 			// Note: re_group_levels_pred_orig is only used for the case (only_one_grouped_RE_calculations_on_RE_scale_ || only_one_grouped_RE_calculations_on_RE_scale_for_prediction_)
@@ -4592,7 +4985,7 @@ namespace GPBoost {
 				CHECK(rank_pred_approx_matrix_lanczos_ > 0);
 			}
 			if ((int)re_group_levels_pred.size() == 0 && num_group_variables_ > 0) {
-				Log::REFatal("Missing grouping data ('group_data_pred') for grouped random effects foDEr making predictions");
+				Log::REFatal("Missing grouping data ('group_data_pred') for grouped random effects for making predictions");
 			}
 			if (re_group_rand_coef_data_pred == nullptr && num_re_group_rand_coef_ > 0) {
 				Log::REFatal("Missing covariate data ('re_group_rand_coef_data_pred') for random coefficients "
@@ -4608,6 +5001,7 @@ namespace GPBoost {
 				Log::REFatal("Missing cluster_id data ('cluster_ids_pred') for making predictions");
 			}
 			CHECK(num_data_pred > 0);
+			CheckNumDataTimesNumColumns(num_data_pred);
 			if (!gauss_likelihood_ && predict_response && predict_cov_mat) {
 				Log::REFatal("Calculation of the predictive covariance matrix is not supported "
 					"when predicting the response variable (label) for non-Gaussian likelihoods");
@@ -4631,30 +5025,13 @@ namespace GPBoost {
 			if (sample_posterior && sample_prior) {
 				Log::REFatal("Cannot sample from prior and posterior simultaneously ");
 			}
-			// Restores the response data of the model when 'Predict' is left, also if an error is thrown
-			struct RestoreResponseAfterPriorSampling {
-				REModelTemplate<T_mat, T_chol>& model;
-				bool active = false;
-				std::map<data_size_t, vec_t> y, Zty, y_aux;
-				std::map<data_size_t, vec_int_t> y_int;
-				bool y_has_been_set = false;
-				bool y_aux_has_been_calculated = false;
-				~RestoreResponseAfterPriorSampling() {
-					if (active) {
-						model.y_.swap(y);
-						model.y_int_.swap(y_int);
-						model.Zty_.swap(Zty);
-						model.y_aux_.swap(y_aux);
-						model.y_has_been_set_ = y_has_been_set;
-						model.y_aux_has_been_calculated_ = y_aux_has_been_calculated;
-						if (!model.gauss_likelihood_) {
-							for (const auto& cluster_i : model.unique_clusters_) {
-								model.likelihood_.at(cluster_i)->InvalidateResponseDependentCaches();
-							}
-						}
-					}
-				}
-			} restore_response{ *this };
+			if (y_obs != nullptr && LightGBM::Common::HasNAOrInf(y_obs, num_data_)) {
+				Log::REFatal("NaN or Inf in response variable / label");
+			}
+			// A response variable or an offset that is given for the prediction does not replace the response variable data on which
+			//	later predictions are conditioned
+			RestoreResponse restore_response(*this);
+			restore_response.SaveIfReplaced(y_obs, fixed_effects);
 			vec_t y_zero_dummy;
 			if (sample_prior) {
 				if (predict_cov_mat || predict_var) {
@@ -4667,27 +5044,13 @@ namespace GPBoost {
 				// Prior samples do not condition on the response variable, but the calculations below expect one. If the model
 				//	has none, a zero response is used, and the response data of the model is restored when 'Predict' is left
 				if (y_obs == nullptr && !y_has_been_set_) {
-					restore_response.y = y_;
-					restore_response.y_int = y_int_;
-					restore_response.Zty = Zty_;
-					restore_response.y_aux = y_aux_;
-					restore_response.y_has_been_set = y_has_been_set_;
-					restore_response.y_aux_has_been_calculated = y_aux_has_been_calculated_;
-					restore_response.active = true;
+					restore_response.Save();
 					y_zero_dummy = vec_t::Zero(num_data_);
 					y_obs = y_zero_dummy.data();
 				}
 			}
-			if (y_obs == nullptr) {
-				if (!y_has_been_set_) {
-					Log::REFatal("Response variable data is not provided and has not been set before");
-				}
-			}
-			else {
-				// Check response variable data
-				if (LightGBM::Common::HasNAOrInf(y_obs, num_data_)) {
-					Log::REFatal("NaN or Inf in response variable / label");
-				}
+			if (y_obs == nullptr && !y_has_been_set_) {
+				Log::REFatal("Response variable data is not provided and has not been set before");
 			}
 			if (num_data_pred > 10000 && predict_cov_mat) {
 				double num_mem_d = ((double)num_data_pred) * ((double)num_data_pred);
@@ -4700,9 +5063,9 @@ namespace GPBoost {
 			if (has_covariates_) {//calculate linear regression term
 				coef = Eigen::Map<const vec_t>(coef_pred, num_covariates_ * num_sets_fixed_effects_);
 				den_mat_t X_pred = Eigen::Map<const den_mat_t>(covariate_data_pred, num_data_pred, num_covariates_);
-				mu = vec_t(num_sets_fixed_effects_ * num_data_pred);
+				mu = vec_t((int64_t)num_sets_fixed_effects_ * num_data_pred);
 				for (int igp = 0; igp < num_sets_fixed_effects_; ++igp) {
-					mu.segment(num_data_pred * igp, num_data_pred) = X_pred * (coef.segment(num_covariates_ * igp, num_covariates_));
+					mu.segment((int64_t)num_data_pred * igp, num_data_pred) = X_pred * (coef.segment(num_covariates_ * igp, num_covariates_));
 				}
 			}
 			vec_t cov_pars = Eigen::Map<const vec_t>(cov_pars_pred, num_cov_par_);
@@ -4714,13 +5077,7 @@ namespace GPBoost {
 			SetUpClusterIds(num_data_pred, cluster_ids_data_pred, num_data_per_cluster_pred,
 				data_indices_per_cluster_pred, unique_clusters_pred, num_clusters_pred);
 			//Check whether predictions are made for existing clusters or if only for new independet clusters predictions are made
-			bool pred_for_observed_data = false;
-			for (const auto& cluster_i : unique_clusters_pred) {
-				if (std::find(unique_clusters_.begin(), unique_clusters_.end(), cluster_i) != unique_clusters_.end()) {
-					pred_for_observed_data = true;
-					break;
-				}
-			}
+			bool pred_for_observed_data = PredForObservedData(num_data_pred, cluster_ids_data_pred);
 			//Factorize covariance matrix and calculate Psi^{-1}y_obs or calculate Laplace approximation (if required)
 			if (pred_for_observed_data) {
 				const double* fixed_effects_ptr = nullptr;
@@ -4732,7 +5089,8 @@ namespace GPBoost {
 				}
 				SetYCalcCovCalcYAuxForPred(cov_pars, coef, y_obs, calc_cov_factor, fixed_effects_ptr, false, sample_prior);
 			}
-			bool predict_var_or_response = predict_var || (!gauss_likelihood_ && predict_response && likelihood_[unique_clusters_[0]]->NeedPredLatentVarForResponseMean()); //variance needs to be available for response prediction for most non-Gaussian likelihoods
+			bool predict_var_or_response = NeedPredLatentVar(predict_var, predict_response);
+			const int num_blocks_out = NumBlocksPredOutput(predict_response);
 			// Loop over different clusters to calculate predictions
 			for (const auto& cluster_i : unique_clusters_pred) {				
 				if (std::find(unique_clusters_.begin(), unique_clusters_.end(), cluster_i) == unique_clusters_.end()) {
@@ -4822,7 +5180,8 @@ namespace GPBoost {
 					den_mat_t prior_samples_id;// sample from prior
 					std::map<int, sp_mat_t> Bpo, Bp; // used only if gp_approx_ == "vecchia" && !gauss_likelihood_
 					std::map<int, vec_t> Dp;
-					int num_gp_pred = predict_var_or_response ? num_sets_re_ : 1;
+					// The latent location parameters are predicted for all sets of random effects / GPs
+					int num_gp_pred = (predict_var_or_response || !predict_response) ? num_sets_re_ : 1;
 					// Calculate predictions
 					if (gp_approx_ == "vecchia" || gp_approx_ == "full_scale_vecchia") {
 						// Factors of the process whose prior is sampled. They are kept separate from 'B_rm_' and 'D_inv_rm_',
@@ -4989,6 +5348,10 @@ namespace GPBoost {
 									}
 								}
 							}
+							if (predict_var && gp_approx_ == "full_scale_vecchia") {
+								// the variances are relative to the error variance
+								ClampTooSmallPredictiveVariances(var_pred_id[0], predict_response ? 1. : 0.);
+							}
 						}//end gauss_likelihood_
 						else {//not gauss_likelihood_
 							const double* fixed_effects_cluster_i_ptr = nullptr;
@@ -5013,7 +5376,7 @@ namespace GPBoost {
 											re_comps_cross_cov_preconditioner_[cluster_i][0], GetForCluster(chol_fact_sigma_ip_, cluster_i, 0), GetForCluster(chol_fact_sigma_ip_preconditioner_, cluster_i, 0),
 											sigma_woodbury_[cluster_i], chol_fact_sigma_woodbury_[cluster_i], GetForCluster(chol_ip_cross_cov_, cluster_i, 0), GetForCluster(chol_ip_cross_cov_preconditioner_, cluster_i, 0),
 											re_comps_cross_cov_[cluster_i][0], cross_cov_pred_ip, B_T_D_inv_B_cross_cov_[cluster_i][0], D_inv_B_cross_cov_[cluster_i][0], 
-											sample_posterior, num_post_samples, post_samples_id, mean_pred_id[igp], cov_mat_pred_vecchia_id, var_pred_id[igp],
+											sample_posterior, num_post_samples, post_samples_id, seed_rng_, cg_generator_counter_, mean_pred_id[igp], cov_mat_pred_vecchia_id, var_pred_id[igp],
 											predict_cov_mat, predict_var_or_response, false, true, GPU_use_);
 									}
 									else if (vecchia_pred_type_ == "latent_order_obs_first_cond_all") {
@@ -5029,7 +5392,7 @@ namespace GPBoost {
 											re_comps_cross_cov_preconditioner_[cluster_i][0], GetForCluster(chol_fact_sigma_ip_, cluster_i, 0), GetForCluster(chol_fact_sigma_ip_preconditioner_, cluster_i, 0),
 											sigma_woodbury_[cluster_i], chol_fact_sigma_woodbury_[cluster_i], GetForCluster(chol_ip_cross_cov_, cluster_i, 0), GetForCluster(chol_ip_cross_cov_preconditioner_, cluster_i, 0),
 											re_comps_cross_cov_[cluster_i][0], cross_cov_pred_ip, B_T_D_inv_B_cross_cov_[cluster_i][0], D_inv_B_cross_cov_[cluster_i][0], 
-											sample_posterior, num_post_samples, post_samples_id, mean_pred_id[igp], cov_mat_pred_vecchia_id, var_pred_id[igp],
+											sample_posterior, num_post_samples, post_samples_id, seed_rng_, cg_generator_counter_, mean_pred_id[igp], cov_mat_pred_vecchia_id, var_pred_id[igp],
 											predict_cov_mat, predict_var_or_response, false, false, GPU_use_);
 									}
 									else {
@@ -5062,7 +5425,7 @@ namespace GPBoost {
 										bool CondObsOnly = vecchia_pred_type_ == "latent_order_obs_first_cond_obs_only";
 										likelihood_[cluster_i]->PredictLaplaceApproxVecchia(y_[cluster_i].data(), y_int_[cluster_i].data(), fixed_effects_cluster_i_ptr,
 											B_[cluster_i], D_inv_[cluster_i], Bpo[igp], Bp[igp], Dp[igp],
-											sample_posterior, num_post_samples, post_samples_id, 
+											sample_posterior, num_post_samples, post_samples_id, seed_rng_, cg_generator_counter_,
 											mean_pred_id[igp], cov_mat_pred_vecchia_id, var_pred_id[igp],
 											predict_cov_mat, predict_var_or_response, false, CondObsOnly, re_comps_ip_preconditioner_[cluster_i][0],
 											re_comps_cross_cov_preconditioner_[cluster_i][0], GetForCluster(chol_ip_cross_cov_preconditioner_, cluster_i, 0), GetForCluster(chol_fact_sigma_ip_preconditioner_, cluster_i, 0),
@@ -5169,14 +5532,14 @@ namespace GPBoost {
 						if (fixed_effects_pred != nullptr) {
 #pragma omp parallel for schedule(static)
 							for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-								mean_pred_id[igp][i] += fixed_effects_pred[data_indices_per_cluster_pred[cluster_i][i] + num_data_pred * igp];
+								mean_pred_id[igp][i] += fixed_effects_pred[data_indices_per_cluster_pred[cluster_i][i] + (int64_t)num_data_pred * igp];
 							}
 						}
 						// Add linear regression predictor
 						if (has_covariates_) {
 #pragma omp parallel for schedule(static)
 							for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-								mean_pred_id[igp][i] += mu[data_indices_per_cluster_pred[cluster_i][i] + num_data_pred * igp];
+								mean_pred_id[igp][i] += mu[data_indices_per_cluster_pred[cluster_i][i] + (int64_t)num_data_pred * igp];
 							}
 						}
 					}//end loop over num_gp_pred
@@ -5198,6 +5561,10 @@ namespace GPBoost {
 						const vec_t& mu_loc = mean_pred_id.at(0);
 						post_samples_id.colwise() += mu_loc;
 					}
+					if (num_sets_fixed_effects_ > num_sets_re_) {
+						PredictFixedEffectsOnlyBlocks(cluster_i, num_data_pred, data_indices_per_cluster_pred, num_data_per_cluster_pred,
+							mu, fixed_effects_pred, mean_pred_id, var_pred_id);
+					}
 					if (!gauss_likelihood_ && predict_response) {
 						if (sample_posterior) {
 							Log::REFatal("Posterior sampling for the option 'predict_response' is currently not yet implemented for this likelihood, set predict_response = false");
@@ -5205,53 +5572,37 @@ namespace GPBoost {
 						if (sample_prior) {
 							Log::REFatal("Prior sampling for the option 'predict_response' is currently not yet implemented for this likelihood, set predict_response = false");
 						}
-						if (num_sets_fixed_effects_ > num_sets_re_) {
-							// Additional location parameter blocks related to fixed effects only (e.g., the log-error variance for 'gaussian_heteroscedastic')
-							// are deterministic given the fixed effects (no random effect / GP posterior uncertainty)
-							for (int igp = num_sets_re_; igp < num_sets_fixed_effects_; ++igp) {
-								mean_pred_id[igp] = vec_t::Zero(num_data_per_cluster_pred[cluster_i]);
-								var_pred_id[igp] = vec_t::Zero(num_data_per_cluster_pred[cluster_i]);
-								if (fixed_effects_pred != nullptr) {
-#pragma omp parallel for schedule(static)
-									for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-										mean_pred_id[igp][i] += fixed_effects_pred[data_indices_per_cluster_pred[cluster_i][i] + num_data_pred * igp];
-									}
-								}
-								if (has_covariates_) {
-#pragma omp parallel for schedule(static)
-									for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-										mean_pred_id[igp][i] += mu[data_indices_per_cluster_pred[cluster_i][i] + num_data_pred * igp];
-									}
-								}
-							}
-						}
 						likelihood_[unique_clusters_[0]]->PredictResponse(mean_pred_id[0], var_pred_id[0], mean_pred_id[1], var_pred_id[1], predict_var, mean_pred_id[2]);
 					}
-					// Write on output
-					int idx_start_post_sample = 0;
+					// Write on output: the means of all blocks, followed by the covariance matrix of the first block or the variances of all blocks
+					// 64-bit positions, since the output can have more entries than the largest int
+					int64_t idx_start_post_sample = 0;
 					if (!sample_prior) {
-						idx_start_post_sample += num_data_pred;
+						idx_start_post_sample += (int64_t)num_data_pred * num_blocks_out;
+						for (int igp = 0; igp < num_blocks_out; ++igp) {
 #pragma omp parallel for schedule(static)
-						for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-							out_predict[data_indices_per_cluster_pred[cluster_i][i]] = mean_pred_id[0][i];
+							for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
+								out_predict[data_indices_per_cluster_pred[cluster_i][i] + (int64_t)num_data_pred * igp] = mean_pred_id[igp][i];
+							}
 						}
 					}
-					// Write covariance / variance on output
 					if (predict_cov_mat) {
 #pragma omp parallel for schedule(static)
 						for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {//column index
 							for (int j = 0; j < num_data_per_cluster_pred[cluster_i]; ++j) {//row index
-								out_predict[data_indices_per_cluster_pred[cluster_i][i] * num_data_pred + data_indices_per_cluster_pred[cluster_i][j] + num_data_pred] = cov_mat_pred_id.coeff(j, i);
+								out_predict[(int64_t)data_indices_per_cluster_pred[cluster_i][i] * num_data_pred + data_indices_per_cluster_pred[cluster_i][j] + (int64_t)num_data_pred * num_blocks_out] = cov_mat_pred_id.coeff(j, i);
 							}
 						}
-						idx_start_post_sample += num_data_pred * num_data_pred;
+						idx_start_post_sample += (int64_t)num_data_pred * num_data_pred;
 					}//end predict_cov_mat
 					if (predict_var) {
+						for (int igp = 0; igp < num_blocks_out; ++igp) {
 #pragma omp parallel for schedule(static)
-						for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-							out_predict[data_indices_per_cluster_pred[cluster_i][i] + num_data_pred] = var_pred_id[0][i];
+							for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
+								out_predict[data_indices_per_cluster_pred[cluster_i][i] + (int64_t)num_data_pred * (num_blocks_out + igp)] = var_pred_id[igp][i];
+							}
 						}
-						idx_start_post_sample += num_data_pred;
+						idx_start_post_sample += (int64_t)num_data_pred * num_blocks_out;
 					}//end predict_var
 					if (sample_posterior) {
 						CHECK(post_samples_id.cols() == num_post_samples);
@@ -5259,10 +5610,10 @@ namespace GPBoost {
 #pragma omp parallel for schedule(static)
 						for (int is = 0; is < num_post_samples; ++is) {
 							for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {
-								out_predict[data_indices_per_cluster_pred[cluster_i][i] + num_data_pred * is + idx_start_post_sample] = post_samples_id(i, is);
+								out_predict[data_indices_per_cluster_pred[cluster_i][i] + (int64_t)num_data_pred * is + idx_start_post_sample] = post_samples_id(i, is);
 							}
 						}
-						idx_start_post_sample += num_data_pred * num_post_samples;
+						idx_start_post_sample += (int64_t)num_data_pred * num_post_samples;
 					}
 					if (sample_prior) {
 						CHECK(prior_samples_id.cols() == num_prior_samples);
@@ -5272,7 +5623,7 @@ namespace GPBoost {
 #pragma omp parallel for schedule(static)
 						for (int is = 0; is < num_prior_samples; ++is) {
 							for (int i = 0; i < num_data_per_cluster_[cluster_i]; ++i) {
-								out_predict[data_indices_per_cluster_[cluster_i][i] + num_data_ * is + idx_start_post_sample] = prior_samples_id(i, is);
+								out_predict[data_indices_per_cluster_[cluster_i][i] + (int64_t)num_data_ * is + idx_start_post_sample] = prior_samples_id(i, is);
 							}
 						}
 					}
@@ -5286,7 +5637,7 @@ namespace GPBoost {
 #pragma omp parallel for schedule(static)
 							for (int i = 0; i < num_data_per_cluster_pred[cluster_i]; ++i) {//column index
 								for (int j = 0; j < num_data_per_cluster_pred[cluster_j]; ++j) {//row index
-									out_predict[data_indices_per_cluster_pred[cluster_i][i] * num_data_pred + data_indices_per_cluster_pred[cluster_j][j] + num_data_pred] = 0.;
+									out_predict[(int64_t)data_indices_per_cluster_pred[cluster_i][i] * num_data_pred + data_indices_per_cluster_pred[cluster_j][j] + (int64_t)num_data_pred * num_blocks_out] = 0.;
 								}
 							}
 						}
@@ -5312,6 +5663,7 @@ namespace GPBoost {
 			bool calc_cov_factor,
 			const double* fixed_effects,
 			bool calc_var) {
+			cov_factor_calculated_by_last_prediction_ = false;
 			if (linear_kernel_use_woodbury_identity_) {
 				Log::REFatal("PredictTrainingDataRandomEffects() is not implemented for the option 'linear_kernel_use_woodbury_identity_' ");
 			}
@@ -5343,6 +5695,8 @@ namespace GPBoost {
 			else if (has_fixed_effects_) {
 				fixed_effects_ptr = fixed_effects_.data();
 			}
+			RestoreResponse restore_response(*this);
+			restore_response.SaveIfReplaced(y_obs, fixed_effects);
 			SetYCalcCovCalcYAuxForPred(cov_pars, coef, y_obs, calc_cov_factor, fixed_effects_ptr, true, false);
 			// Loop over different clusters to calculate predictions
 			for (const auto& cluster_i : unique_clusters_) {
@@ -5383,6 +5737,7 @@ namespace GPBoost {
 						if (calc_var) {
 							var_pred_id = vec_t(num_data_per_cluster_[cluster_i]);
 						}
+						vec_t diag_SigmaI_plus_ZtZ_inv;// calculated when it is first needed
 						//Grouped random effects
 						for (int j = 0; j < num_re_group_total_; ++j) {
 							double sigma = GetForCluster(re_comps_, cluster_i, 0)[cn]->cov_pars_[0];
@@ -5400,14 +5755,12 @@ namespace GPBoost {
 									mean_pred_id[i] = sigma * ZtYAux[(GetForCluster(re_comps_, cluster_i, 0)[0]->random_effects_indices_of_data_)[i]];
 								}
 								if (calc_var) {
-									vec_t M_aux = (ZtZ_[cluster_i].diagonal().array() / sqrt_diag_SigmaI_plus_ZtZ_[cluster_i].array()).matrix();
-									vec_t M_aux2 = (ZtZ_[cluster_i].diagonal().array() - M_aux.array().square()).matrix();
-									vec_t M_aux3 = (sigma - (sigma * sigma * M_aux2.array())).matrix();
-									vec_t M_aux4 = M_aux3.array().sqrt().matrix();
-									sp_mat_t M_aux5 = M_aux4.asDiagonal() * Zt_[cluster_i];
+									// the posterior covariance matrix of the random effects relative to the error variance, (SigmaI + Z^T R^-1 Z)^-1, is diagonal
+									const vec_t post_var_re = cov_pars[0] * sqrt_diag_SigmaI_plus_ZtZ_[cluster_i].array().square().inverse().matrix();
+									const std::vector<data_size_t>& re_index = GetForCluster(re_comps_, cluster_i, 0)[cn]->random_effects_indices_of_data_;
 #pragma omp parallel for schedule(static)
-									for (int i = 0; i < num_data_per_cluster_[cluster_i]; ++i) {
-										var_pred_id[i] = cov_pars[0] * M_aux5.col(i).squaredNorm();
+									for (data_size_t i = 0; i < num_data_per_cluster_[cluster_i]; ++i) {
+										var_pred_id[i] = post_var_re[re_index[i]];
 									}
 								}
 							}//end use_woodbury_identity_ && num_re_group_total_ == 1
@@ -5437,14 +5790,12 @@ namespace GPBoost {
 												matrix_inversion_method_.c_str());
 										} //end iterative
 										else { //start Cholesky
-											//diagonal of Z_j^T * R^-1 * Z_j, where R is the diagonal error covariance after profiling out sigma2, consistent with 'ZtZj_'
-											vec_t ZjtZj_diag = (has_weights_ && gauss_likelihood_) ?
-												(vec_t)((*Z_j).cwiseAbs2().transpose() * weights_[cluster_i]) :
-												(vec_t)((*Z_j).cwiseAbs2().transpose() * vec_t::Ones(num_data_per_cluster_[cluster_i]));
-											// squared norms of the columns of L^-1 * P * Z^T * R^-1 * Z_j
-											vec_t col_norms;
-											CalcColSquaredNormsCholFactorInvPRLowMemory<T_chol, sp_mat_t>(chol_facts_[cluster_i], ZtZj_[cluster_i][cn], col_norms);
-											post_var_re = (sigma * sigma * (col_norms - ZjtZj_diag).array() + sigma).matrix();
+											// The posterior covariance matrix of the random effects relative to the error variance is
+											//	(SigmaI + Z^T R^-1 Z)^-1, where R is the diagonal error covariance after profiling out sigma2
+											if (diag_SigmaI_plus_ZtZ_inv.size() == 0) {
+												CalcDiagInverse<T_chol>(chol_facts_[cluster_i], diag_SigmaI_plus_ZtZ_inv);
+											}
+											post_var_re = diag_SigmaI_plus_ZtZ_inv.segment(cum_num_rand_eff_[cluster_i][cn], (*Z_j).cols());
 										} //end Cholesky
 									}//end use_woodbury_identity_
 									else {//!use_woodbury_identity_
@@ -5725,29 +6076,25 @@ namespace GPBoost {
 				CHECK(num_data > 0);
 				//determine initial value for nugget effect
 				if (fixed_effects == nullptr) {
-#pragma omp parallel for schedule(static) reduction(+:mean)
-					for (int i = 0; i < num_data; ++i) {
+					ParallelSum(num_data, [&](int i, double& mean) {
 						mean += y_data_ptr[i];
-					}
+					}, mean);
 				}
 				else {
-#pragma omp parallel for schedule(static) reduction(+:mean)
-					for (int i = 0; i < num_data; ++i) {
+					ParallelSum(num_data, [&](int i, double& mean) {
 						mean += y_data_ptr[i] - fixed_effects[i];
-					}
+					}, mean);
 				}
 				mean /= num_data;
 				if (fixed_effects == nullptr) {
-#pragma omp parallel for schedule(static) reduction(+:var)
-					for (int i = 0; i < num_data; ++i) {
+					ParallelSum(num_data, [&](int i, double& var) {
 						var += (y_data_ptr[i] - mean) * (y_data_ptr[i] - mean);
-					}
+					}, var);
 				}
 				else {
-#pragma omp parallel for schedule(static) reduction(+:var)
-					for (int i = 0; i < num_data; ++i) {
+					ParallelSum(num_data, [&](int i, double& var) {
 						var += (y_data_ptr[i] - fixed_effects[i] - mean) * (y_data_ptr[i] - fixed_effects[i] - mean);
-					}
+					}, var);
 				}
 				var /= (num_data - 1);
 			}
@@ -5793,6 +6140,18 @@ namespace GPBoost {
 						GetForCluster(re_comps_vecchia_, unique_clusters_[0], 0)[0]->FindInitCovPar(rng_, pars, init_marg_var);
 					}
 					else if (gp_approx_ == "fitc" || gp_approx_ == "full_scale_tapering") {
+						// the initial range parameters are calculated from the distances among the inducing points
+						if (num_par_j > 1 && GetNumIndPointsForCluster(unique_clusters_[0]) < 2) {
+							if (ind_points_selection_ == "cover_tree") {
+								Log::REFatal("Cannot find initial values for the range parameters since the cover tree finds only one inducing point "
+									"for 'cover_tree_radius' = %g. Choose a smaller 'cover_tree_radius' or specify initial values ('init_cov_pars') ",
+									cover_tree_radius_);
+							}
+							else {
+								Log::REFatal("Cannot find initial values for the range parameters from only one inducing point. "
+									"Choose more inducing points ('num_ind_points') or specify initial values ('init_cov_pars') ");
+							}
+						}
 						GetForCluster(re_comps_ip_, unique_clusters_[0], 0)[j]->FindInitCovPar(rng_, pars, init_marg_var);
 					}
 					else {
@@ -5965,6 +6324,9 @@ namespace GPBoost {
 			redetermine_vecchia_neighbors_ = false;
 			redetermine_inducing_points_ = false;
 			bool num_iter_redetermine = (((num_iter_ + 1) & num_iter_) == 0) || num_iter_ == 0 || force_redermination;//(num_iter_ + 1) is power of 2 or 0 
+			// The space-time grid of the inducing points of 'space_time_kmeans++' is kept. Randomly selected inducing points are kept
+			//	as well since the selection does not depend on the scaling of the coordinates
+			const bool ind_points_can_be_redetermined = ind_points_selection_ != "space_time_kmeans++" && ind_points_selection_ != "random";
 			// Note that convergence of internal optimizers is not checked in iterations with redetermine_nn if convergence_criterion_ == "relative_change_in_log_likelihood"
 			if (gp_approx_ == "vecchia") {
 				std::shared_ptr<RECompGP<den_mat_t>> re_comp = GetForCluster(re_comps_vecchia_, unique_clusters_[0], 0)[0];
@@ -5974,13 +6336,13 @@ namespace GPBoost {
 			}
 			else if (gp_approx_ == "fitc" || gp_approx_ == "full_scale_tapering") {
 				std::shared_ptr<RECompGP<den_mat_t>> re_comp = re_comps_cross_cov_[unique_clusters_[0]][0][0];
-				if (re_comp->UseScaledCoordinates() && num_iter_redetermine) {//note: it is usually better to always redetermine inducing points in the transformed space due to numerical instabilities
+				if (re_comp->UseScaledCoordinates() && num_iter_redetermine && ind_points_can_be_redetermined) {//note: it is usually better to always redetermine inducing points in the transformed space due to numerical instabilities
 					redetermine_inducing_points_ = true;
 				}
 			}
 			else if (gp_approx_ == "full_scale_vecchia") {
 				std::shared_ptr<RECompGP<den_mat_t>> re_comp = GetForCluster(re_comps_vecchia_, unique_clusters_[0], 0)[0];
-				if (re_comp->UseScaledCoordinates() && num_iter_redetermine) {
+				if (re_comp->UseScaledCoordinates() && num_iter_redetermine && ind_points_can_be_redetermined) {
 					redetermine_inducing_points_ = true;
 					}
 				if ((re_comp->RedetermineVecchiaNeighborsInTransformedSpace() || vecchia_neighbor_selection_ == "residual_correlation") && num_iter_redetermine) {
@@ -5991,31 +6353,79 @@ namespace GPBoost {
 		}//end ShouldRedetermineNearestNeighborsVecchiaInducingPointsFITC
 
 		/*!
-		* \brief Redetermine inducing points or/and correlation-based nearest neighbors for Vecchia approximation
+		* \brief Redetermine inducing points or/and correlation-based nearest neighbors, if applicable, for a likelihood evaluation
+		*		or a prediction with given parameters. The result does not depend on previous calls: the random number generator is
+		*		seeded for this and its previous state is restored afterwards
+		*/
+		void RedetermineNearestNeighborsVecchiaInducingPointsFITCForGivenPars() {
+			if (ShouldRedetermineNearestNeighborsVecchiaInducingPointsFITC(true)) {
+				RestoreRNG restore_rng{ rng_, rng_ };
+				rng_ = RNG_t(seed_rng_);
+				RedetermineNearestNeighborsVecchiaInducingPointsFITC(true);
+			}
+		}
+
+		/*!
+		* \brief Set the covariance parameters and redetermine inducing points or/and correlation-based nearest neighbors for them,
+		*		if applicable. Used by the optimizers of OptimLib, see 'EvalLLforOptimLib()'
+		* \param cov_pars Covariance parameters
+		* \param force_redermination If true, inducing points/neighbors are redetermined if applicaple irrespective of num_iter_
+		* \return True if inducing points/nearest neighbors have been redetermined
+		*/
+		bool RedetermineNearestNeighborsVecchiaInducingPointsFITCForCovPars(const vec_t& cov_pars,
+			bool force_redermination) {
+			SetCovParsComps(cov_pars);
+			if (!ShouldRedetermineNearestNeighborsVecchiaInducingPointsFITC(force_redermination)) {
+				return false;
+			}
+			RedetermineNearestNeighborsVecchiaInducingPointsFITC(force_redermination);
+			return true;
+		}
+
+		/*!
+		* \brief True if the inducing points/nearest neighbors have last been determined for the covariance parameters 'cov_pars'.
+		*		The error variance of a Gaussian likelihood is not a parameter of the components and does not matter
+		*/
+		bool NeighborsIndPointsDeterminedForCovPars(const vec_t& cov_pars) const {
+			const int num_cov_par_comps = num_cov_par_ - ind_par_[0];
+			return cov_pars_neighbors_ind_points_.size() == cov_pars.size() &&
+				cov_pars.tail(num_cov_par_comps) == cov_pars_neighbors_ind_points_.tail(num_cov_par_comps);
+		}
+
+		/*!
+		* \brief Redetermine inducing points or/and correlation-based nearest neighbors for Vecchia approximation.
+		*		The 'kmeans++' algorithm starts at the initial inducing points of the model in the coordinates scaled by the parameters.
+		*		The inducing points thus depend only on the parameters, also continuously in most cases, and agree for an estimation and
+		*		later evaluations with the same parameters, e.g., after saving and loading the model
 		* \param force_redermination If true, inducing points/neighbors are redetermined if applicaple irrespective of num_iter_
 		*/
 		void RedetermineNearestNeighborsVecchiaInducingPointsFITC(bool force_redermination) {
+			GPB_PHASE_TIMER("redetermine_neighbors_ind_points");
 			CHECK(ShouldRedetermineNearestNeighborsVecchiaInducingPointsFITC(force_redermination));
+			vecchia_gradient_calculated_with_factor_ = false;
 			// redetermine inducing points
 			if (redetermine_inducing_points_) {				
 				if (gp_approx_ == "full_scale_vecchia" || gp_approx_ == "fitc" || gp_approx_ == "full_scale_tapering") {
+					// The random number generator of the cover tree is seeded for every redetermination, so that its inducing points
+					//	depend only on the parameters and agree for an estimation and a later evaluation with the same parameters
+					RNG_t rng_ind_points(seed_rng_);
 					for (const auto& cluster_i : unique_clusters_) {
 						int num_ind_points = GetNumIndPointsForCluster(cluster_i);
 						std::vector<std::shared_ptr<RECompGP<den_mat_t>>> re_comps_ip_cluster_i;
-						std::vector<std::shared_ptr<RECompGP<den_mat_t>>> re_comps_cross_cov_cluster_i;
 						std::shared_ptr<RECompGP<den_mat_t>> re_comp = std::dynamic_pointer_cast<RECompGP<den_mat_t>>(re_comps_cross_cov_[cluster_i][0][0]);
 						if (re_comp->UseScaledCoordinates()) {
 							// Scale Coordinates
 							den_mat_t coords_scaled;
 							vec_t pars = re_comp->CovPars();
-							den_mat_t coords_all = re_comp->GetCoords();
-							re_comp->ScaleCoordinates(pars, coords_all, coords_scaled);
-							// Determine inducing points on unique locataions
+							re_comp->ScaleCoordinates(pars, re_comp->GetCoords(), coords_scaled);
+							// Determine inducing points on unique locataions. The coordinates of the component are already unique if the
+							//	calculations are done on the random effects scale
 							den_mat_t gp_coords_all_unique;
 							std::vector<int> uniques;//unique points
 							std::vector<int> unique_idx;//not used
-							DetermineUniqueDuplicateCoordsFast(coords_scaled, num_data_per_cluster_[cluster_i], uniques, unique_idx);
-							if ((data_size_t)uniques.size() == num_data_per_cluster_[cluster_i]) {//no multiple observations at the same locations -> no incidence matrix needed
+							const data_size_t num_coords = (data_size_t)coords_scaled.rows();
+							DetermineUniqueDuplicateCoordsFast(coords_scaled, num_coords, uniques, unique_idx);
+							if ((data_size_t)uniques.size() == num_coords) {//no multiple observations at the same locations -> no incidence matrix needed
 								gp_coords_all_unique = coords_scaled;
 							}
 							else {
@@ -6025,37 +6435,20 @@ namespace GPBoost {
 								}
 							}
 							RemoveZeroVarianceCandidatesIndPoints(re_comp->CovFunctionName(), gp_coords_all_unique, num_ind_points);
-							std::vector<int> indices;
 							den_mat_t gp_coords_ip_mat;
 							if (ind_points_selection_ == "cover_tree") {
 								Log::REDebug("Starting cover tree algorithm for determining inducing points ");
-								CoverTree(gp_coords_all_unique, cover_tree_radius_, rng_, gp_coords_ip_mat);
+								CoverTree(gp_coords_all_unique, cover_tree_radius_, rng_ind_points, gp_coords_ip_mat);
 								Log::REDebug("Inducing points have been determined ");
 								num_ind_points = (int)gp_coords_ip_mat.rows();
 							}
-							else if (ind_points_selection_ == "random") {
-								if (gp_approx_ == "full_scale_vecchia" && !gauss_likelihood_) {
-									Log::REFatal("Method '%s' is not supported for finding inducing points in the full-scale-vecchia approximation for non-Gaussian data", ind_points_selection_.c_str());//due to numerical instabilities for non-Gaussian likelihoods
-								}
-								SampleIntNoReplaceSort((int)gp_coords_all_unique.rows(), num_ind_points, rng_, indices);
-								gp_coords_ip_mat.resize(num_ind_points, gp_coords_all_unique.cols());
-								for (int j = 0; j < num_ind_points; ++j) {
-									gp_coords_ip_mat.row(j) = gp_coords_all_unique.row(indices[j]);
-								}
-							}
 							else if (ind_points_selection_ == "kmeans++") {
-								// Initialize
 								int max_it_kmeans = 1000;
-								den_mat_t gp_coords_ip_mat_scaled;
-								// Start with inducing points from last redetermination
-								re_comp->ScaleCoordinates(pars, gp_coords_ip_mat_[cluster_i], gp_coords_ip_mat_scaled);
-								CHECK((int)gp_coords_ip_mat_scaled.rows() == num_ind_points);
-								CHECK(gp_coords_ip_mat_scaled.cols() == gp_coords_all_unique.cols());
-								kmeans_plusplus(gp_coords_all_unique, num_ind_points, rng_, gp_coords_ip_mat_scaled, max_it_kmeans, true);
-								gp_coords_ip_mat = gp_coords_ip_mat_scaled;
-							}
-							else if (ind_points_selection_ == "space_time_kmeans++") {
-								gp_coords_ip_mat = gp_coords_ip_mat_[cluster_i];
+								// Start at all initial inducing points, also if a previous redetermination has removed some (see 'ReplaceZeroVarianceIndPoints()')
+								re_comp->ScaleCoordinates(pars, gp_coords_ip_mat_[cluster_i], gp_coords_ip_mat);
+								CHECK(gp_coords_ip_mat.cols() == gp_coords_all_unique.cols());
+								num_ind_points = (int)gp_coords_ip_mat.rows();
+								kmeans_plusplus(gp_coords_all_unique, num_ind_points, rng_ind_points, gp_coords_ip_mat, max_it_kmeans, true);
 							}
 							else {
 								Log::REFatal("Method '%s' is not supported for redetrmine inducing points. Use '%s' when using an ARD covariance function ",
@@ -6065,7 +6458,6 @@ namespace GPBoost {
 							den_mat_t coords_ip_rescaled;
 							vec_t pars_inv = pars.cwiseInverse();
 							re_comp->ScaleCoordinates(pars_inv, gp_coords_ip_mat, coords_ip_rescaled);
-							gp_coords_ip_mat_[cluster_i] = coords_ip_rescaled;
 							gp_coords_all_unique.resize(0, 0);
 							std::shared_ptr<RECompGP<den_mat_t>> gp_ip(new RECompGP<den_mat_t>(
 								coords_ip_rescaled, re_comp->CovFunctionName(), re_comp->CovFunctionShape(), re_comp->CovFunctionOrder(), re_comp->CovFunctionTaperRange(), re_comp->CovFunctionTaperShape(), false, false, true, false, false, true));
@@ -6073,25 +6465,19 @@ namespace GPBoost {
 								Log::REFatal("Duplicates found in inducing points / low-dimensional knots ");
 							}
 							re_comps_ip_cluster_i.push_back(gp_ip);
-							if (!(gp_approx_ == "full_scale_vecchia")) {
-								only_one_GP_calculations_on_RE_scale_ = false;
-								has_duplicates_coords_ = only_one_GP_calculations_on_RE_scale_;
-							}
-							re_comps_cross_cov_cluster_i.push_back(std::shared_ptr<RECompGP<den_mat_t>>(new RECompGP<den_mat_t>(
-								coords_all, coords_ip_rescaled, re_comp->CovFunctionName(), re_comp->CovFunctionShape(), re_comp->CovFunctionOrder(), re_comp->CovFunctionTaperRange(), re_comp->CovFunctionTaperShape(), false, false, only_one_GP_calculations_on_RE_scale_)));
 							re_comps_ip_[cluster_i][0] = re_comps_ip_cluster_i;
-							re_comps_cross_cov_[cluster_i][0] = re_comps_cross_cov_cluster_i;
+							// The cross-covariance component is kept since the likelihood uses its map from the data to the unique locations
+							re_comp->SetCoordsIndPoints(coords_ip_rescaled);
 							re_comps_ip_cluster_i[0]->SetCovPars(pars);
-							re_comps_cross_cov_cluster_i[0]->SetCovPars(pars);
 							re_comps_ip_cluster_i[0]->CalcSigma();
-							re_comps_cross_cov_cluster_i[0]->CalcSigma();
+							re_comp->CalcSigma();
 							den_mat_t sigma_ip_stable = *(re_comps_ip_cluster_i[0]->GetZSigmaZt());
-							sigma_ip_stable.diagonal().array() *= JITTER_MULT_IP_FITC_FSA;
+							sigma_ip_stable.diagonal().array() *= JitterMultInducingPoints(sigma_ip_stable, gauss_likelihood_);
 							GetForCluster(chol_fact_sigma_ip_, cluster_i, 0).compute(sigma_ip_stable);
 							//TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0),
-							//	(*(re_comps_cross_cov_cluster_i[0]->GetZSigmaZt())).transpose(), GetForCluster(chol_ip_cross_cov_, cluster_i, 0), false);
+							//	(*(re_comp->GetZSigmaZt())).transpose(), GetForCluster(chol_ip_cross_cov_, cluster_i, 0), false);
 							GPBoost::solve_lower_triangular(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0),
-								(*(re_comps_cross_cov_cluster_i[0]->GetZSigmaZt())).transpose(), GetForCluster(chol_ip_cross_cov_, cluster_i, 0), GPU_use_);
+								(*(re_comp->GetZSigmaZt())).transpose(), GetForCluster(chol_ip_cross_cov_, cluster_i, 0), GPU_use_);
 							SetNumIndPointsForCluster(cluster_i, num_ind_points);
 							if (num_ll_evaluations_ > 0) {
 								Log::REDebug("Inducing points redetermined after iteration number %d ", num_iter_ + 1);
@@ -6104,6 +6490,7 @@ namespace GPBoost {
 					if (gp_approx_ == "fitc" || ((gp_approx_ == "vecchia" || gp_approx_ == "full_scale_vecchia") && (gauss_likelihood_ && !vecchia_latent_approx_gaussian_))) {
 						Log::REFatal("'iterative' methods are not implemented for gp_approx = '%s' and the chosen likelihood ", gp_approx_.c_str());
 					}
+					RNG_t rng_ind_points(seed_rng_);//see above
 					for (const auto& cluster_i : unique_clusters_) {
 						if (ReuseIndPointsForPreconditioner(cluster_i)) {
 							re_comps_ip_preconditioner_[cluster_i][0] = re_comps_ip_[cluster_i][0];
@@ -6113,9 +6500,9 @@ namespace GPBoost {
 						}
 						else {
 							// Every cluster starts from the rank requested by the user, methods that determine the number of inducing points themselves
-							//	do so separately for every cluster. The 'kmeans++' algorithm starts at the inducing points of the previous determination
-							//	and keeps their number, which can be smaller than the requested rank (see 'RemoveZeroVarianceCandidatesIndPoints()' and
-							//	'ReplaceZeroVarianceIndPoints()') and can thus differ among the clusters
+							//	do so separately for every cluster. The 'kmeans++' algorithm starts at the initial inducing points and keeps their
+							//	number, which can be smaller than the requested rank (see 'RemoveZeroVarianceCandidatesIndPoints()') and can thus
+							//	differ among the clusters
 							const bool has_previous_ind_points = clusters_with_ind_points_for_preconditioner_.find(cluster_i) != clusters_with_ind_points_for_preconditioner_.end();
 							int num_ind_points = fitc_piv_chol_preconditioner_rank_;
 							if (ind_points_selection_ == "kmeans++" && has_previous_ind_points) {
@@ -6149,45 +6536,37 @@ namespace GPBoost {
 								}
 							}
 							RemoveZeroVarianceCandidatesIndPoints(re_comp->CovFunctionName(), gp_coords_all_unique, num_ind_points);
-							std::vector<int> indices;
 							den_mat_t gp_coords_ip_mat;
 							if (ind_points_selection_ == "cover_tree") {
 								Log::REDebug("Starting cover tree algorithm for determining inducing points ");
-								CoverTree(gp_coords_all_unique, cover_tree_radius_, rng_, gp_coords_ip_mat);
+								CoverTree(gp_coords_all_unique, cover_tree_radius_, rng_ind_points, gp_coords_ip_mat);
 								Log::REDebug("Inducing points have been determined ");
 								num_ind_points = (int)gp_coords_ip_mat.rows();
 							}
-							else if (ind_points_selection_ == "random") {
-								SampleIntNoReplaceSort((int)gp_coords_all_unique.rows(), num_ind_points, rng_, indices);
-								gp_coords_ip_mat.resize(num_ind_points, gp_coords_all_unique.cols());
-								for (int j = 0; j < num_ind_points; ++j) {
-									gp_coords_ip_mat.row(j) = gp_coords_all_unique.row(indices[j]);
-								}
-							}
 							else if (ind_points_selection_ == "kmeans++") {
-								// Initialize
 								int max_it_kmeans = 1000;
-								den_mat_t gp_coords_ip_mat_scaled;
-								// Start with inducing points from last redetermination
-								if (has_previous_ind_points) {
-									if (re_comp->UseScaledCoordinates()) {
-										re_comp->ScaleCoordinates(pars, gp_coords_ip_mat_preconditioner_[cluster_i], gp_coords_ip_mat_scaled);
-									}
-									else {
-										gp_coords_ip_mat_scaled = gp_coords_ip_mat_preconditioner_[cluster_i];
-									}
-									CHECK((int)gp_coords_ip_mat_scaled.rows() == num_ind_points);
-									CHECK(gp_coords_ip_mat_scaled.cols() == gp_coords_all_unique.cols());
-									kmeans_plusplus(gp_coords_all_unique, num_ind_points, rng_, gp_coords_ip_mat_scaled, max_it_kmeans, true);
-									gp_coords_ip_mat = gp_coords_ip_mat_scaled;
-								}
-								else {
-									gp_coords_ip_mat.resize(num_ind_points, gp_coords_all_unique.cols());
+								if (!has_previous_ind_points) {
+									// The initial inducing points are determined in the unscaled coordinates, as those of the approximation, so that
+									//	the inducing points depend only on the parameters
+									den_mat_t coords_unique_unscaled = coords_all(uniques, Eigen::all);
+									int num_ind_points_unscaled = num_ind_points;
+									RemoveZeroVarianceCandidatesIndPoints(re_comp->CovFunctionName(), coords_unique_unscaled, num_ind_points_unscaled);
+									CHECK(num_ind_points_unscaled == num_ind_points);
+									gp_coords_ip_mat_preconditioner_[cluster_i].resize(num_ind_points, coords_unique_unscaled.cols());
 									Log::REDebug("Starting kmeans++ algorithm for determining inducing points ");
-									kmeans_plusplus(gp_coords_all_unique, num_ind_points, rng_, gp_coords_ip_mat, max_it_kmeans, false);
+									kmeans_plusplus(coords_unique_unscaled, num_ind_points, rng_ind_points, gp_coords_ip_mat_preconditioner_[cluster_i], max_it_kmeans, false);
 									Log::REDebug("Inducing points have been determined ");
 									clusters_with_ind_points_for_preconditioner_.insert(cluster_i);
 								}
+								if (re_comp->UseScaledCoordinates()) {
+									re_comp->ScaleCoordinates(pars, gp_coords_ip_mat_preconditioner_[cluster_i], gp_coords_ip_mat);
+								}
+								else {
+									gp_coords_ip_mat = gp_coords_ip_mat_preconditioner_[cluster_i];
+								}
+								CHECK((int)gp_coords_ip_mat.rows() == num_ind_points);
+								CHECK(gp_coords_ip_mat.cols() == gp_coords_all_unique.cols());
+								kmeans_plusplus(gp_coords_all_unique, num_ind_points, rng_ind_points, gp_coords_ip_mat, max_it_kmeans, true);
 							}
 							else {
 								Log::REFatal("Method '%s' is not supported for redetrmine inducing points. Use '%s' when using an ARD covariance function ",
@@ -6195,7 +6574,6 @@ namespace GPBoost {
 							}
 							ReplaceZeroVarianceIndPoints(re_comp->CovFunctionName(), gp_coords_all_unique, gp_coords_ip_mat, num_ind_points);
 							den_mat_t coords_ip_rescaled;
-							// Start with inducing points from last redetermination
 							if (re_comp->UseScaledCoordinates()) {
 								vec_t pars_inv = pars.cwiseInverse();
 								re_comp->ScaleCoordinates(pars_inv, gp_coords_ip_mat, coords_ip_rescaled);
@@ -6203,7 +6581,6 @@ namespace GPBoost {
 							else {
 								coords_ip_rescaled = gp_coords_ip_mat;
 							}
-							gp_coords_ip_mat_preconditioner_[cluster_i] = coords_ip_rescaled;
 							gp_coords_all_unique.resize(0, 0);
 							std::shared_ptr<RECompGP<den_mat_t>> gp_ip(new RECompGP<den_mat_t>(
 								coords_ip_rescaled, re_comp->CovFunctionName(), re_comp->CovFunctionShape(), re_comp->CovFunctionOrder(), re_comp->CovFunctionTaperRange(), re_comp->CovFunctionTaperShape(), false, false, true, false, false, true));
@@ -6224,7 +6601,7 @@ namespace GPBoost {
 							re_comps_ip_cluster_i[0]->CalcSigma();
 							re_comps_cross_cov_cluster_i[0]->CalcSigma();
 							den_mat_t sigma_ip_stable = *(re_comps_ip_cluster_i[0]->GetZSigmaZt());
-							sigma_ip_stable.diagonal().array() *= JITTER_MULT_IP_FITC_FSA;
+							sigma_ip_stable.diagonal().array() *= JitterMultInducingPoints(sigma_ip_stable, gauss_likelihood_);
 							GetForCluster(chol_fact_sigma_ip_preconditioner_, cluster_i, 0).compute(sigma_ip_stable);
 							//TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(GetForCluster(chol_fact_sigma_ip_preconditioner_, cluster_i, 0),
 							//	(*(re_comps_cross_cov_cluster_i[0]->GetZSigmaZt())).transpose(), GetForCluster(chol_ip_cross_cov_preconditioner_, cluster_i, 0), false);
@@ -6252,6 +6629,7 @@ namespace GPBoost {
 							UpdateNearestNeighbors(re_comps_vecchia_[cluster_i][igp], nearest_neighbors_[cluster_i][igp],
 								entries_init_B_[cluster_i][igp], num_neighbors_, vecchia_neighbor_selection_, rng_,
 								has_duplicates_coords_, true, gauss_likelihood_, gp_approx_, GetForCluster(chol_ip_cross_cov_, cluster_i, 0),
+								&GetForCluster(chol_fact_sigma_ip_, cluster_i, 0),
 								dist_obs_neighbors_[cluster_i][0], dist_between_neighbors_[cluster_i][0], z_outer_z_obs_neighbors_[cluster_i][igp],
 								save_distances_isotropic_cov_fct_Vecchia_, GPU_use_);
 							nearest_neighbors_determined_ = true;
@@ -6267,6 +6645,7 @@ namespace GPBoost {
 			}//end redetermine_vecchia_neighbors_
 			redetermine_vecchia_neighbors_ = false;
 			redetermine_inducing_points_ = false;
+			cov_pars_neighbors_ind_points_ = cov_pars_comps_;
 		}//end RedetermineNearestNeighborsVecchiaInducingPointsFITC
 
 		/*!
@@ -6284,7 +6663,11 @@ namespace GPBoost {
 		}//end MaximalLearningRateCovAuxPars
 
 		/*!
-		* \brief Get the maximal step length along a direction such that the change in linear regression coefficients is not overly large (monitor relative change in linear predictor)
+		* \brief Get the maximal step length along a direction such that the change in linear regression coefficients is not overly large (monitor relative change in linear predictor).
+		*		Every set of fixed effects is considered separately: the first set (the mean / location) with the constants 'C_mu_' and 'C_sigma2_',
+		*		and a set that is the logarithm of a scale parameter (see 'FixedEffectsSetIsLogScaleParameter') like the covariance parameters,
+		*		i.e., the mean of its linear predictor can change by at most 'MAX_GRADIENT_UPDATE_LOG_SCALE_'. The step length is not limited
+		*		by the other sets of fixed effects
 		* \param beta Current / lag1 value of beta
 		* \param neg_step_dir Negative step direction for making updates
 		*/
@@ -6297,33 +6680,55 @@ namespace GPBoost {
 					"'FindConstantsCapTooLargeLearningRateCoef' needs to be called for optimizer_cov = '%s' and optimizer_coef = '%s' ",
 					optimizer_cov_pars_.c_str(), optimizer_coef_.c_str());
 			}
-			vec_t lp_change = vec_t(num_data_ * num_sets_re_);
-			for (int igp = 0; igp < num_sets_re_; ++igp) {
-				lp_change.segment(igp * num_data_, num_data_) = X_ * (neg_step_dir.segment(num_covariates_ * igp, num_covariates_));
+			double max_lr = std::numeric_limits<double>::infinity();
+			for (int igp = 0; igp < num_sets_fixed_effects_; ++igp) {
+				if (!CovariatesEnterSetFixedEffects(igp)) {
+					continue;
+				}
+				double max_change_mean, max_change_var;
+				if (igp == 0) {
+					max_change_mean = C_mu_ * C_MAX_CHANGE_COEF_;
+					max_change_var = C_sigma2_ * C_MAX_CHANGE_COEF_;
+				}
+				else if (likelihood_.at(unique_clusters_[0])->FixedEffectsSetIsLogScaleParameter(igp)) {
+					max_change_mean = MAX_GRADIENT_UPDATE_LOG_SCALE_;
+					max_change_var = MAX_GRADIENT_UPDATE_LOG_SCALE_ * MAX_GRADIENT_UPDATE_LOG_SCALE_;
+				}
+				else {
+					continue;
+				}
+				const vec_t lp_change = X_ * (neg_step_dir.segment(num_covariates_ * igp, num_covariates_));
+				const vec_t lp_lag1 = X_ * (beta.segment(num_covariates_ * igp, num_covariates_));
+				double mean_lp_change = 0., mean_lp_lag1 = 0., var_lp_change = 0, cov_lp_lag1_lp_change = 0;
+				ParallelSum(num_data_, [&](data_size_t i, double& mean_lp_change, double& mean_lp_lag1, double& var_lp_change, double& cov_lp_lag1_lp_change) {
+					mean_lp_change += lp_change[i];
+					mean_lp_lag1 += lp_lag1[i];
+					var_lp_change += lp_change[i] * lp_change[i];
+					cov_lp_lag1_lp_change += lp_change[i] * lp_lag1[i];
+				}, mean_lp_change, mean_lp_lag1, var_lp_change, cov_lp_lag1_lp_change);
+				mean_lp_change /= num_data_;
+				mean_lp_lag1 /= num_data_;
+				var_lp_change /= num_data_;
+				cov_lp_lag1_lp_change /= num_data_;
+				var_lp_change -= mean_lp_change * mean_lp_change;
+				cov_lp_lag1_lp_change -= mean_lp_change * mean_lp_lag1;
+				const double max_lr_mu = max_change_mean / std::abs(mean_lp_change);
+				double max_lr_var = std::numeric_limits<double>::infinity();
+				// The variance of the change is zero up to rounding errors if only an intercept changes. A maximal change of the
+				//	variance that is not positive (e.g., for a constant response) gives no scale for it, and limiting the variance
+				//	with it would give a step length of zero
+				if (var_lp_change > 0. && max_change_var > 0.) {
+					max_lr_var = (std::abs(cov_lp_lag1_lp_change) +
+						std::sqrt(cov_lp_lag1_lp_change * cov_lp_lag1_lp_change + 4 * var_lp_change * max_change_var)) /
+						2 / var_lp_change;
+				}
+				for (const double max_lr_igp : { max_lr_mu, max_lr_var }) {
+					if (max_lr_igp > 0. && max_lr_igp < max_lr) {// a step length of zero (e.g., after an underflow) is not a valid limit
+						max_lr = max_lr_igp;
+					}
+				}
 			}
-			vec_t lp_lag1 = vec_t(num_data_ * num_sets_re_);
-			for (int igp = 0; igp < num_sets_re_; ++igp) {
-				lp_lag1.segment(igp * num_data_, num_data_) = X_ * (beta.segment(num_covariates_ * igp, num_covariates_));
-			}
-			double mean_lp_change = 0., mean_lp_lag1 = 0., var_lp_change = 0, cov_lp_lag1_lp_change = 0;
-#pragma omp parallel for schedule(static) reduction(+:mean_lp_change, mean_lp_lag1, var_lp_change, cov_lp_lag1_lp_change)
-			for (data_size_t i = 0; i < num_data_ * num_sets_re_; ++i) {
-				mean_lp_change += lp_change[i];
-				mean_lp_lag1 += lp_lag1[i];
-				var_lp_change += lp_change[i] * lp_change[i];
-				cov_lp_lag1_lp_change += lp_change[i] * lp_lag1[i];
-			}
-			mean_lp_change /= num_data_;
-			mean_lp_lag1 /= num_data_;
-			var_lp_change /= num_data_;
-			cov_lp_lag1_lp_change /= num_data_;
-			var_lp_change -= mean_lp_change * mean_lp_change;
-			cov_lp_lag1_lp_change -= mean_lp_change * mean_lp_lag1;
-			double max_lr_mu = C_mu_ * C_MAX_CHANGE_COEF_ / std::abs(mean_lp_change);
-			double max_lr_var = (std::abs(cov_lp_lag1_lp_change) +
-				std::sqrt(cov_lp_lag1_lp_change * cov_lp_lag1_lp_change + 4 * var_lp_change * C_sigma2_ * C_MAX_CHANGE_COEF_)) /
-				2 / var_lp_change;
-			return(std::min({ max_lr_mu , max_lr_var }));
+			return(max_lr);
 		}//end MaximalLearningRateCoef
 
 		/*!
@@ -6444,8 +6849,10 @@ namespace GPBoost {
 		const std::set<string_t> SUPPORTED_GP_APPROX_{ "none", "vecchia", "tapering", "fitc", "full_scale_tapering", "full_scale_vecchia" };
 		/*! \brief True if 'gp_approx_' has been changed internally from 'fitc' to 'full_scale_tapering' for handling duplicate coordinates */
 		bool gp_approx_changed_to_FSA_from_FITC_ = false;
+		/*! \brief True if the last call of 'Predict()' or 'PredictTrainingDataRandomEffects()' has factorized the covariance matrix of the observed data, see 'SetYCalcCovCalcYAuxForPred()' */
+		bool cov_factor_calculated_by_last_prediction_ = false;
 		/*! \brief How to calculate predictive variances and covariances for "full_scale_tapering" when using the cholesky decomposition */
-		string_t calc_pred_cov_var_FSA_cholesky_ = "stochastic_stable";//"exact" (direct calculation), "exact_stable" (using a numerically stable version, but potentially large memory and time footpringt), "stochastic_stable" (using a numerically stable version and simulations to reduce memory and time footpringt)
+		string_t calc_pred_cov_var_FSA_cholesky_ = "exact_stable";//"exact" (direct calculation), "exact_stable" (numerically stable version), "stochastic_stable" (numerically stable version that estimates the residual part with 'nsim_var_pred' simulated vectors; its covariance matrices can be indefinite)
 		/*! \brief If true, the Vecchia approximation is done for the latent process for Gaussian likelihoods */
 		bool vecchia_latent_approx_gaussian_ = false;
 
@@ -6464,6 +6871,9 @@ namespace GPBoost {
 		int num_cov_par_per_set_re_;
 		/*! \brief Number of fixed effects sets (>1 e.g. for heteroscedastic models) */
 		int num_sets_fixed_effects_ = 1;
+		/*! \brief The set of fixed effects that the covariates enter, -1 if they enter all sets. The covariates enter only one
+		*		set in the line search for the step length in the GPBoost algorithm, where the new tree is the covariate */
+		int set_fixed_effects_with_covariates_ = -1;
 
 		// SPECIAL CASES OF RE MODELS FOR FASTER CALCULATIONS
 		/*! \brief If true, the Woodbury, Sherman and Morrison matrix inversion formula is used for calculating the inverse of the covariance matrix (only used if there are only grouped REs and no Gaussian processes) */
@@ -6512,10 +6922,14 @@ namespace GPBoost {
 		den_mat_t X_;
 		/*! \brief Number of coefficients that are printed out when trace / logging is activated */
 		const int NUM_COEF_PRINT_TRACE_ = 5;
+		/*! \brief Threshold for the correlation between the most distant coordinates above which a GP is considered almost constant (see 'CovarianceParameterRangeWarning()') */
+		const double ALMOST_CONSTANT_GP_CORRELATION_ = 0.9;
 		/*! \brief True if X_ contains an intercept column */
 		bool has_intercept_ = false;
 		/*! \brief Index of the intercept column in X_ */
 		int intercept_col_;
+		/*! \brief Value of the intercept column in X_ (1 if there is no intercept) */
+		double intercept_value_ = 1.;
 		/*! \brief If true, X_ and the linear regression covariates are scaled */
 		bool scale_covariates_;
 		/*! \brief Location transformation if covariate data is scaled */
@@ -6562,8 +6976,10 @@ namespace GPBoost {
 		string_t convergence_criterion_ = "relative_change_in_log_likelihood";
 		/*! \brief List of supported convergence criteria used for terminating the optimization algorithm */
 		const std::set<string_t> SUPPORTED_CONV_CRIT_{ "relative_change_in_parameters", "relative_change_in_log_likelihood" };
+		/*! \brief Default of 'max_iter_' */
+		static constexpr int MAX_ITER_DEFAULT_ = 1000;
 		/*! \brief Maximal number of iterations for covariance parameter and linear regression parameter estimation */
-		int max_iter_ = 1000;
+		int max_iter_ = MAX_ITER_DEFAULT_;
 		/*!
 		\brief Convergence tolerance for covariance and linear regression coefficient estimation.
 			The algorithm stops if the relative change in either the (approximate) log-likelihood or the parameters is below this value.
@@ -6757,11 +7173,27 @@ namespace GPBoost {
 		//	be verified that nothing more can be gained (i.e., restarts have either not been done or they still
 		//	improved the objective function when the last one was done)
 		int convergence_status_ = 0;
-		// If true, a warning is written when the parameter estimation has not converged ('convergence_status_' != 0).
-		//	Set to false for auxiliary models that are estimated internally to obtain initial values
-		bool report_convergence_warnings_ = true;
+		// If true, warnings about the estimation are written, e.g., when it has not converged ('convergence_status_' != 0)
+		//	or when there is no intercept. Set to false for auxiliary models that are estimated internally to obtain initial values
+		bool report_warnings_ = true;
 		/*! \brief True if the warning of 'SlowIterativeMethodsWarning()' has been given */
 		bool slow_iterative_methods_warning_given_ = false;
+		/*! \brief True if an information about a large smoothness parameter has been given in 'CovarianceParameterRangeWarning()' */
+		bool large_smoothness_info_given_ = false;
+		/*! \brief True if a warning about an estimated smoothness parameter at its upper bound has been given in 'CovarianceParameterRangeWarning()' */
+		bool smoothness_bound_warning_given_ = false;
+		/*! \brief True if the warning of 'CensoredLikelihoodSmallSigmaWarning()' has been given */
+		bool censored_likelihood_small_sigma_warning_given_ = false;
+		/*!
+		* \brief 'CensoredLikelihoodSmallSigmaWarning()' warns if sigma of a censored likelihood is smaller than this times the conditional
+		*		standard deviation of the latent variable. In simulations with Gaussian processes (Vecchia approximation, exponential and
+		*		Matern 2.5 covariances, n = 500 to 8000) and grouped random effects, with 70% or 90% zeros, more than 99% of the estimates
+		*		with a spurious optimum at sigma -> 0 were below this ratio, and less than 1% of the estimates below it had an RMSE of the
+		*		predictions less than 10% above that with the true parameters. Larger ratios gave many more warnings for estimates that
+		*		predicted well, in particular for grouped random effects. For a smooth latent process with 90% zeros, the predictions were
+		*		also worse for estimates above this ratio, which this warning does not cover
+		*/
+		const double CENSORED_LIKELIHOOD_SMALL_SIGMA_RATIO_ = 0.05;
 		/*! \brief 'SlowIterativeMethodsWarning()' warns if the runs of the conjugate gradient algorithm of one kind (one right-hand side or log-determinant) needed at least this many iterations on average */
 		const double SLOW_CG_MEAN_STEPS_ = 300.;
 		/*! \brief 'SlowIterativeMethodsWarning()' also warns if the conjugate gradient algorithm has done at least this many times the floating-point operations of Cholesky factorizations, see 'CGWorkRelativeToCholesky()'. In a calibration, iterative methods that were faster than Cholesky factorizations had ratios up to 7.7, ones that were 2.4 to 8.3 times slower ratios of 13 to 84 */
@@ -6815,8 +7247,6 @@ namespace GPBoost {
 		int seed_rng_ = 1;
 		/*! Indicates if we observe a NAN or Inf value in a conjugate gradient iteration */
 		bool NaN_found = false;
-		/*! Random number generator used in iterative methods */
-		RNG_t cg_generator_;
 		/*! See counter for parallel RNG */
 		uint64_t cg_generator_counter_ = 0;
 		/*! Matrix of random Rademacher vectors (u_1,...,u_t), where u_i is of dimension n & Cov(u_i) = I*/
@@ -6885,8 +7315,6 @@ namespace GPBoost {
 		std::map<data_size_t, std::vector<T_mat>> Zjt_Zk_;
 		/*! \brief Indicates whether Zjt_Zk_ has been saved */
 		bool Zjt_Zk_saved_ = false;
-		/*! \brief Collects matrices (Z_j^T * Z_k).squaredNorm() (usually not saved, only if use_woodbury_identity_ and Fisher scoring is used) */
-		std::map<data_size_t, std::vector<double>> Zjt_Zk_squaredNorm_;
 
 		// ITERATIVE METHODS for GROUPED RANDOM EFFECTS
 		/*! \brief  Key: labels of independent realizations of REs/GPs, values: Matrix Sigma^-1 + Z^T Z */
@@ -6972,6 +7400,14 @@ namespace GPBoost {
 		std::map<int, std::map<int, std::vector<std::shared_ptr<RECompGP<den_mat_t>>>>> re_comps_vecchia_;
 		/*! \brief Indicates whether the matrices A and D_inv for the Vecchia approximation have last been calculated on the transformed scale or not */
 		bool cov_factor_vecchia_calculated_on_transf_scale_;
+		/*!
+		* \brief If true, 'CalcCovFactorVecchia' also calculates the derivatives that 'CalcGradientVecchia(true, 1., false)' needs. This
+		*		is done during an optimization with L-BFGS, which calculates the gradient at every point that its line search accepts: the
+		*		covariance matrices of the neighbors and their Cholesky factors are then calculated once instead of twice
+		*/
+		bool calc_vecchia_gradient_with_factor_ = false;
+		/*! \brief True if 'B_grad_' and 'D_grad_' have been calculated together with 'B_' and 'D_inv_' by the last call of 'CalcCovFactorVecchia' */
+		bool vecchia_gradient_calculated_with_factor_ = false;
 		/*! \brief Row-major matrix of the Veccia-matrix B*/
 		std::map<int, std::map<int, sp_mat_rm_t>> B_rm_;
 		/*! \brief Row-major matrix of the Veccia-matrix D_inv*/
@@ -7003,9 +7439,13 @@ namespace GPBoost {
 		int num_ind_points_requested_ = 0;
 		/*! \brief Keys: labels of independent realizations of REs/GPs, values: number of inducing points of the corresponding cluster. These can differ among clusters if the method for choosing the inducing points determines their number itself */
 		std::map<data_size_t, int> num_ind_points_per_cluster_;
-		/*! \brief Keys: labels of independent realizations of REs/GPs, values: coordinates of the inducing points of the corresponding cluster. Used for redetermine inducing points for kmeans++ algo*/
+		/*! \brief Keys: labels of independent realizations of REs/GPs, values: coordinates of the initial inducing points of the corresponding cluster. The 'kmeans++' algorithm starts there when the inducing points are redetermined */
 		std::map<data_size_t, den_mat_t> gp_coords_ip_mat_;
-		/*! \brief Keys: labels of independent realizations of REs/GPs, values: coordinates of the inducing points of the preconditioner of the corresponding cluster. Used for redetermine inducing points for kmeans++ algo*/
+		/*! \brief Covariance parameters that have last been set in 'SetCovParsComps()' */
+		vec_t cov_pars_comps_;
+		/*! \brief Covariance parameters for which the inducing points / nearest neighbors have last been redetermined */
+		vec_t cov_pars_neighbors_ind_points_;
+		/*! \brief Keys: labels of independent realizations of REs/GPs, values: coordinates of the initial inducing points of the preconditioner of the corresponding cluster. The 'kmeans++' algorithm starts there when the inducing points are redetermined */
 		std::map<data_size_t, den_mat_t> gp_coords_ip_mat_preconditioner_;
 		/*! \brief Radius (= "spatial resolution") for the cover tree algorithm */
 		double cover_tree_radius_ = 1.;
@@ -7069,10 +7509,78 @@ namespace GPBoost {
 		/*! \brief Covariate data for linear regression term */
 		std::vector<double> covariate_data_pred_;
 		/*! \brief Number of prediction points */
-		data_size_t num_data_pred_;
+		data_size_t num_data_pred_ = 0;
 
 		/*! Random number generator */
 		RNG_t rng_;
+		/*! \brief Restores the state of a random number generator at the end of a scope in which the generator is seeded */
+		struct RestoreRNG {
+			RNG_t& rng;
+			const RNG_t state;
+			~RestoreRNG() { rng = state; }
+		};
+
+		/*! \brief Restores the response variable data of a model at the end of a scope, also if an error is thrown, if 'Save()' has been called */
+		struct RestoreResponse {
+			explicit RestoreResponse(REModelTemplate<T_mat, T_chol>& model_in) : model(model_in) {}
+			REModelTemplate<T_mat, T_chol>& model;
+			bool active = false;
+			std::map<data_size_t, vec_t> y, Zty, y_aux;
+			std::map<data_size_t, vec_int_t> y_int;
+			bool y_has_been_set = false;
+			bool y_aux_has_been_calculated = false;
+			void Save() {
+				y = model.y_;
+				y_int = model.y_int_;
+				Zty = model.Zty_;
+				y_aux = model.y_aux_;
+				y_has_been_set = model.y_has_been_set_;
+				y_aux_has_been_calculated = model.y_aux_has_been_calculated_;
+				active = true;
+			}
+			/*!
+			* \brief Calls 'Save()' if a response variable or, for a Gaussian likelihood, an offset that is given for a likelihood
+			*		evaluation or a prediction would replace the response variable data of the model. A model without response
+			*		variable data keeps the given one, without the offset
+			*/
+			void SaveIfReplaced(const double* y_obs,
+				const double* fixed_effects) {
+				if (!model.y_has_been_set_) {
+					if (y_obs != nullptr && model.gauss_likelihood_) {
+						// Later predictions that are given an offset subtract it from the original response variable data
+						model.y_vec_ = Eigen::Map<const vec_t>(y_obs, model.num_data_);
+						if (fixed_effects != nullptr) {
+							model.SetY(y_obs);
+							Save();
+						}
+					}
+					return;
+				}
+				if (model.gauss_likelihood_) {
+					if (y_obs != nullptr || fixed_effects != nullptr) {
+						Save();
+					}
+				}
+				else if (y_obs != nullptr && model.NonGaussResponseDiffersFromStored(y_obs)) {
+					Save();
+				}
+			}
+			~RestoreResponse() {
+				if (active) {
+					model.y_.swap(y);
+					model.y_int_.swap(y_int);
+					model.Zty_.swap(Zty);
+					model.y_aux_.swap(y_aux);
+					model.y_has_been_set_ = y_has_been_set;
+					model.y_aux_has_been_calculated_ = y_aux_has_been_calculated;
+					if (!model.gauss_likelihood_) {
+						for (const auto& cluster_i : model.unique_clusters_) {
+							model.likelihood_.at(cluster_i)->InvalidateResponseDependentCaches();
+						}
+					}
+				}
+			}
+		};
 
 		/*! Use GPU */
 		bool GPU_use_ = false;
@@ -7110,13 +7618,9 @@ namespace GPBoost {
 			I.makeCompressed();
 			Id_.insert({ cluster_i, I });
 		}
-		/*! \brief Constructs identity matrices if dense matrices are used (used for calculating inverse covariance matrix) */
+		/*! \brief Dense matrices need no identity matrix: their inverse covariance matrices are calculated with 'CalcInverseGivenCholeskyFactor' */
 		template <class T_aux = T_mat, typename std::enable_if <std::is_same<den_mat_t, T_aux>::value>::type* = nullptr >
-		void ConstructI(data_size_t cluster_i) {
-			int dim_I = use_woodbury_identity_ ? cum_num_rand_eff_[cluster_i][num_comps_total_] : num_data_per_cluster_[cluster_i];
-			den_mat_t I(dim_I, dim_I);//identity matrix for calculating precision matrix
-			I.setIdentity();
-			Id_.insert({ cluster_i, I });
+		void ConstructI(data_size_t) {
 		}
 
 		/*!
@@ -7279,10 +7783,7 @@ namespace GPBoost {
 			if (!has_covariates_) {
 				Log::REFatal("Model does not have covariates for a linear predictor");
 			}
-#pragma omp parallel for schedule(static)
-			for (int i = 0; i < num_data_ * num_covariates_; ++i) {
-				covariate_data[i] = X_.data()[i];
-			}
+			Eigen::Map<den_mat_t>(covariate_data, num_data_, num_covariates_) = X_;
 		}
 
 		/*!
@@ -7306,6 +7807,35 @@ namespace GPBoost {
 		void SetOffsetData(const double* fixed_effects) {//note 'offset' is otherwise called 'fixed_effects' in this file for historical reasons ...
 			has_fixed_effects_ = true;
 			fixed_effects_ = Eigen::Map<const vec_t>(fixed_effects, num_data_ * num_sets_fixed_effects_);
+		}
+
+		/*!
+		* \brief Set the response variable data, the covariate data of the linear predictor, and the offset that predictions use, as
+		*		'OptimLinRegrCoefCovPar()' does, but without estimating anything (used when the data of a model is replaced)
+		* \param y_data Response variable data
+		* \param covariate_data Covariate data (column-major, nullptr if there is no linear predictor)
+		* \param num_covariates Number of covariates
+		* \param fixed_effects Offset (nullptr if there is none)
+		*/
+		void SetResponseCovariatesOffset(const double* y_data,
+			const double* covariate_data,
+			int num_covariates,
+			const double* fixed_effects) {
+			if (LightGBM::Common::HasNAOrInf(y_data, num_data_)) {
+				Log::REFatal("NaN or Inf in response variable / label ");
+			}
+			SetY(y_data);
+			if (gauss_likelihood_) {
+				y_vec_ = Eigen::Map<const vec_t>(y_data, num_data_);
+			}
+			has_covariates_ = covariate_data != nullptr;
+			if (has_covariates_) {
+				num_covariates_ = num_covariates;
+				X_ = Eigen::Map<const den_mat_t>(covariate_data, num_data_, num_covariates_);
+			}
+			if (fixed_effects != nullptr) {
+				SetOffsetData(fixed_effects);
+			}
 		}
 
 		/*!
@@ -7457,6 +7987,7 @@ namespace GPBoost {
 		template <class T_aux = T_mat, typename std::enable_if <std::is_same<sp_mat_t, T_aux>::value || std::is_same<sp_mat_rm_t, T_aux>::value>::type* = nullptr >
 		void CalcChol(const T_mat& psi, data_size_t cluster_i) {
 			if (!chol_fact_pattern_analyzed_) {
+				GPB_PHASE_TIMER("sparse_chol_analyze");
 				chol_facts_[cluster_i].analyzePattern(psi);
 				if (cluster_i == unique_clusters_.back()) {
 					chol_fact_pattern_analyzed_ = true;
@@ -7474,6 +8005,8 @@ namespace GPBoost {
 					}
 				}
 			}
+			GPB_EXPORT_SPARSE_MATRIX("sparse_chol_gaussian", psi);
+			GPB_PHASE_TIMER("sparse_chol_factorize");
 			chol_facts_[cluster_i].factorize(psi);
 		}
 		template <class T_aux = T_mat, typename std::enable_if <std::is_same<den_mat_t, T_aux>::value>::type* = nullptr >
@@ -7502,7 +8035,8 @@ namespace GPBoost {
 		}
 
 		/*!
-		* \brief Caclulate Psi^(-1) if sparse matrices are used
+		* \brief Caclulate Psi^(-1) if sparse matrices are used. Models with the Woodbury identity use
+		*		'CalcGradPars_Only_Grouped_REs_Woodbury_GaussLikelihood_Cluster_i' and 'CalcFisherInformation_Only_Grouped_REs_Woodbury' instead
 		* \param psi_inv[out] Inverse covariance matrix
 		* \param cluster_i Cluster index for which Psi^(-1) is calculated
 		* \param only_at_non_zeroes_of_psi If true, psi_inv is calculated only at non-zero entries of psi, e.g., since it is used for calculating gradients afterwards
@@ -7512,39 +8046,17 @@ namespace GPBoost {
 			if (gp_approx_ == "vecchia" || gp_approx_ == "fitc" || gp_approx_ == "full_scale_tapering" || gp_approx_ == "full_scale_vecchia") {
 				Log::REFatal("'CalcPsiInv': this is not implemented for the approximation '%s' ", gp_approx_.c_str());
 			}
-			if (use_woodbury_identity_) {
-				sp_mat_t MInvSqrtZt;
-				sp_mat_t ZtRInv = Zt_[cluster_i];
-				if (has_weights_ && gauss_likelihood_) {
-					ZtRInv = Zt_[cluster_i] * weights_[cluster_i].asDiagonal();
-				}
-				if (num_re_group_total_ == 1 && num_comps_total_ == 1) {//only one random effect -> ZtZ_ is diagonal
-					MInvSqrtZt = sqrt_diag_SigmaI_plus_ZtZ_[cluster_i].array().inverse().matrix().asDiagonal() * ZtRInv;
+			CHECK(!use_woodbury_identity_);
+			if (only_at_non_zeros_of_psi) {
+				//find out sparsity pattern where psi_inv is needed for gradient
+				if (num_re_group_total_ == 0) {
+					std::shared_ptr<T_mat> psi = GetForCluster(re_comps_, cluster_i, 0)[0]->GetZSigmaZt();
+					psi_inv = *psi;
 				}
 				else {
-					T_mat L_inv;
-					if (CholeskyHasPermutation<T_chol>(chol_facts_[cluster_i])) {
-						TriangularSolve<T_mat, T_mat, T_mat>(chol_facts_[cluster_i].CholFactMatrix(), P_Id_[cluster_i], L_inv, false);
-					}
-					else {
-						TriangularSolve<T_mat, T_mat, T_mat>(chol_facts_[cluster_i].CholFactMatrix(), Id_[cluster_i], L_inv, false);
-					}
-					MInvSqrtZt = L_inv * ZtRInv;
+					CalcZSigmaZt(psi_inv, cluster_i);
 				}
-				if (only_at_non_zeros_of_psi) {
-					CalcZSigmaZt(psi_inv, cluster_i);//find out sparsity pattern where psi_inv is needed for gradient
-					CalcLtLGivenSparsityPattern<T_mat>(MInvSqrtZt, psi_inv, true);
-					psi_inv *= -1.;
-				}
-				else {
-					psi_inv = -MInvSqrtZt.transpose() * MInvSqrtZt;//this is slow since n can be large (O(n^2*m)) (but its usually not run, only when calculating the Fisher information)
-				}
-				if (has_weights_ && gauss_likelihood_) {
-					psi_inv.diagonal().array() += weights_[cluster_i].array();
-				}
-				else {
-					psi_inv.diagonal().array() += 1.0;
-				}
+				CalcInverseOnSparsityPattern<T_chol, T_mat>(chol_facts_[cluster_i], psi_inv);
 			}
 			else {
 				T_mat L_inv;
@@ -7554,20 +8066,7 @@ namespace GPBoost {
 				else {
 					TriangularSolve<T_mat, T_mat, T_mat>(chol_facts_[cluster_i].CholFactMatrix(), Id_[cluster_i], L_inv, false);
 				}
-				if (only_at_non_zeros_of_psi) {
-					//find out sparsity pattern where psi_inv is needed for gradient
-					if (num_re_group_total_ == 0) {
-						std::shared_ptr<T_mat> psi = GetForCluster(re_comps_, cluster_i, 0)[0]->GetZSigmaZt();
-						psi_inv = *psi;
-					}
-					else {
-						CalcZSigmaZt(psi_inv, cluster_i);
-					}
-					CalcLtLGivenSparsityPattern<T_mat>(L_inv, psi_inv, true);
-				}
-				else {
-					psi_inv = L_inv.transpose() * L_inv;//Note: this is the computational bottleneck for large data when psi=ZSigmaZt and its Cholesky factor is sparse (but its usually not run, only when calculating the Fisher information)
-				}
+				psi_inv = L_inv.transpose() * L_inv;//Note: this is the computational bottleneck for large data when psi=ZSigmaZt and its Cholesky factor is sparse (but its usually not run, only when calculating the Fisher information)
 			}
 		}// end CalcPsiInv for sparse matrices
 		template <class T_aux = T_mat, typename std::enable_if <std::is_same<den_mat_t, T_aux>::value>::type* = nullptr >
@@ -7575,31 +8074,8 @@ namespace GPBoost {
 			if (gp_approx_ == "vecchia" || gp_approx_ == "fitc" || gp_approx_ == "full_scale_tapering" || gp_approx_ == "full_scale_vecchia") {
 				Log::REFatal("'CalcPsiInv': this is not implemented for the approximation '%s' ", gp_approx_.c_str());
 			}
-			if (use_woodbury_identity_) {//typically currently not called as use_woodbury_identity_ is only true for grouped REs only i.e. sparse matrices
-				den_mat_t MInvSqrtZt;
-				den_mat_t ZtRInv = Zt_[cluster_i];
-				if (has_weights_ && gauss_likelihood_) {
-					ZtRInv = Zt_[cluster_i] * weights_[cluster_i].asDiagonal();
-				}
-				if (num_re_group_total_ == 1 && num_comps_total_ == 1) {//only one random effect -> ZtZ_ is diagonal
-					MInvSqrtZt = sqrt_diag_SigmaI_plus_ZtZ_[cluster_i].array().inverse().matrix().asDiagonal() * ZtRInv;
-				}
-				else {
-					TriangularSolve<den_mat_t, den_mat_t, den_mat_t>(chol_facts_[cluster_i].CholFactMatrix(), ZtRInv, MInvSqrtZt, false);
-				}
-				psi_inv = -MInvSqrtZt.transpose() * MInvSqrtZt;
-				if (has_weights_ && gauss_likelihood_) {
-					psi_inv.diagonal().array() += weights_[cluster_i].array();
-				}
-				else {
-					psi_inv.diagonal().array() += 1.0;
-				}
-			}
-			else {
-				den_mat_t L_inv;
-				TriangularSolve<den_mat_t, den_mat_t, den_mat_t>(chol_facts_[cluster_i].CholFactMatrix(), Id_[cluster_i], L_inv, false);
-				psi_inv = L_inv.transpose() * L_inv;
-			}
+			CHECK(!use_woodbury_identity_);
+			CalcInverseGivenCholeskyFactor(chol_facts_[cluster_i].CholFactMatrix(), psi_inv);
 		}// end CalcPsiInv for dense matrices
 
 		/*!
@@ -7965,6 +8441,7 @@ namespace GPBoost {
 						has_weights_, weights_[cluster_i].data(), likelihood_learning_rate_, false, false,
 						num_additional_likelihood_data_, additional_likelihood_data_[cluster_i].data()));
 				}
+				likelihood_[cluster_i]->SetUseGPU(GPU_use_);
 				if (!gauss_likelihood_) {
 					likelihood_[cluster_i]->InitializeModeAvec();
 				}
@@ -8203,7 +8680,13 @@ namespace GPBoost {
 				cum_num_rand_eff_cluster_i[0] = 0;
 				if (linear_kernel_use_woodbury_identity_) {
 					std::shared_ptr<RECompGP<T_mat>> re_comp = std::dynamic_pointer_cast<RECompGP<T_mat>>(re_comps_[cluster_i][0][ind_intercept_gp_]);
+					// The rows of Z are the coordinates of the data points. For duplicate coordinates, the component has the unique
+					//	coordinates and an incidence matrix
 					den_mat_t coords = re_comp->GetCoords();
+					if (re_comp->HasZ()) {
+						coords = (*(re_comp->GetZ())) * coords;
+					}
+					CHECK((data_size_t)coords.rows() == num_data_per_cluster_[cluster_i]);
 					Zt_.insert({ cluster_i, coords.transpose().sparseView()});
 					cum_num_rand_eff_cluster_i[1] = re_comp->GetDimCoords();
 					cum_num_rand_eff_.insert({ cluster_i, cum_num_rand_eff_cluster_i });
@@ -8928,15 +9411,16 @@ namespace GPBoost {
 		*		determining separate ones. This is the case if the requested rank of the preconditioner equals the requested number of
 		*		inducing points. The numbers of inducing points of the clusters are not compared since they can be smaller than the
 		*		requested number (e.g., for a cluster with few locations) and can change when the inducing points are redetermined.
-		*		The cover tree algorithm determines the number of inducing points itself, its number is thus compared for every cluster
+		*		The cover tree algorithm determines the number of inducing points itself, its number is thus compared for every cluster.
+		*		A Vecchia approximation has no inducing points of its own, so that its preconditioner always determines separate ones
 		* \param cluster_i Index / label of the independent realization of the GP
 		*/
 		bool ReuseIndPointsForPreconditioner(data_size_t cluster_i) const {
-			if (gp_approx_ == "full_scale_tapering" || ind_points_selection_ == "space_time_kmeans++") {
-				return(true);
-			}
 			if (gp_approx_ == "vecchia") {
 				return(false);
+			}
+			if (gp_approx_ == "full_scale_tapering" || ind_points_selection_ == "space_time_kmeans++") {
+				return(true);
 			}
 			if (ind_points_selection_ == "cover_tree") {
 				return(fitc_piv_chol_preconditioner_rank_ == GetNumIndPointsForCluster(cluster_i));
@@ -9003,6 +9487,30 @@ namespace GPBoost {
 		}//end GetNumIndPointsForCluster
 
 		/*!
+		* \brief Return true if there are duplicate coordinates within at least one cluster
+		* \param gp_coords_data Coordinates (features) for Gaussian process
+		*/
+		bool SomeClusterHasDuplicateCoords(const double* gp_coords_data) {
+			for (const auto& cluster_i : unique_clusters_) {
+				const std::vector<int>& indices = data_indices_per_cluster_[cluster_i];
+				const data_size_t num_data_cluster_i = (data_size_t)indices.size();
+				den_mat_t coords(num_data_cluster_i, dim_gp_coords_);
+				for (int j = 0; j < dim_gp_coords_; ++j) {
+					for (data_size_t i = 0; i < num_data_cluster_i; ++i) {
+						coords(i, j) = gp_coords_data[j * num_data_ + indices[i]];
+					}
+				}
+				std::vector<int> uniques;
+				std::vector<int> unique_idx;//not used
+				DetermineUniqueDuplicateCoordsFast(coords, num_data_cluster_i, uniques, unique_idx);
+				if ((data_size_t)uniques.size() < num_data_cluster_i) {
+					return(true);
+				}
+			}
+			return(false);
+		}//end SomeClusterHasDuplicateCoords
+
+		/*!
 		* \brief Initialize individual component models and collect them in a containter
 		* \param num_data Number of data points
 		* \param data_indices_per_cluster Keys: Labels of independent realizations of REs/GPs, values: vectors with indices for data points
@@ -9034,6 +9542,7 @@ namespace GPBoost {
 			std::vector<std::shared_ptr<RECompGP<T_mat>>>& re_comps_resid_cluster_i,
 			bool for_prediction_new_cluster,
 			bool create_resid_comps = true) {
+			GPB_PHASE_TIMER("ind_points_setup");
 			// Note: 'num_data_per_cluster_' must not be used here since it has no entry for a cluster
 			//		without observed data (i.e., when 'for_prediction_new_cluster' is true)
 			const data_size_t num_data_cluster_i = (data_size_t)data_indices_per_cluster[cluster_i].size();
@@ -9073,14 +9582,6 @@ namespace GPBoost {
 				gp_coords_all_unique = gp_coords_all_mat;
 			}
 			else {//there are multiple observations at the same locations
-				if (gp_approx_ == "fitc" && gauss_likelihood_ && !for_prediction_new_cluster) {
-					Log::REWarning("There are duplicate coordinates. Currently, this is not well handled when 'gp_approx = fitc' and 'likelihood = gaussian'. "
-						"For this reason, 'gp_approx' is internally changed to 'full_scale_tapering' with a very small taper range. "
-						"Note that this is just a technical trick that results in an equivalent model and you don't need to do something ");
-					gp_approx_changed_to_FSA_from_FITC_ = true;
-					gp_approx_ = "full_scale_tapering";
-					cov_fct_taper_range = 1e-8;
-				}
 				gp_coords_all_unique = gp_coords_all_mat(uniques, Eigen::all);
 				if (!num_ind_points_selected_by_method && (int)gp_coords_all_unique.rows() < num_ind_points) {
 					Log::REFatal("Cannot have more inducing points (num_ind_points = %d) than unique coordinates (%d) for the '%s' approximation ",
@@ -9205,10 +9706,9 @@ namespace GPBoost {
 				Log::REFatal("Duplicates found in inducing points / low-dimensional knots ");
 			}
 			re_comps_ip_cluster_i.push_back(gp_ip);
-			std::shared_ptr<RECompGP<den_mat_t>> re_comp_ip = std::dynamic_pointer_cast<RECompGP<den_mat_t>>(re_comps_ip_cluster_i[0]);
 			bool calc_on_RE_scale = only_one_GP_calculations_on_RE_scale_;
 			if (!(gp_approx_ == "full_scale_vecchia")) {
-				calc_on_RE_scale = num_gp_total_ == 1 && num_comps_total_ == 1 && !gauss_likelihood_ && re_comp_ip->HasIsotropicCovFct();
+				calc_on_RE_scale = num_gp_total_ == 1 && num_comps_total_ == 1 && !gauss_likelihood_;
 				if (!for_prediction_new_cluster) {
 					only_one_GP_calculations_on_RE_scale_ = calc_on_RE_scale;
 					has_duplicates_coords_ = calc_on_RE_scale;
@@ -9397,8 +9897,13 @@ namespace GPBoost {
 		*/
 		void SetCovParsComps(const vec_t& cov_pars_in) {
 			CHECK(cov_pars_in.size() == num_cov_par_);
+			cov_pars_comps_ = cov_pars_in;
 			vec_t cov_pars;
 			MaybeKeepVarianceConstant(cov_pars_in, cov_pars);
+			if (optimization_running_currently_) {
+				// The upper bound of an estimated smoothness parameter, which the components do not apply themselves
+				CapCovPars(cov_pars);
+			}
 			if (gauss_likelihood_) {
 				sigma2_ = cov_pars[0];
 			}
@@ -9608,7 +10113,7 @@ namespace GPBoost {
 				"%s%g ", stats.num_runs, stats.num_runs_not_converged, stats.MeanSteps(), stats_tridiag.num_runs,
 				stats_tridiag.num_runs_not_converged, stats_tridiag.MeanSteps(), stats_mode.num_runs, stats_mode.num_runs_not_converged,
 				stats_mode.MeanSteps(), cg_work_rel_cholesky_is_upper_bound ? "at most " : "", cg_work_rel_cholesky);
-			if (!report_convergence_warnings_) {
+			if (!report_warnings_) {
 				return;
 			}
 			// The mode finding is an inexact Newton method. If most of the linear systems of its Newton steps are not solved within
@@ -9729,7 +10234,7 @@ namespace GPBoost {
 		*/
 		void NonConvergedCGPredictionWarning() {
 			if (gauss_likelihood_ || matrix_inversion_method_ != "iterative" || gp_approx_ != "vecchia" || grouped_RE_and_vecchia_GP_ ||
-				non_converged_cg_prediction_warning_given_ || !report_convergence_warnings_) {
+				non_converged_cg_prediction_warning_given_ || !report_warnings_) {
 				return;
 			}
 			const CGStatistics stats = SumCGStatisticsLikelihoods();
@@ -9785,54 +10290,177 @@ namespace GPBoost {
 		}//end NonConvergedCGPredictionWarning
 
 		/*!
+		* \brief Set predictive variances that are smaller than possible to the smallest possible value and warn if this is
+		*		more than a round-off error. Such variances are the result of cancellations, e.g., when the GP is almost
+		*		constant over the data and its marginal variance is large (see 'CovarianceParameterRangeWarning()')
+		* \param[out] pred_var Predictive variances
+		* \param min_var Smallest possible predictive variance (zero for the latent process, the error variance for the response variable)
+		*/
+		void ClampTooSmallPredictiveVariances(vec_t& pred_var,
+			double min_var) const {
+			int num_clamped = 0;
+#pragma omp parallel for schedule(static) reduction(+:num_clamped)
+			for (int i = 0; i < (int)pred_var.size(); ++i) {
+				if (pred_var[i] < min_var) {
+					if (pred_var[i] < min_var - 1e-8 * std::max(1., min_var)) {
+						num_clamped++;
+					}
+					pred_var[i] = min_var;
+				}
+			}
+			if (num_clamped > 0) {
+				Log::REWarning("%d predictive variances are smaller than possible due to numerical inaccuracies and are set to the smallest possible value "
+					"(zero for the latent process and the error variance for the response variable). This can happen when the Gaussian process is almost "
+					"constant over the data (large marginal variance and range parameters). The predictive variances are then inaccurate ", num_clamped);
+			}
+		}//end ClampTooSmallPredictiveVariances
+
+		/*!
 		* \brief Make a warning of some parameters are e.g. too large
 		* \param cov_pars Covariance parameters (on transformed scale)
+		* \param called_in_GPBoost_algorithm If true, the information about a large smoothness parameter and the warning about an estimated
+		*		smoothness parameter at its upper bound are each given at most once for this model
 		*/
-		void CovarianceParameterRangeWarning(const vec_t& cov_pars) {
+		void CovarianceParameterRangeWarning(const vec_t& cov_pars,
+			bool called_in_GPBoost_algorithm) {
 			CHECK(cov_pars.size() == num_cov_par_);
+			CHECK((int)estimate_cov_par_index_.size() == num_cov_par_);
 			for (int igp = 0; igp < num_sets_re_; ++igp) {
 				for (int j = 0; j < num_comps_total_; ++j) {
-					const vec_t pars = cov_pars.segment(ind_par_[j] + igp * num_cov_par_per_set_re_, ind_par_[j + 1] - ind_par_[j]);
-					if (gp_approx_ == "fitc" || gp_approx_ == "full_scale_tapering" || gp_approx_ == "full_scale_vecchia") {
-						GetForCluster(re_comps_ip_, unique_clusters_[0], igp)[j]->CovarianceParameterRangeWarning(pars);
+					const int ind_first_par = ind_par_[j] + igp * num_cov_par_per_set_re_;
+					const vec_t pars = cov_pars.segment(ind_first_par, ind_par_[j + 1] - ind_par_[j]);
+					const int* estimate_par_index = estimate_cov_par_index_.data() + ind_first_par;
+					// For the full-scale approximations, the cross-covariance component has the coordinates of the data, the other one
+					//	those of the inducing points
+					auto correlation_most_distant_coords = [&](data_size_t cluster_i) -> double {
+						if (gp_approx_ == "fitc" || gp_approx_ == "full_scale_tapering" || gp_approx_ == "full_scale_vecchia") {
+							return GetForCluster(re_comps_cross_cov_, cluster_i, igp)[j]->CorrelationMostDistantCoords(pars);
+						}
+						else if (gp_approx_ == "vecchia" && !grouped_RE_and_vecchia_GP_) {
+							return GetForCluster(re_comps_vecchia_, cluster_i, igp)[j]->CorrelationMostDistantCoords(pars);
+						}
+						else if (grouped_RE_and_vecchia_GP_ && j == (num_comps_total_ - 1)) {
+							return GetForCluster(re_comps_vecchia_, cluster_i, igp)[0]->CorrelationMostDistantCoords(pars);
+						}
+						return GetForCluster(re_comps_, cluster_i, igp)[j]->CorrelationMostDistantCoords(pars);
+					};
+					if (report_warnings_) {
+						bool info_given = called_in_GPBoost_algorithm && large_smoothness_info_given_;
+						bool warning_given = called_in_GPBoost_algorithm && smoothness_bound_warning_given_;
+						if (gp_approx_ == "fitc" || gp_approx_ == "full_scale_tapering" || gp_approx_ == "full_scale_vecchia") {
+							GetForCluster(re_comps_ip_, unique_clusters_[0], igp)[j]->LargeSmoothnessMessage(pars, estimate_par_index, info_given, warning_given);
+						}
+						else if (gp_approx_ == "vecchia" && !grouped_RE_and_vecchia_GP_) {
+							GetForCluster(re_comps_vecchia_, unique_clusters_[0], igp)[j]->LargeSmoothnessMessage(pars, estimate_par_index, info_given, warning_given);
+						}
+						else if (grouped_RE_and_vecchia_GP_ && j == (num_comps_total_ - 1)) {
+							GetForCluster(re_comps_vecchia_, unique_clusters_[0], igp)[0]->LargeSmoothnessMessage(pars, estimate_par_index, info_given, warning_given);
+						}
+						else {
+							GetForCluster(re_comps_, unique_clusters_[0], igp)[j]->LargeSmoothnessMessage(pars, estimate_par_index, info_given, warning_given);
+						}
+						large_smoothness_info_given_ = large_smoothness_info_given_ || info_given;
+						smoothness_bound_warning_given_ = smoothness_bound_warning_given_ || warning_given;
 					}
-					else if (gp_approx_ == "vecchia" && !grouped_RE_and_vecchia_GP_) {
-						GetForCluster(re_comps_vecchia_, unique_clusters_[0], igp)[j]->CovarianceParameterRangeWarning(pars);
+					// The clusters are independent realizations: the GP is almost constant over the data if it is almost constant
+					//	over every cluster with at least two different coordinates
+					double min_correlation = std::numeric_limits<double>::infinity();
+					for (const auto& cluster_i : unique_clusters_) {
+						const double correlation = correlation_most_distant_coords(cluster_i);
+						if (correlation >= 0.) {
+							min_correlation = std::min(min_correlation, correlation);
+						}
 					}
-					else if (grouped_RE_and_vecchia_GP_ && j == (num_comps_total_ - 1)) {
-						GetForCluster(re_comps_vecchia_, unique_clusters_[0], igp)[0]->CovarianceParameterRangeWarning(pars);
-					}
-					else {
-						GetForCluster(re_comps_, unique_clusters_[0], igp)[j]->CovarianceParameterRangeWarning(pars);
+					if (std::isfinite(min_correlation) && min_correlation > ALMOST_CONSTANT_GP_CORRELATION_) {
+						Log::REWarning("The correlation between the most distant coordinates is larger than %g: the Gaussian process is almost constant over the data. "
+							"Its marginal variance and range parameters are then only weakly identified (they can increase together without changing the likelihood much), "
+							"the estimates can depend on the initial values, and the calculations can be numerically inaccurate. Consider a covariance function with "
+							"automatic relevance determination (e.g., 'matern_ard') if there are several input features, another smoothness parameter, or a linear "
+							"regression term for the coordinates ", ALMOST_CONSTANT_GP_CORRELATION_);
 					}
 				}
 			}
 		}//end CovarianceParameterRangeWarning
 
 		/*!
-		* \brief Cap the covariance parameters to the range that the components use when the parameters are set. The optimizers
-		*		do not know such bounds (e.g., alpha and beta <= 1 for 'space_time_gneiting'), and the returned estimates
-		*		should be the values that have been used
-		* \param[out] cov_pars Covariance parameters (on transformed scale)
+		* \brief Warning if sigma of a censored likelihood (see 'Likelihood::SigmaOfCensoredNormalLikelihood()') is small compared to the
+		*		conditional standard deviation of the latent variable. The likelihood of a censored observation is then a sharp step
+		*		as a function of the latent variable, and the Laplace approximation can be inaccurate, see
+		*		'CENSORED_LIKELIHOOD_SMALL_SIGMA_RATIO_'. For the Vecchia approximation, the conditional standard deviation is the
+		*		median of the square roots of the conditional variances D given the neighbors, otherwise the square root of the sum
+		*		of the variances of the random effects, which is larger
+		* \param cov_pars Covariance parameters
+		* \param called_in_GPBoost_algorithm If true, the warning is given at most once for this model
 		*/
-		void CapCovPars(vec_t& cov_pars) {
+		void CensoredLikelihoodSmallSigmaWarning(const vec_t& cov_pars,
+			bool called_in_GPBoost_algorithm) {
+			double sigma;
+			if (gauss_likelihood_ || !report_warnings_ || !likelihood_[unique_clusters_[0]]->SigmaOfCensoredNormalLikelihood(sigma)) {
+				return;
+			}
+			if (called_in_GPBoost_algorithm && censored_likelihood_small_sigma_warning_given_) {
+				return;
+			}
+			double latent_sd;
+			string_t latent_sd_description;
+			if (gp_approx_ == "vecchia" && !grouped_RE_and_vecchia_GP_ && num_sets_re_ == 1 && (int)D_inv_.size() == num_clusters_) {
+				std::vector<double> cond_var;
+				for (const auto& cluster_i : unique_clusters_) {
+					const vec_t D_inv_diag = D_inv_[cluster_i][0].diagonal();
+					for (int i = 0; i < (int)D_inv_diag.size(); ++i) {
+						cond_var.push_back(1. / D_inv_diag[i]);
+					}
+				}
+				std::nth_element(cond_var.begin(), cond_var.begin() + cond_var.size() / 2, cond_var.end());
+				latent_sd = std::sqrt(cond_var[cond_var.size() / 2]);
+				latent_sd_description = "the median conditional standard deviation of the latent Gaussian process given its Vecchia neighbors";
+			}
+			else {
+				double latent_var = 0.;
+				for (int j = 0; j < num_comps_total_; ++j) {
+					latent_var += cov_pars[ind_par_[j]];
+				}
+				latent_sd = std::sqrt(latent_var);
+				latent_sd_description = "the standard deviation of the random effects";
+			}
+			if (sigma < CENSORED_LIKELIHOOD_SMALL_SIGMA_RATIO_ * latent_sd) {
+				Log::REWarning("The parameter sigma = %g of the '%s' likelihood is small compared to %s (%g). The likelihood of a censored "
+					"observation is then a sharp step as a function of the latent variable, and the Laplace approximation can be inaccurate. If the "
+					"random effects act like independent noise (e.g., a covariance with a very short range), sigma and their variance are "
+					"only weakly identified, and the Laplace approximation can have a spurious optimum at a small sigma ",
+					sigma, likelihood_[unique_clusters_[0]]->GetLikelihood().c_str(), latent_sd_description.c_str(), latent_sd);
+				censored_likelihood_small_sigma_warning_given_ = true;
+			}
+		}//end CensoredLikelihoodSmallSigmaWarning
+
+		/*!
+		* \brief Cap the covariance parameters to the range that the components use when the parameters are set and an estimated
+		*		smoothness parameter at its upper bound. The optimizers do not know such bounds (e.g., 'MAX_ESTIMATED_MATERN_SHAPE' for
+		*		an estimated Matern smoothness), and the returned estimates should be the values that have been used
+		* \param[out] cov_pars Covariance parameters (on transformed scale)
+		* \param initial_values If true, cov_pars are the initial values of an estimation (see 'CovFunction::CapPars()')
+		*/
+		void CapCovPars(vec_t& cov_pars,
+			bool initial_values = false) {
 			CHECK(cov_pars.size() == num_cov_par_);
+			CHECK((int)estimate_cov_par_index_.size() == num_cov_par_);
 			for (int igp = 0; igp < num_sets_re_; ++igp) {
 				for (int j = 0; j < num_comps_total_; ++j) {
 					const int ind_first_par = ind_par_[j] + igp * num_cov_par_per_set_re_;
 					const int num_par_comp = ind_par_[j + 1] - ind_par_[j];
 					vec_t pars = cov_pars.segment(ind_first_par, num_par_comp);
+					const int* estimate_par_index = estimate_cov_par_index_.data() + ind_first_par;
 					if (gp_approx_ == "fitc" || gp_approx_ == "full_scale_tapering" || gp_approx_ == "full_scale_vecchia") {
-						GetForCluster(re_comps_ip_, unique_clusters_[0], igp)[j]->CapCovPars(pars);
+						GetForCluster(re_comps_ip_, unique_clusters_[0], igp)[j]->CapCovPars(pars, estimate_par_index, initial_values);
 					}
 					else if (gp_approx_ == "vecchia" && !grouped_RE_and_vecchia_GP_) {
-						GetForCluster(re_comps_vecchia_, unique_clusters_[0], igp)[j]->CapCovPars(pars);
+						GetForCluster(re_comps_vecchia_, unique_clusters_[0], igp)[j]->CapCovPars(pars, estimate_par_index, initial_values);
 					}
 					else if (grouped_RE_and_vecchia_GP_ && j == (num_comps_total_ - 1)) {
-						GetForCluster(re_comps_vecchia_, unique_clusters_[0], igp)[0]->CapCovPars(pars);
+						GetForCluster(re_comps_vecchia_, unique_clusters_[0], igp)[0]->CapCovPars(pars, estimate_par_index, initial_values);
 					}
 					else {
-						GetForCluster(re_comps_, unique_clusters_[0], igp)[j]->CapCovPars(pars);
+						GetForCluster(re_comps_, unique_clusters_[0], igp)[j]->CapCovPars(pars, estimate_par_index, initial_values);
 					}
 					cov_pars.segment(ind_first_par, num_par_comp) = pars;
 				}
@@ -9853,7 +10481,7 @@ namespace GPBoost {
 				for (int icol = 0; icol < num_covariates_; ++icol) {
 					if (!has_intercept_ || icol != intercept_col_) {
 						if (has_intercept_) {
-							beta_trans[igp * num_covariates_ + intercept_col_] += beta_trans[igp * num_covariates_ + icol] * loc_transf_[icol];
+							beta_trans[igp * num_covariates_ + intercept_col_] += beta_trans[igp * num_covariates_ + icol] * loc_transf_[icol] / intercept_value_;
 						}
 						beta_trans[igp * num_covariates_ + icol] *= scale_transf_[icol];
 					}
@@ -9882,7 +10510,7 @@ namespace GPBoost {
 					if (!has_intercept_ || icol != intercept_col_) {
 						beta_orig[igp * num_covariates_ + icol] /= scale_transf_[icol];
 						if (has_intercept_) {
-							beta_orig[igp * num_covariates_ + intercept_col_] -= beta_orig[igp * num_covariates_ + icol] * loc_transf_[icol];
+							beta_orig[igp * num_covariates_ + intercept_col_] -= beta_orig[igp * num_covariates_ + icol] * loc_transf_[icol] / intercept_value_;
 						}
 					}
 				}
@@ -9910,6 +10538,24 @@ namespace GPBoost {
 		}//end BackTransformAuxPars
 
 		/*!
+		* \brief Calculate the covariance matrix of the residual process of the 'full_scale_tapering' approximation: the covariance
+		*		matrix minus the covariance matrix of the predictive process, tapered, plus the error variance for a Gaussian likelihood.
+		*		This requires 'chol_ip_cross_cov_' of the current parameters
+		* \param cluster_i Index / label of the independent realization of the GP
+		* \param j Index of the component
+		*/
+		void CalcCovMatResidFullScaleTapering(data_size_t cluster_i,
+			int j) {
+			std::shared_ptr<RECompGP<T_mat>> re_comp_resid = GetForCluster(re_comps_resid_, cluster_i, 0)[j];
+			re_comp_resid->CalcSigma();
+			re_comp_resid->SubtractPredProcFromSigmaForResidInFullScale(GetForCluster(chol_ip_cross_cov_, cluster_i, 0), true);
+			re_comp_resid->ApplyTaper();
+			if (gauss_likelihood_) {
+				re_comp_resid->AddToDiagonalSigma(GetGaussianNuggetDiagFromWeights(cluster_i, re_comp_resid));//add nugget effect variance
+			}
+		}//end CalcCovMatResidFullScaleTapering
+
+		/*!
 		* \brief Calculate covariance matrices of the components and some auxiliary quantities for some approximations
 		*/
 		void CalcSigmaComps() {
@@ -9920,15 +10566,26 @@ namespace GPBoost {
 						GetForCluster(re_comps_ip_, cluster_i, 0)[j]->CalcSigma();
 						GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->CalcSigma();
 						den_mat_t sigma_ip_stable = *(GetForCluster(re_comps_ip_, cluster_i, 0)[j]->GetZSigmaZt());
-						sigma_ip_stable.diagonal().array() *= JITTER_MULT_IP_FITC_FSA;
+						sigma_ip_stable.diagonal().array() *= JitterMultInducingPoints(sigma_ip_stable, gauss_likelihood_);
 						GetForCluster(chol_fact_sigma_ip_, cluster_i, 0).compute(sigma_ip_stable);
 						const den_mat_t* cross_cov = GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->GetSigmaPtr();
 						if (gp_approx_ == "fitc") {
-							den_mat_t sigma_ip_Ihalf_sigma_cross_covT = (*cross_cov).transpose();
-							//TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0),
-							//	sigma_ip_Ihalf_sigma_cross_covT, sigma_ip_Ihalf_sigma_cross_covT, false);
-							GPBoost::solve_lower_triangular(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0),
-								sigma_ip_Ihalf_sigma_cross_covT, sigma_ip_Ihalf_sigma_cross_covT, GPU_use_);
+							// variance of the predictive process, i.e., the diagonal of sigma_cross_cov * sigma_ip^-1 * sigma_cross_cov^T
+							vec_t pred_proc_var;
+							if (!GPU_use_ || !PredictiveProcessVarianceGPU(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0), *cross_cov,
+								GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->SigmaVersion(), pred_proc_var)) {
+								den_mat_t sigma_ip_Ihalf_sigma_cross_covT;
+								CalcTranspose(*cross_cov, sigma_ip_Ihalf_sigma_cross_covT);
+								//TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0),
+								//	sigma_ip_Ihalf_sigma_cross_covT, sigma_ip_Ihalf_sigma_cross_covT, false);
+								GPBoost::solve_lower_triangular(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0),
+									sigma_ip_Ihalf_sigma_cross_covT, sigma_ip_Ihalf_sigma_cross_covT, GPU_use_);
+								pred_proc_var.resize(sigma_ip_Ihalf_sigma_cross_covT.cols());
+#pragma omp parallel for schedule(static)
+								for (int ii = 0; ii < (int)sigma_ip_Ihalf_sigma_cross_covT.cols(); ++ii) {
+									pred_proc_var[ii] = sigma_ip_Ihalf_sigma_cross_covT.col(ii).array().square().sum();
+								}
+							}
 							if (gauss_likelihood_) {
 								fitc_resid_diag_[cluster_i] = GetGaussianNuggetDiagFromWeights(cluster_i, re_comps_cross_cov_[cluster_i][0][0]);//add nugget effect variance
 							}
@@ -9937,7 +10594,7 @@ namespace GPBoost {
 							}
 							//add marginal variance
 							if (GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->VarianceOnDiagonal()) {
-								fitc_resid_diag_[cluster_i].array() += sigma_ip_stable.coeffRef(0, 0);
+								fitc_resid_diag_[cluster_i].array() += (*(GetForCluster(re_comps_ip_, cluster_i, 0)[j]->GetZSigmaZt())).coeff(0, 0);// without jitter
 							}
 							else {
 #pragma omp parallel for schedule(static)
@@ -9945,25 +10602,17 @@ namespace GPBoost {
 									fitc_resid_diag_[cluster_i][ii] += GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->GetZSigmaZtij(ii, ii);//uses coords of all data points (not IPs) to calculate Sigma[ii,ii]
 								}
 							}
-#pragma omp parallel for schedule(static)
-							for (int ii = 0; ii < GetForCluster(re_comps_cross_cov_, cluster_i, 0)[0]->GetNumUniqueREs(); ++ii) {
-								fitc_resid_diag_[cluster_i][ii] -= sigma_ip_Ihalf_sigma_cross_covT.col(ii).array().square().sum();
-							}
+							fitc_resid_diag_[cluster_i] -= pred_proc_var;
 						}
 						else if (gp_approx_ == "full_scale_tapering" || gp_approx_ == "full_scale_vecchia") {
 							// Subtract predictive process covariance
-							GetForCluster(chol_ip_cross_cov_, cluster_i, 0) = (*cross_cov).transpose();
+							CalcTranspose(*cross_cov, GetForCluster(chol_ip_cross_cov_, cluster_i, 0));
 							//TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0),
 							//	GetForCluster(chol_ip_cross_cov_, cluster_i, 0), GetForCluster(chol_ip_cross_cov_, cluster_i, 0), false);
 							GPBoost::solve_lower_triangular(GetForCluster(chol_fact_sigma_ip_, cluster_i, 0),
 								GetForCluster(chol_ip_cross_cov_, cluster_i, 0), GetForCluster(chol_ip_cross_cov_, cluster_i, 0), GPU_use_);
 							if (gp_approx_ == "full_scale_tapering") {
-								GetForCluster(re_comps_resid_, cluster_i, 0)[j]->CalcSigma();
-								GetForCluster(re_comps_resid_, cluster_i, 0)[j]->SubtractPredProcFromSigmaForResidInFullScale(GetForCluster(chol_ip_cross_cov_, cluster_i, 0), true);
-								GetForCluster(re_comps_resid_, cluster_i, 0)[j]->ApplyTaper();
-								if (gauss_likelihood_) {
-									GetForCluster(re_comps_resid_, cluster_i, 0)[j]->AddToDiagonalSigma(GetGaussianNuggetDiagFromWeights(cluster_i, re_comps_resid_[cluster_i][0][j]));//add nugget effect variance
-								}
+								CalcCovMatResidFullScaleTapering(cluster_i, j);
 							}
 						}
 					}//end gp_approx_ == "fitc" || gp_approx_ == "full_scale_tapering"
@@ -10215,6 +10864,7 @@ namespace GPBoost {
 				}
 				if (armijo_condition_ && use_nesterov_acc) {
 					vec_t delta_pars = cov_aux_pars.array().log().matrix() - cov_pars_after_grad_aux.array().log().matrix();//gradient steps / update is done on log-scale
+					SetFixedCovPars(vec_t::Zero(delta_pars.size()), 0, delta_pars);//parameters that are not estimated are not log-transformed and do not change
 					vec_t delta_cov_pars;
 					if (profile_out_error_variance_) {
 						delta_cov_pars = delta_pars.segment(1, num_grad_cov_par);
@@ -10507,12 +11157,14 @@ namespace GPBoost {
 				else {
 					cov_pars_new = (cov_pars.array().log() - update.array()).exp().matrix();//make update on log-scale
 				}
+				SetFixedCovPars(cov_pars, profile_out_error_variance_ ? 1 : 0, cov_pars_new);//parameters that are not estimated are not log-transformed
 				ApplyGaussianNuggetLowerBound(cov_pars_new, "updating Gaussian covariance parameters");
 				// Apply Nesterov acceleration
 				if (use_nesterov_acc) {
 					cov_pars_after_grad_aux = cov_pars_new;
 					ApplyMomentumStep(it, cov_pars_after_grad_aux, cov_pars_after_grad_aux_lag1, cov_pars_new, acc_rate_cov,
 						nesterov_schedule_version, profile_out_error_variance_, momentum_offset, true);
+					SetFixedCovPars(cov_pars_after_grad_aux, profile_out_error_variance_ ? 1 : 0, cov_pars_new);
 					// Note: (i) cov_pars_after_grad_aux and cov_pars_after_grad_aux_lag1 correspond to the parameters obtained after calculating the gradient before applying acceleration
 					//		 (ii) cov_pars (below this) are the parameters obtained after applying acceleration (and cov_pars_lag1 is simply the value of the previous iteration)
 					// We first apply a gradient step and then an acceleration step (and not the other way aroung) since this is computationally more efficient 
@@ -11068,6 +11720,7 @@ namespace GPBoost {
 		*/
 		double CalcModePostRandEffCalcMLL(const double* fixed_effects,
 			bool calc_mll) {
+			GPB_PHASE_TIMER("laplace_mode_and_mll");
 			double mll = 0.;
 			double mll_cluster_i;
 			const double* fixed_effects_cluster_i_ptr = nullptr;
@@ -11146,7 +11799,10 @@ namespace GPBoost {
 		*/
 		void CalcCovFactor(bool transf_scale,
 			double nugget_var) {
+			GPB_PHASE_TIMER("cov_factor");
 			if (gp_approx_ == "vecchia" || gp_approx_ == "full_scale_vecchia") {
+				// The first determination of correlation-based neighbors if neither an estimation nor an evaluation with given
+				//	parameters has done this
 				if (!nearest_neighbors_determined_ &&
 					ShouldRedetermineNearestNeighborsVecchiaInducingPointsFITC(true)) {
 					RedetermineNearestNeighborsVecchiaInducingPointsFITC(true);
@@ -11246,6 +11902,12 @@ namespace GPBoost {
 		void CalcCovFactorVecchia(bool transf_scale,
 			double nugget_var) {
 			cov_factor_vecchia_calculated_on_transf_scale_ = transf_scale;
+			const bool calc_gradient = calc_vecchia_gradient_with_factor_ && transf_scale && gp_approx_ == "vecchia";
+			std::vector<int> estimate_cov_par_index_gp = EstimateCovParIndexGrad();
+			bool exclude_marg_var_grad = false;
+			if (calc_gradient) {
+				VecchiaGradientIndices(estimate_cov_par_index_gp, exclude_marg_var_grad);
+			}
 			for (int igp = 0; igp < num_sets_re_; ++igp) {
 				for (const auto& cluster_i : unique_clusters_) {
 					data_size_t num_re_cluster_i = GetForCluster(re_comps_vecchia_, cluster_i, igp)[0]->GetNumUniqueREs();
@@ -11255,14 +11917,14 @@ namespace GPBoost {
 						add_diag = GetGaussianVecchiaAddDiagFromWeights(cluster_i, re_comps_vecchia_[cluster_i][igp][0], nugget_var);
 						add_diag_ptr = add_diag.data();
 					}
-					CalcCovFactorGradientVecchia(num_re_cluster_i, true, false, re_comps_vecchia_[cluster_i][igp],
+					CalcCovFactorGradientVecchia(num_re_cluster_i, true, calc_gradient, re_comps_vecchia_[cluster_i][igp],
 						re_comps_cross_cov_[cluster_i][0], re_comps_ip_[cluster_i][0], GetForCluster(chol_fact_sigma_ip_, cluster_i, 0), GetForCluster(chol_ip_cross_cov_, cluster_i, 0), nearest_neighbors_[cluster_i][igp],
 						dist_obs_neighbors_[cluster_i][igp], dist_between_neighbors_[cluster_i][igp],
 						entries_init_B_[cluster_i][igp], z_outer_z_obs_neighbors_[cluster_i][igp],
 						B_[cluster_i][igp], D_inv_[cluster_i][igp], B_grad_[cluster_i][igp], D_grad_[cluster_i][igp], GetForCluster(sigma_ip_inv_cross_cov_T_, cluster_i, 0),
 						GetForCluster(sigma_ip_grad_sigma_ip_inv_cross_cov_T_, cluster_i, 0), transf_scale, nugget_var,
-						gauss_likelihood_, num_gp_total_, gauss_likelihood_, save_distances_isotropic_cov_fct_Vecchia_, gp_approx_,
-						add_diag_ptr, EstimateCovParIndexGrad(), nearest_neighbors_determined_, false);
+						gauss_likelihood_ && !calc_gradient, num_gp_total_, gauss_likelihood_, save_distances_isotropic_cov_fct_Vecchia_, gp_approx_,
+						add_diag_ptr, estimate_cov_par_index_gp, nearest_neighbors_determined_, exclude_marg_var_grad);
 					if (gp_approx_ == "full_scale_vecchia") {
 						//Convert to row-major for parallelization
 						B_rm_[cluster_i][0] = sp_mat_rm_t(B_[cluster_i][0]);
@@ -11272,6 +11934,7 @@ namespace GPBoost {
 					}
 				}
 			}
+			vecchia_gradient_calculated_with_factor_ = calc_gradient;
 		}//end CalcCovFactorVecchia
 
 		/*!
@@ -11306,11 +11969,15 @@ namespace GPBoost {
 			for (const auto& cluster_i : unique_clusters_) {
 				std::shared_ptr<RECompGP<den_mat_t>> re_comp_gp_clus0 = re_comps_vecchia_[cluster_i][0][0];
 				if (ReuseIndPointsForPreconditioner(cluster_i)) {
-					// the inducing points of the model are used, as after a redetermination (see 'RedetermineNearestNeighborsVecchiaInducingPointsFITC')
+					// the inducing points of the model are used, as after a redetermination (see 'RedetermineNearestNeighborsVecchiaInducingPointsFITC'),
+					//	and their matrices have been calculated with the same parameters in 'CalcSigmaComps()'
 					re_comps_ip_preconditioner_[cluster_i][0] = re_comps_ip_[cluster_i][0];
 					re_comps_cross_cov_preconditioner_[cluster_i][0] = re_comps_cross_cov_[cluster_i][0];
+					GetForCluster(chol_fact_sigma_ip_preconditioner_, cluster_i, 0) = GetForCluster(chol_fact_sigma_ip_, cluster_i, 0);
+					GetForCluster(chol_ip_cross_cov_preconditioner_, cluster_i, 0) = GetForCluster(chol_ip_cross_cov_, cluster_i, 0);
+					continue;
 				}
-				else if (clusters_with_ind_points_for_preconditioner_.find(cluster_i) == clusters_with_ind_points_for_preconditioner_.end()) {
+				if (clusters_with_ind_points_for_preconditioner_.find(cluster_i) == clusters_with_ind_points_for_preconditioner_.end()) {
 					std::vector<std::shared_ptr<RECompGP<den_mat_t>>> re_comps_ip_cluster_i;
 					std::vector<std::shared_ptr<RECompGP<den_mat_t>>> re_comps_cross_cov_cluster_i;
 					int num_ind_points = fitc_piv_chol_preconditioner_rank_;
@@ -11390,10 +12057,10 @@ namespace GPBoost {
 					GetForCluster(re_comps_ip_preconditioner_, cluster_i, 0)[j]->CalcSigma();
 					GetForCluster(re_comps_cross_cov_preconditioner_, cluster_i, 0)[j]->CalcSigma();
 					den_mat_t sigma_ip_stable = *(GetForCluster(re_comps_ip_preconditioner_, cluster_i, 0)[j]->GetZSigmaZt());
-					sigma_ip_stable.diagonal().array() *= JITTER_MULT_IP_FITC_FSA;
+					sigma_ip_stable.diagonal().array() *= JitterMultInducingPoints(sigma_ip_stable, gauss_likelihood_);
 					GetForCluster(chol_fact_sigma_ip_preconditioner_, cluster_i, 0).compute(sigma_ip_stable);
 					const den_mat_t* cross_cov_p = GetForCluster(re_comps_cross_cov_preconditioner_, cluster_i, 0)[j]->GetSigmaPtr();
-					GetForCluster(chol_ip_cross_cov_preconditioner_, cluster_i, 0) = (*cross_cov_p).transpose();
+					CalcTranspose(*cross_cov_p, GetForCluster(chol_ip_cross_cov_preconditioner_, cluster_i, 0));
 					//TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(GetForCluster(chol_fact_sigma_ip_preconditioner_, cluster_i, 0),
 					//	GetForCluster(chol_ip_cross_cov_preconditioner_, cluster_i, 0), GetForCluster(chol_ip_cross_cov_preconditioner_, cluster_i, 0), false);
 					GPBoost::solve_lower_triangular(GetForCluster(chol_fact_sigma_ip_preconditioner_, cluster_i, 0),
@@ -11401,6 +12068,23 @@ namespace GPBoost {
 				}
 			}//end loop over unique_clusters_
 		}//end Calc_FITC_Preconditioner_Vecchia
+
+		/*!
+		* \brief Parameters of the Vecchia GPs whose derivatives are calculated, see 'CalcCovFactorGradientVecchia'
+		* \param[out] estimate_cov_par_index_gp Indicators of the covariance parameters of the GPs that are estimated
+		* \param[out] exclude_marg_var_grad If true, the derivative with respect to the marginal variance is not calculated
+		*/
+		void VecchiaGradientIndices(std::vector<int>& estimate_cov_par_index_gp,
+			bool& exclude_marg_var_grad) {
+			estimate_cov_par_index_gp = EstimateCovParIndexGrad();
+			if (grouped_RE_and_vecchia_GP_) {
+				const int start = ind_par_[0];
+				const int end_excl = ind_par_[num_re_group_total_];
+				estimate_cov_par_index_gp.erase(estimate_cov_par_index_gp.begin() + start, estimate_cov_par_index_gp.begin() + end_excl);
+			}
+			exclude_marg_var_grad = !gauss_likelihood_ && (GetForCluster(re_comps_vecchia_, unique_clusters_[0], 0).size() == 1) &&
+				!(gp_approx_ == "full_scale_vecchia") && FirstCovParScalesCovMat();//gradient is not needed if there is only one GP for non-Gaussian likelihoods and the first parameter scales the entire covariance matrix
+		}
 
 		/*!
 		* \brief Calculate gradients of matrices A and D_inv for Vecchia approximation
@@ -11411,20 +12095,21 @@ namespace GPBoost {
 		void CalcGradientVecchia(bool transf_scale,
 			double nugget_var,
 			bool calc_gradient_nugget) {
+			// See 'CalcCovFactor()'
 			if (!nearest_neighbors_determined_ &&
 				ShouldRedetermineNearestNeighborsVecchiaInducingPointsFITC(true)) {
 				RedetermineNearestNeighborsVecchiaInducingPointsFITC(true);
 				CalcCovFactorVecchia(transf_scale, nugget_var);
 			}
 			CHECK(cov_factor_vecchia_calculated_on_transf_scale_ == transf_scale);
-			std::vector<int> estimate_cov_par_index_gp = EstimateCovParIndexGrad();
-			if (grouped_RE_and_vecchia_GP_) {
-				const int start = ind_par_[0];
-				const int end_excl = ind_par_[num_re_group_total_];
-				estimate_cov_par_index_gp.erase(estimate_cov_par_index_gp.begin() + start, estimate_cov_par_index_gp.begin() + end_excl);
+			if (vecchia_gradient_calculated_with_factor_ && transf_scale && !calc_gradient_nugget) {
+				return;
 			}
-			bool exclude_marg_var_grad = !gauss_likelihood_ && (GetForCluster(re_comps_vecchia_, unique_clusters_[0], 0).size() == 1) &&
-				!(gp_approx_ == "full_scale_vecchia") && FirstCovParScalesCovMat();//gradient is not needed if there is only one GP for non-Gaussian likelihoods and the first parameter scales the entire covariance matrix
+			// the derivatives calculated below replace the ones that have been calculated together with B and D
+			vecchia_gradient_calculated_with_factor_ = false;
+			std::vector<int> estimate_cov_par_index_gp;
+			bool exclude_marg_var_grad;
+			VecchiaGradientIndices(estimate_cov_par_index_gp, exclude_marg_var_grad);
 			for (const auto& cluster_i : unique_clusters_) {
 				for (int igp = 0; igp < num_sets_re_; ++igp) {
 					data_size_t num_re_cluster_i = GetForCluster(re_comps_vecchia_, cluster_i, igp)[0]->GetNumUniqueREs();
@@ -11482,20 +12167,46 @@ namespace GPBoost {
 			const sp_mat_rm_t& B_rm = B_rm_[cluster_i][0];
 			const int num_data_cluster_i = (int)D_inv_B_cross_cov.rows();
 			const int num_ind_points_cluster_i = (int)D_inv_B_cross_cov.cols();
-			if (GPU_use_) {
-				const den_mat_t B_cross_cov = B_rm * cross_cov;
-				GPBoost::matmul(B_cross_cov.transpose(), D_inv_B_cross_cov, sigma_woodbury, GPU_use_);
-				return;
-			}
-			sigma_woodbury = den_mat_t::Zero(num_ind_points_cluster_i, num_ind_points_cluster_i);
-			const int block_size = 4096;
-			den_mat_t B_cross_cov_block;
-			for (int i0 = 0; i0 < num_data_cluster_i; i0 += block_size) {
-				const int num_rows = std::min(block_size, num_data_cluster_i - i0);
-				B_cross_cov_block = B_rm.middleRows(i0, num_rows) * cross_cov;
-				sigma_woodbury.noalias() += B_cross_cov_block.transpose() * D_inv_B_cross_cov.middleRows(i0, num_rows);
-			}
+			// the result is symmetric, so only its lower triangle is calculated. The chunks of rows are multiplied in blocks
+			//	that bound the size of the part of B * Sigma_nm that is held by every thread. The partial sums of the threads need
+			//	together at most the memory of B * Sigma_nm, which is not stored
+			const int block_size = 512;
+			auto add_chunk = [&](int first_row_chunk, int num_rows_chunk, den_mat_t& sigma_woodbury_chunk) {
+				den_mat_t B_cross_cov_block;
+				const int chunk_end = first_row_chunk + num_rows_chunk;
+				for (int first_row = first_row_chunk; first_row < chunk_end; first_row += block_size) {
+					const int num_rows = std::min(block_size, chunk_end - first_row);
+					B_cross_cov_block = B_rm.middleRows(first_row, num_rows) * cross_cov;
+					sigma_woodbury_chunk.triangularView<Eigen::Lower>() += B_cross_cov_block.transpose() * D_inv_B_cross_cov.middleRows(first_row, num_rows);
+				}
+			};
+			sigma_woodbury.setZero(num_ind_points_cluster_i, num_ind_points_cluster_i);
+			const int max_num_concurrent_chunks = std::max(1, num_data_cluster_i / num_ind_points_cluster_i);
+			ParallelSumOfRowChunks(num_data_cluster_i, max_num_concurrent_chunks, add_chunk, true, sigma_woodbury);
+			sigma_woodbury.triangularView<Eigen::StrictlyUpper>() = sigma_woodbury.transpose();
 		}//end CalcGramCrossCovVecchia
+
+		/*!
+		* \brief 'CalcCrossCovVecchiaProducts' and 'CalcGramCrossCovVecchia', on the GPU if it is used
+		* \param cluster_i Cluster index
+		* \param cross_cov Cross covariance matrix Sigma_nm between the data and the inducing points
+		* \param[out] sigma_woodbury (B * Sigma_nm)^T * (D^-1 * B * Sigma_nm)
+		*/
+		void CalcCrossCovVecchiaProductsAndGram(data_size_t cluster_i,
+			const den_mat_t& cross_cov,
+			den_mat_t& sigma_woodbury) {
+			if (GPU_use_) {
+				const vec_t D_inv_diag = D_inv_rm_[cluster_i][0].diagonal();
+				// The copy of the cross-covariance on the GPU is temporary (version -1): it is not used again since the cross-covariance
+				//	changes with the parameters, and the conjugate gradient algorithms keep their own copy
+				if (VecchiaCrossCovProductsGPU(B_rm_[cluster_i][0], D_inv_diag, B_t_D_inv_rm_[cluster_i][0], cross_cov,
+					-1, D_inv_B_cross_cov_[cluster_i][0], B_T_D_inv_B_cross_cov_[cluster_i][0], sigma_woodbury)) {
+					return;
+				}
+			}
+			CalcCrossCovVecchiaProducts(cluster_i, cross_cov);
+			CalcGramCrossCovVecchia(cluster_i, cross_cov, sigma_woodbury);
+		}//end CalcCrossCovVecchiaProductsAndGram
 
 		void CalcCovFactorFITC_FSA() {
 			for (const auto& cluster_i : unique_clusters_) {
@@ -11507,14 +12218,13 @@ namespace GPBoost {
 					else if (gp_approx_ == "full_scale_vecchia") {
 						const den_mat_t* cross_cov = GetForCluster(re_comps_cross_cov_, cluster_i, 0)[0]->GetSigmaPtr();
 						den_mat_t sigma_ip_stable = *(GetForCluster(re_comps_ip_, cluster_i, 0)[0]->GetZSigmaZt());
-						sigma_ip_stable.diagonal().array() *= JITTER_MULT_IP_FITC_FSA;
+						sigma_ip_stable.diagonal().array() *= JitterMultInducingPoints(sigma_ip_stable, gauss_likelihood_);
 						if (gauss_likelihood_) {
 							Log::REFatal("The iterative methods are not implemented for the Full-Scale-Vecchia approximation with Gaussian likelihood. Please use Cholesky.");
 						}
 						const int num_ind_points_cluster_i = (int)(*cross_cov).cols();
-						CalcCrossCovVecchiaProducts(cluster_i, *cross_cov);
 						den_mat_t sigma_woodbury;
-						CalcGramCrossCovVecchia(cluster_i, *cross_cov, sigma_woodbury);
+						CalcCrossCovVecchiaProductsAndGram(cluster_i, *cross_cov, sigma_woodbury);
 						CHECK((int)sigma_woodbury.rows() == num_ind_points_cluster_i);
 						sigma_woodbury += sigma_ip_stable;
 						sigma_woodbury_[cluster_i] = sigma_woodbury;
@@ -11528,11 +12238,10 @@ namespace GPBoost {
 							std::shared_ptr<T_mat> sigma_resid;
 							sigma_resid = GetForCluster(re_comps_resid_, cluster_i, 0)[0]->GetZSigmaZt();
 							diagonal_approx_preconditioner_[cluster_i] = (*sigma_resid).diagonal();
-							sigma_ip_stable_preconditioner.diagonal().array() *= JITTER_MULT_IP_FITC_FSA;
+							sigma_ip_stable_preconditioner.diagonal().array() *= JitterMultInducingPoints(sigma_ip_stable_preconditioner, gauss_likelihood_);
 							diagonal_approx_inv_preconditioner_[cluster_i] = diagonal_approx_preconditioner_[cluster_i].cwiseInverse();
-							//sigma_woodbury_preconditioner = (*cross_cov_preconditioner).transpose() * (diagonal_approx_inv_preconditioner_[cluster_i].asDiagonal() * (*cross_cov_preconditioner));
-							den_mat_t D_cross_cov = diagonal_approx_inv_preconditioner_[cluster_i].asDiagonal() * (*cross_cov_preconditioner);
-							GPBoost::matmul((*cross_cov_preconditioner).transpose(), D_cross_cov, sigma_woodbury_preconditioner, GPU_use_);
+							GPBoost::matmul_AtDA(*cross_cov_preconditioner, &diagonal_approx_inv_preconditioner_[cluster_i], sigma_woodbury_preconditioner, GPU_use_,
+								GetForCluster(re_comps_cross_cov_preconditioner_, cluster_i, 0)[0]->SigmaVersion());
 							sigma_woodbury_preconditioner += sigma_ip_stable_preconditioner;
 							chol_fact_woodbury_preconditioner_[cluster_i].compute(sigma_woodbury_preconditioner);
 						}
@@ -11546,11 +12255,12 @@ namespace GPBoost {
 				else if (matrix_inversion_method_ == "cholesky") {
 					const den_mat_t* cross_cov = GetForCluster(re_comps_cross_cov_, cluster_i, 0)[0]->GetSigmaPtr();
 					den_mat_t sigma_ip_stable = *(GetForCluster(re_comps_ip_, cluster_i, 0)[0]->GetZSigmaZt());
-					sigma_ip_stable.diagonal().array() *= JITTER_MULT_IP_FITC_FSA;
+					sigma_ip_stable.diagonal().array() *= JitterMultInducingPoints(sigma_ip_stable, gauss_likelihood_);
 					den_mat_t sigma_woodbury;// sigma_woodbury = sigma_ip + cross_cov^T * sigma_resid^-1 * cross_cov or for Preconditioner sigma_ip + cross_cov^T * D^-1 * cross_cov
 					if (gp_approx_ == "fitc") {
-						GPBoost::matmul((*cross_cov).transpose(), fitc_resid_diag_[cluster_i].cwiseInverse().asDiagonal() * (*cross_cov), sigma_woodbury, GPU_use_);
-						//sigma_woodbury = ((*cross_cov).transpose() * fitc_resid_diag_[cluster_i].cwiseInverse().asDiagonal()) * (*cross_cov);
+						const vec_t fitc_resid_diag_inv = fitc_resid_diag_[cluster_i].cwiseInverse();
+						GPBoost::matmul_AtDA(*cross_cov, &fitc_resid_diag_inv, sigma_woodbury, GPU_use_,
+							GetForCluster(re_comps_cross_cov_, cluster_i, 0)[0]->SigmaVersion());
 					}
 					else if (gp_approx_ == "full_scale_tapering") {
 						// factorize residual covariance matrix
@@ -11560,11 +12270,10 @@ namespace GPBoost {
 						//ApplyPermutationCholeskyFactor<den_mat_t, T_chol>(chol_fact_resid_[cluster_i], *cross_cov, sigma_resid_Ihalf_cross_cov, false);//DELETE_SOLVEINPLACE
 						//chol_fact_resid_[cluster_i].matrixL().solveInPlace(sigma_resid_Ihalf_cross_cov);
 						TriangularSolveGivenCholesky<T_chol, T_mat, den_mat_t, den_mat_t>(chol_fact_resid_[cluster_i], *cross_cov, sigma_resid_Ihalf_cross_cov, false);
-						sigma_woodbury = sigma_resid_Ihalf_cross_cov.transpose() * sigma_resid_Ihalf_cross_cov;
+						CalcAtDA(sigma_resid_Ihalf_cross_cov, nullptr, sigma_woodbury);
 					}
 					else if (gp_approx_ == "full_scale_vecchia") {
-						CalcCrossCovVecchiaProducts(cluster_i, *cross_cov);
-						CalcGramCrossCovVecchia(cluster_i, *cross_cov, sigma_woodbury);
+						CalcCrossCovVecchiaProductsAndGram(cluster_i, *cross_cov, sigma_woodbury);
 					}
 					sigma_woodbury += sigma_ip_stable;
 
@@ -11598,6 +12307,7 @@ namespace GPBoost {
 		*/
 		void CalcYAux(double marg_variance,
 			bool store_ytilde2) {
+			GPB_PHASE_TIMER("gauss_y_aux");
 			CHECK(gauss_likelihood_);
 			for (const auto& cluster_i : unique_clusters_) {
 				if (y_.find(cluster_i) == y_.end()) {
@@ -11607,7 +12317,8 @@ namespace GPBoost {
 					Log::REFatal("Factorisation of covariance matrix has not been done. Call 'CalcCovFactor' first ");
 				}
 				if (gp_approx_ == "vecchia") {
-					y_aux_[cluster_i] = B_[cluster_i][0].transpose() * D_inv_[cluster_i][0] * B_[cluster_i][0] * y_[cluster_i];
+					// from right to left: from left to right, the sparse product B^T D^-1 B would be formed
+					y_aux_[cluster_i] = B_[cluster_i][0].transpose() * (D_inv_[cluster_i][0] * (B_[cluster_i][0] * y_[cluster_i]));
 				}
 				else if (gp_approx_ == "fitc" || gp_approx_ == "full_scale_tapering" || gp_approx_ == "full_scale_vecchia") {
 					const den_mat_t* cross_cov = GetForCluster(re_comps_cross_cov_, cluster_i, 0)[0]->GetSigmaPtr();
@@ -11850,6 +12561,7 @@ namespace GPBoost {
 		* \brief Update linear fixed-effect coefficients using generalized least squares (GLS)
 		*/
 		void UpdateCoefGLS() {
+			GPB_PHASE_TIMER("gls_update");
 			CHECK(gauss_likelihood_);
 			vec_t y_aux(num_data_);
 			GetYAux(y_aux);
@@ -12137,14 +12849,7 @@ namespace GPBoost {
 				int deriv_par_nb = 0;
 				for (int j = 0; j < num_comps_total_; ++j) {
 					if (gp_approx_ == "full_scale_tapering" && matrix_inversion_method_ == "iterative") {
-						GetForCluster(re_comps_resid_, cluster_i, 0)[j]->CalcSigma();
-						// Subtract predictive process covariance
-						GetForCluster(re_comps_resid_, cluster_i, 0)[j]->SubtractPredProcFromSigmaForResidInFullScale(GetForCluster(chol_ip_cross_cov_, cluster_i, 0), true);
-						// Apply Taper
-						GetForCluster(re_comps_resid_, cluster_i, 0)[j]->ApplyTaper();
-						if (gauss_likelihood_) {
-							GetForCluster(re_comps_resid_, cluster_i, 0)[j]->AddToDiagonalSigma(GetGaussianNuggetDiagFromWeights(cluster_i, re_comps_resid_[cluster_i][0][j]));//add nugget effect variance
-						}
+						CalcCovMatResidFullScaleTapering(cluster_i, j);
 						sigma_resid = GetForCluster(re_comps_resid_, cluster_i, 0)[j]->GetZSigmaZt();
 					}
 					const den_mat_t* cross_cov = GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->GetSigmaPtr();
@@ -12163,6 +12868,8 @@ namespace GPBoost {
 						// Derivative of Components
 						std::shared_ptr<den_mat_t> cross_cov_grad = GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->GetZSigmaZtGrad(jpar, transf_scale, cov_pars[0]);
 						den_mat_t sigma_ip_stable_grad = *(GetForCluster(re_comps_ip_, cluster_i, 0)[j]->GetZSigmaZtGrad(jpar, transf_scale, cov_pars[0]));
+						// derivative of the inducing point matrix with the jitter (the diagonal part of 'fitc' below has no jitter)
+						JitterInducingPointsGrad(*(GetForCluster(re_comps_ip_, cluster_i, 0)[j]->GetZSigmaZt()), gauss_likelihood_, sigma_ip_stable_grad);
 						den_mat_t sigma_ip_grad_inv_sigma_cross_cov = sigma_ip_stable_grad * sigma_ip_inv_sigma_cross_cov;
 						if (gp_approx_ == "full_scale_tapering") {
 							// Initialize Residual Process
@@ -12239,6 +12946,7 @@ namespace GPBoost {
 								}
 								if (has_weights_ && include_error_var && !transf_scale) {
 									den_mat_t R_rand_vec = weights_[cluster_i].cwiseInverse().asDiagonal() * rand_vec_fisher_info_[cluster_i];
+									sigma_inv_R_rand_vec_nugget.resize(num_data_per_cluster_[cluster_i], num_rand_vec_trace_);
 									if (cg_preconditioner_type_ == "fitc") {
 										const den_mat_t* cross_cov_preconditioner = GetForCluster(re_comps_cross_cov_preconditioner_, cluster_i, 0)[0]->GetSigmaPtr();
 										CGFSA_MULTI_RHS<T_mat>(*sigma_resid, *cross_cov_preconditioner, GetForCluster(chol_ip_cross_cov_, cluster_i, 0), R_rand_vec, sigma_inv_R_rand_vec_nugget, NaN_found,
@@ -12269,7 +12977,7 @@ namespace GPBoost {
 								- sigma_ip_inv_sigma_cross_cov.transpose() * (sigma_ip_grad_inv_sigma_cross_cov * sigma_inv_rand_vec);
 						}
 						else if (gp_approx_ == "fitc") {
-							den_mat_t sigma_ip_stable_grad_nugget = *(GetForCluster(re_comps_ip_, cluster_i, 0)[j]->GetZSigmaZtGrad(jpar, transf_scale, 1.));
+							den_mat_t sigma_ip_stable_grad_nugget = *(GetForCluster(re_comps_ip_, cluster_i, 0)[j]->GetZSigmaZtGrad(jpar, transf_scale, cov_pars[0]));
 							vec_t FITC_Diag_grad = vec_t::Zero(num_data_per_cluster_[cluster_i]);
 							if (GetForCluster(re_comps_cross_cov_, cluster_i, 0)[0]->VarianceOnDiagonal()) {
 								FITC_Diag_grad.array() += sigma_ip_stable_grad_nugget.coeffRef(0, 0);
@@ -12278,7 +12986,7 @@ namespace GPBoost {
 								CHECK(num_data_per_cluster_[cluster_i] == GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->GetNumUniqueREs());
 #pragma omp parallel for schedule(static)
 								for (int ii = 0; ii < GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->GetNumUniqueREs(); ++ii) {
-									FITC_Diag_grad[ii] += GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->GetZSigmaZtGradDiagonal_ii(ii, jpar, transf_scale, 1.);//uses coords of all data points to calculate Sigma[ii,ii]
+									FITC_Diag_grad[ii] += GetForCluster(re_comps_cross_cov_, cluster_i, 0)[j]->GetZSigmaZtGradDiagonal_ii(ii, jpar, transf_scale, cov_pars[0]);//uses coords of all data points to calculate Sigma[ii,ii]
 								}
 							}
 #pragma omp parallel for schedule(static)
@@ -12317,6 +13025,73 @@ namespace GPBoost {
 								- sigma_ip_inv_sigma_cross_cov.transpose() * (sigma_ip_grad_inv_sigma_cross_cov * sigma_inv_rand_vec);
 						}
 						deriv_par_nb += 1;
+					}
+					// On the original scale, the jitter of the inducing point matrix depends on the error variance if it is larger than the
+					//	constant jitter, since it grows with the ratio of the marginal variances and the error variance, see 'JitterMultInducingPoints()'.
+					//	The derivative of the covariance matrix wrt the error variance is then R - (jitter_mult - 1) * dPsi / d(jitter_mult),
+					//	where R = diag(1 / weights) is the derivative for a constant jitter
+					if (include_error_var && !transf_scale) {
+						const den_mat_t sigma_ip = *(GetForCluster(re_comps_ip_, cluster_i, 0)[j]->GetZSigmaZt());
+						const double jitter_mult = JitterMultInducingPoints(sigma_ip, gauss_likelihood_);
+						if (jitter_mult > JITTER_MULT_IP_FITC_FSA) {
+							// dPsi / d(jitter_mult) = -A^T diag(Sigma_m) A + derivative of the residual process, with A = Sigma_m^-1 Sigma_mn
+							const vec_t sigma_ip_diag = sigma_ip.diagonal();
+							vec_t fitc_diag_jitter_grad;
+							T_mat resid_jitter_grad;
+							if (gp_approx_ == "fitc") {
+								fitc_diag_jitter_grad = (sigma_ip_inv_sigma_cross_cov.array().square().colwise() * sigma_ip_diag.array()).colwise().sum().transpose();
+							}
+							else {
+								resid_jitter_grad = *(GetForCluster(re_comps_resid_, cluster_i, 0)[j]->GetZSigmaZt());
+								resid_jitter_grad *= 0.;
+								den_mat_t sigma_ip_diag_A = sigma_ip_diag.asDiagonal() * sigma_ip_inv_sigma_cross_cov;
+								SubtractProdFromMat<T_mat>(resid_jitter_grad, -sigma_ip_inv_sigma_cross_cov, sigma_ip_diag_A, false);
+								GetForCluster(re_comps_resid_, cluster_i, 0)[j]->ApplyTaper(*(GetForCluster(re_comps_resid_, cluster_i, 0)[j]->dist_), resid_jitter_grad);
+							}
+							auto jitter_grad_times = [&](const den_mat_t& rhs) -> den_mat_t {
+								den_mat_t res = -(sigma_ip_inv_sigma_cross_cov.transpose() * (sigma_ip_diag.asDiagonal() * (sigma_ip_inv_sigma_cross_cov * rhs)));
+								if (gp_approx_ == "fitc") {
+									res += fitc_diag_jitter_grad.asDiagonal() * rhs;
+								}
+								else {
+									res += resid_jitter_grad * rhs;
+								}
+								return res;
+							};
+							auto psi_inv_times = [&](const den_mat_t& rhs) -> den_mat_t {
+								den_mat_t res;
+								if (gp_approx_ == "fitc") {
+									den_mat_t D_inv_rhs = fitc_resid_diag_[cluster_i].cwiseInverse().asDiagonal() * rhs;
+									den_mat_t D_inv_cross_cov = fitc_resid_diag_[cluster_i].cwiseInverse().asDiagonal() * (*cross_cov);
+									res = D_inv_rhs - D_inv_cross_cov * (chol_fact_sigma_woodbury_[cluster_i].solve((*cross_cov).transpose() * D_inv_rhs));
+								}
+								else if (matrix_inversion_method_ == "cholesky") {
+									den_mat_t resid_inv_rhs = chol_fact_resid_[cluster_i].solve(rhs);
+									res = resid_inv_rhs - Sigma_inv_cross_cov * (chol_fact_sigma_woodbury_[cluster_i].solve((*cross_cov).transpose() * resid_inv_rhs));
+								}
+								else {
+									res.resize(rhs.rows(), rhs.cols());
+									const den_mat_t* cross_cov_cg = (cg_preconditioner_type_ == "fitc") ?
+										GetForCluster(re_comps_cross_cov_preconditioner_, cluster_i, 0)[0]->GetSigmaPtr() : cross_cov;
+									CGFSA_MULTI_RHS<T_mat>(*sigma_resid, *cross_cov_cg, GetForCluster(chol_ip_cross_cov_, cluster_i, 0), rhs, res, NaN_found,
+										num_data_per_cluster_[cluster_i], num_rand_vec_trace_, cg_max_num_it_tridiag_, cg_delta_conv_, cg_preconditioner_type_,
+										chol_fact_woodbury_preconditioner_[cluster_i], diagonal_approx_inv_preconditioner_[cluster_i],
+										cg_convergence_params_);
+									if (NaN_found) {
+										Log::REFatal("CalcFisherInformation_FITC_FSA: Nan or Inf value generated in the conjugate gradient method ");
+									}
+								}
+								return res;
+							};
+							// the terms of the error variance below are (dPsi / d(error var)) Psi^-1 z and Psi^-1 (dPsi / d(error var)) z
+							sigma_inv_rand_vec_nugget -= (jitter_mult - 1.) * jitter_grad_times(psi_inv_times(rand_vec_fisher_info_[cluster_i]));
+							sigma_inv_R_rand_vec_nugget -= (jitter_mult - 1.) * psi_inv_times(jitter_grad_times(rand_vec_fisher_info_[cluster_i]));
+						}
+					}
+					if (gp_approx_ == "full_scale_tapering") {
+						// The derivatives have replaced the covariance matrix of the residual process by the covariance matrix of the
+						//	component, which the iterative methods would otherwise use in later calculations
+						CalcCovMatResidFullScaleTapering(cluster_i, j);
 					}
 				}
 				if (include_error_var) {
@@ -12440,11 +13215,9 @@ namespace GPBoost {
 										Zjt_Zk_[cluster_i].push_back((T_mat)((*Z_j).transpose() * (*Z_k)));
 									}
 								}
-								Zjt_Zk_squaredNorm_[cluster_i].push_back(Zjt_Zk_[cluster_i][counter].squaredNorm());
 							}
 							T_mat LInvZtZj_t_LInvZtZk = LInvZtZj_[cluster_i][j].transpose() * LInvZtZj_[cluster_i][k];
-							double FI_jk = Zjt_Zk_squaredNorm_[cluster_i][counter] + LInvZtZj_t_LInvZtZk.squaredNorm() -
-								2. * (double)(Zjt_Zk_[cluster_i][counter].cwiseProduct(LInvZtZj_t_LInvZtZk)).sum();
+							double FI_jk = (Zjt_Zk_[cluster_i][counter] - LInvZtZj_t_LInvZtZk).squaredNorm();
 							if (transf_scale) {
 								FI_jk *= cov_pars[j + 1] * cov_pars[k + 1];
 							}
@@ -12644,9 +13417,11 @@ namespace GPBoost {
 			CalcFisherInformation(cov_pars, FI, false, true, false);
 			const double nan_value = std::numeric_limits<double>::quiet_NaN();
 			std_dev = vec_t::Constant(FI.rows(), nan_value);
+			// Parameters on which the likelihood does not depend (e.g., the range of a constant ARD feature) have a zero row and
+			//	column in the Fisher information. They are left out, so that the information of the others is invertible
 			std::vector<int> ind_estimated;
 			for (int i = 0; i < (int)FI.rows(); ++i) {
-				if (i >= (int)estimate_cov_par_index_.size() || estimate_cov_par_index_[i] > 0) {
+				if ((i >= (int)estimate_cov_par_index_.size() || estimate_cov_par_index_[i] > 0) && FI(i, i) != 0.) {
 					ind_estimated.push_back(i);
 				}
 			}
@@ -12809,6 +13584,11 @@ namespace GPBoost {
 			vec_t pars_change1, pars_change2, grad_change1, grad_change2;
 			vec_t unused_dummy;
 			for (int i = 0; i < length_grad; ++i) {
+				if (!CovParIsEstimated(i + offset) && !std::isfinite(log_pars[i + offset])) {
+					// a parameter that is not estimated can be zero, infinite, or negative (see 'SetFixedCovPars'), and its row is not needed
+					H.row(i).setZero();
+					continue;
+				}
 				// cov_aux_pars plus / minus delta
 				pars_change1 = cov_aux_pars;
 				pars_change2 = cov_aux_pars;
@@ -12915,7 +13695,8 @@ namespace GPBoost {
 			const double nan_value = std::numeric_limits<double>::quiet_NaN();
 			std::vector<int> ind_estimated;
 			for (int i = 0; i < num_cov_par_; ++i) {
-				if (estimate_cov_par_index_[i] > 0) {
+				// a parameter on which the likelihood does not depend (e.g., the range of a constant ARD feature) has a zero row and column
+				if (estimate_cov_par_index_[i] > 0 && Hessian(i, i) != 0.) {
 					ind_estimated.push_back(i);
 				}
 			}
@@ -13053,10 +13834,9 @@ namespace GPBoost {
 				// no need to call CalcCovFactor here for the Vecchia approximation for Gaussian data, this is done in the prediction steps below, 
 				//	but when predicting training data random effects, this is required
 				if (calc_cov_factor) {
-					if (ShouldRedetermineNearestNeighborsVecchiaInducingPointsFITC(true)) {
-						RedetermineNearestNeighborsVecchiaInducingPointsFITC(true);//called if gp_approx_ == "vecchia" or  gp_approx_ == "full_scale_vecchia" and neighbors are selected based on correlations and not distances or gp_approx_ == "fitc" with ard kernel
-					}
+					RedetermineNearestNeighborsVecchiaInducingPointsFITCForGivenPars();
 					CalcCovFactor(true, 1.);
+					cov_factor_calculated_by_last_prediction_ = true;
 					if (!gauss_likelihood_) {
 						//We reset the initial modes to 0. This is done to avoid that different calls to the prediction function lead to (very small) differences
 						//	as the mode is calculated from different starting values.
@@ -13069,10 +13849,6 @@ namespace GPBoost {
 					}//end not gauss_likelihood_
 				}//end if calc_cov_factor
 				if (gauss_likelihood_) {
-					if ((optimizer_cov_pars_ == "lbfgs_not_profile_out_nugget" || optimizer_cov_pars_ == "lbfgs") &&
-						gp_approx_ != "vecchia") {//there are no covariance matrices of individual components for the Vecchia approximation, everything is done in 'CalcCovFactor' above
-						CalcSigmaComps();
-					}
 					CalcYAux(1., false);//note: in some cases a call to CalcYAux() could be avoided (e.g. no covariates and not GPBoost algorithm)...
 				}
 			}//end not (gp_approx_ == "vecchia" && gauss_likelihood_)
@@ -13463,60 +14239,49 @@ namespace GPBoost {
 #else
 								num_threads = 1;
 #endif
-								// seeded at every call so that repeated predictions with the same model give the same result
-								cg_generator_ = RNG_t(seed_rand_vec_trace_);
-								std::uniform_int_distribution<> unif(0, 2147483646);
-								std::vector<RNG_t> parallel_rngs;
-								for (int ig = 0; ig < num_threads; ++ig) {
-									int seed_local = unif(cg_generator_);
-									parallel_rngs.push_back(RNG_t(seed_local));
-								}
+								// The simulated vectors are stored in batches of 16 vectors per thread, and the sum of their outer
+								//	products is updated after each batch with a matrix product. This needs one dense matrix instead of one
+								//	per thread
+								const int batch_size = 16 * num_threads;
+								den_mat_t sim_pred_cov_batch(num_REs_pred, std::min(batch_size, nsim_var_pred_));
 #pragma omp parallel
 								{
-									int thread_nb;
-#ifdef _OPENMP
-									thread_nb = omp_get_thread_num();
-#else
-									thread_nb = 0;
-#endif
-									RNG_t rng_local = parallel_rngs[thread_nb];
-									den_mat_t pred_cov_private = den_mat_t::Zero(num_REs_pred, num_REs_pred);
-#pragma omp for reduction(||:cg_na_or_inf)
-									for (int i = 0; i < nsim_var_pred_; ++i) {
-										//z_i ~ N(0,I)
-										std::normal_distribution<double> ndist(0.0, 1.0);
-										vec_t rand_vec_pred_I_1(cum_num_rand_eff_[cluster_i][num_comps_total_]), rand_vec_pred_I_2(num_data_per_cluster_[cluster_i]);
-										for (int j = 0; j < cum_num_rand_eff_[cluster_i][num_comps_total_]; j++) {
-											rand_vec_pred_I_1(j) = ndist(rng_local);
-										}
-										for (int j = 0; j < num_data_per_cluster_[cluster_i]; j++) {
-											rand_vec_pred_I_2(j) = ndist(rng_local);
-										}
-										if (weights_sqrt.size() > 0) {
-											rand_vec_pred_I_2.array() *= weights_sqrt.array();
-										}
-										//z_i ~ N(0,(Sigma^(-1) + Z^T W Z))
-										vec_t rand_vec_pred_SigmaI_plus_ZtZ = SigmaI_diag_sqrt.asDiagonal() * rand_vec_pred_I_1 + Zt_[cluster_i] * rand_vec_pred_I_2;
-										vec_t rand_vec_pred_SigmaI_plus_ZtZ_inv(cum_num_rand_eff_[cluster_i][num_comps_total_]);
-										//z_i ~ N(0,(Sigma^(-1) + Z^T Z)^(-1))
-										int num_cg_steps_dummy;
-										bool cg_na_or_inf_i = false;
-										CGRandomEffectsVec(SigmaI_plus_ZtZ_rm_[cluster_i], rand_vec_pred_SigmaI_plus_ZtZ, rand_vec_pred_SigmaI_plus_ZtZ_inv, cg_na_or_inf_i, cg_max_num_it_, cg_delta_conv_pred_, true, THRESHOLD_ZERO_RHS_CG_,
-											true, cg_preconditioner_type_, L_SigmaI_plus_ZtZ_rm_[cluster_i], P_SSOR_L_D_sqrt_inv_rm_[cluster_i], SigmaI_plus_ZtZ_inv_diag_[cluster_i], num_cg_steps_dummy, cg_convergence_params_pred_
-											//cum_num_rand_eff_[cluster_i], num_comps_total_, P_SSOR_D1_inv_[cluster_i], P_SSOR_D2_inv_[cluster_i], P_SSOR_B_rm_[cluster_i]
-										);
-										if (cg_na_or_inf_i) {
-											cg_na_or_inf = true;
-											continue;
-										}
-										//z_i ~ N(0, Z_p (Sigma^(-1) + Z^T Z)^(-1) Z_p^T)
-										vec_t rand_vec_pred = Ztilde * rand_vec_pred_SigmaI_plus_ZtZ_inv;
-										pred_cov_private += rand_vec_pred * rand_vec_pred.transpose();
-									} //end for loop
-#pragma omp critical
-									{
-										pred_cov_global += pred_cov_private;
-									}
+									for (int batch_start = 0; batch_start < nsim_var_pred_; batch_start += batch_size) {
+										const int batch_end = std::min(batch_start + batch_size, nsim_var_pred_);
+#pragma omp for schedule(static) reduction(||:cg_na_or_inf)
+										for (int i = batch_start; i < batch_end; ++i) {
+											//z_i ~ N(0,I)
+											RNG_t rng = RNGForPredictiveVarianceSimulation(seed_rand_vec_trace_, i);
+											std::normal_distribution<double> ndist(0.0, 1.0);
+											vec_t rand_vec_pred_I_1(cum_num_rand_eff_[cluster_i][num_comps_total_]), rand_vec_pred_I_2(num_data_per_cluster_[cluster_i]);
+											for (int j = 0; j < cum_num_rand_eff_[cluster_i][num_comps_total_]; j++) {
+												rand_vec_pred_I_1(j) = ndist(rng);
+											}
+											for (int j = 0; j < num_data_per_cluster_[cluster_i]; j++) {
+												rand_vec_pred_I_2(j) = ndist(rng);
+											}
+											if (weights_sqrt.size() > 0) {
+												rand_vec_pred_I_2.array() *= weights_sqrt.array();
+											}
+											//z_i ~ N(0,(Sigma^(-1) + Z^T W Z))
+											vec_t rand_vec_pred_SigmaI_plus_ZtZ = SigmaI_diag_sqrt.asDiagonal() * rand_vec_pred_I_1 + Zt_[cluster_i] * rand_vec_pred_I_2;
+											vec_t rand_vec_pred_SigmaI_plus_ZtZ_inv(cum_num_rand_eff_[cluster_i][num_comps_total_]);
+											//z_i ~ N(0,(Sigma^(-1) + Z^T Z)^(-1))
+											int num_cg_steps_dummy;
+											bool cg_na_or_inf_i = false;
+											CGRandomEffectsVec(SigmaI_plus_ZtZ_rm_[cluster_i], rand_vec_pred_SigmaI_plus_ZtZ, rand_vec_pred_SigmaI_plus_ZtZ_inv, cg_na_or_inf_i, cg_max_num_it_, cg_delta_conv_pred_, true, THRESHOLD_ZERO_RHS_CG_,
+												true, cg_preconditioner_type_, L_SigmaI_plus_ZtZ_rm_[cluster_i], P_SSOR_L_D_sqrt_inv_rm_[cluster_i], SigmaI_plus_ZtZ_inv_diag_[cluster_i], num_cg_steps_dummy, cg_convergence_params_pred_
+												//cum_num_rand_eff_[cluster_i], num_comps_total_, P_SSOR_D1_inv_[cluster_i], P_SSOR_D2_inv_[cluster_i], P_SSOR_B_rm_[cluster_i]
+											);
+											if (cg_na_or_inf_i) {
+												cg_na_or_inf = true;
+												continue;
+											}
+											//z_i ~ N(0, Z_p (Sigma^(-1) + Z^T Z)^(-1) Z_p^T)
+											sim_pred_cov_batch.col(i - batch_start) = Ztilde * rand_vec_pred_SigmaI_plus_ZtZ_inv;
+										} //end for loop
+										AddOuterProductsInParallelRegion(sim_pred_cov_batch, batch_end - batch_start, pred_cov_global);
+									}//end loop over batches
 								} // end #pragma omp parallel
 								if (cg_na_or_inf) {
 									Log::REFatal("There was Nan or Inf value generated in the Conjugate Gradient Method!");
@@ -13590,14 +14355,7 @@ namespace GPBoost {
 #else
 								num_threads = 1;
 #endif
-								// seeded at every call so that repeated predictions with the same model give the same result
-								cg_generator_ = RNG_t(seed_rand_vec_trace_);
-								std::uniform_int_distribution<> unif(0, 2147483646);
-								std::vector<RNG_t> parallel_rngs;
-								for (int ig = 0; ig < num_threads; ++ig) {
-									int seed_local = unif(cg_generator_);
-									parallel_rngs.push_back(RNG_t(seed_local));
-								}
+								std::vector<vec_t> pred_var_of_thread(num_threads), varred_of_thread(num_threads), c_cov_of_thread(num_threads), c_var_of_thread(num_threads);
 #pragma omp parallel
 								{
 									int thread_nb;
@@ -13606,25 +14364,26 @@ namespace GPBoost {
 #else
 									thread_nb = 0;
 #endif
-									RNG_t rng_local = parallel_rngs[thread_nb];
-									vec_t pred_var_private = vec_t::Zero(num_REs_pred);
-									vec_t varred_private;
-									vec_t c_cov_private;
-									vec_t c_var_private;
+									vec_t& pred_var_private = pred_var_of_thread[thread_nb];
+									vec_t& varred_private = varred_of_thread[thread_nb];
+									vec_t& c_cov_private = c_cov_of_thread[thread_nb];
+									vec_t& c_var_private = c_var_of_thread[thread_nb];
+									pred_var_private = vec_t::Zero(num_REs_pred);
 									//Variance reduction
 									if (cg_preconditioner_type_ == "incomplete_cholesky" || cg_preconditioner_type_ == "ssor") {
 										varred_private = vec_t::Zero(num_REs_pred);
 										c_cov_private = vec_t::Zero(num_REs_pred);
 										c_var_private = vec_t::Zero(num_REs_pred);
 									}
-#pragma omp for reduction(||:cg_na_or_inf)
+#pragma omp for schedule(static) reduction(||:cg_na_or_inf)
 									for (int i = 0; i < nsim_var_pred_; ++i) {
 										//RV - Rademacher
+										RNG_t rng = RNGForPredictiveVarianceSimulation(seed_rand_vec_trace_, i);
 										std::uniform_real_distribution<double> udist(0.0, 1.0);
 										vec_t rand_vec_init(num_REs_pred);
 										double u;
 										for (int j = 0; j < num_REs_pred; j++) {
-											u = udist(rng_local);
+											u = udist(rng);
 											if (u > 0.5) {
 												rand_vec_init(j) = 1.;
 											}
@@ -13662,17 +14421,14 @@ namespace GPBoost {
 										}
 
 									} //end for loop
-#pragma omp critical
-									{
-										pred_var_global += pred_var_private;
-										//Variance reduction
-										if (cg_preconditioner_type_ == "incomplete_cholesky" || cg_preconditioner_type_ == "ssor") {
-											varred_global += varred_private;
-											c_cov += c_cov_private;
-											c_var += c_var_private;
-										}
-									}
 								} // end #pragma omp parallel
+								AddPartialSumsOfThreads(pred_var_of_thread, pred_var_global);
+								//Variance reduction
+								if (cg_preconditioner_type_ == "incomplete_cholesky" || cg_preconditioner_type_ == "ssor") {
+									AddPartialSumsOfThreads(varred_of_thread, varred_global);
+									AddPartialSumsOfThreads(c_cov_of_thread, c_cov);
+									AddPartialSumsOfThreads(c_var_of_thread, c_var);
+								}
 								if (cg_na_or_inf) {
 									Log::REFatal("There was Nan or Inf value generated in the Conjugate Gradient Method!");
 								}
@@ -13903,7 +14659,7 @@ namespace GPBoost {
 			}
 			// Construct components
 			const den_mat_t* cross_cov = GetForCluster(re_comps_cross_cov_, cluster_i, 0)[0]->GetSigmaPtr();
-			den_mat_t sigma_ip_stable = *(GetForCluster(re_comps_ip_, cluster_i, 0)[0]->GetZSigmaZt());
+			const den_mat_t sigma_ip = *(GetForCluster(re_comps_ip_, cluster_i, 0)[0]->GetZSigmaZt());
 			// Cross-covariance between predictions and inducing points C_pm
 			den_mat_t cov_mat_pred_id, cross_dist; // unused dummy variables
 			std::shared_ptr<RECompGP<den_mat_t>> re_comp_cross_cov_cluster_i_pred_ip = re_comps_cross_cov_[cluster_i][0][0];
@@ -13924,7 +14680,7 @@ namespace GPBoost {
 			else if (gp_approx_ == "fitc") {
 				// check whether "FITC diagonal" correction needs to be added for duplicate coordinates
 				std::vector<Triplet_t> triplets;
-				double sigma2 = sigma_ip_stable.coeffRef(0, 0);
+				double sigma2 = sigma_ip.coeff(0, 0);
 				// A prediction point and an observed point are the same if all their coordinates are equal according to 'TwoNumbersAreEqual'.
 				//	The observed points are sorted by every coordinate. For a prediction point, the candidates are the observed points whose
 				//	value of one coordinate is within the tolerance of 'TwoNumbersAreEqual', and the coordinate with the fewest candidates
@@ -14070,7 +14826,7 @@ namespace GPBoost {
 				if (calc_diag_resid_var_pred) {
 					resid_diag_pred = vec_t::Zero(num_REs_pred);
 					if (GetForCluster(re_comps_cross_cov_, cluster_i, 0)[0]->VarianceOnDiagonal()) {
-						resid_diag_pred.array() += sigma_ip_stable.coeffRef(0, 0);
+						resid_diag_pred.array() += sigma_ip.coeff(0, 0);
 					}
 					else {
 #pragma omp parallel for schedule(static)
@@ -14087,7 +14843,16 @@ namespace GPBoost {
 				// Add unconditional variances
 				if (calc_pred_var) {
 					if (gp_approx_ == "full_scale_tapering" && (!gauss_likelihood_ || (matrix_inversion_method_ == "iterative" || calc_pred_cov_var_FSA_cholesky_ == "exact"))) {
-						re_comp_cross_cov_cluster_i_pred_ip->AddPredUncondVar(pred_var.data(), num_REs_pred, nullptr);
+						if (re_comp_cross_cov_cluster_i_pred_ip->VarianceOnDiagonal()) {
+							re_comp_cross_cov_cluster_i_pred_ip->AddPredUncondVar(pred_var.data(), num_REs_pred, nullptr);
+						}
+						else {// the variance depends on the location, e.g., for the 'linear' and 'hurst' covariance functions
+#pragma omp parallel for schedule(static)
+							for (int ii = 0; ii < num_REs_pred; ++ii) {
+								vec_t coord_pred_i = gp_coords_mat_pred.row(ii);
+								pred_var[ii] += re_comp_cross_cov_cluster_i_pred_ip->CalculateCovarianceOneEntry(coord_pred_i, coord_pred_i);
+							}
+						}
 					}
 					else {
 						CHECK(calc_diag_resid_var_pred);
@@ -14176,30 +14941,47 @@ namespace GPBoost {
 								if (calc_pred_var) {
 									sample_resid_var = vec_t::Zero(num_REs_pred);
 								}
-#pragma omp parallel for schedule(static)   
-								for (int i = 0; i < nsim_var_pred; ++i) {
-									vec_t rand_vec_i = rand_vecs.row(i);
-									TriangularSolveGivenCholesky<T_chol, T_mat, vec_t, vec_t>(chol_fact_resid_[cluster_i], rand_vec_i, rand_vec_i, true);
-									vec_t rand_vec_resid = sigma_resid_pred_obs * rand_vec_i;
-									if (calc_pred_cov) {
-										den_mat_t sample_resid_cov_private = rand_vec_resid * rand_vec_resid.transpose();
-#pragma omp critical
-										{
-											sample_resid_cov += sample_resid_cov_private;
+								// For the covariance matrix, the simulated vectors are calculated in batches, and the sum of their outer
+								//	products is updated after each batch. This needs one dense num_REs_pred x num_REs_pred matrix instead of
+								//	one per thread, and it does not depend on the order in which the threads finish. For the variances,
+								//	every thread adds up the squares of its vectors, and the sums of the threads are added in their order.
+								//	The sum of a thread is allocated at its first vector, so that threads without vectors need no memory
+								const int num_threads = omp_get_max_threads();
+								int batch_size = nsim_var_pred;
+								den_mat_t rand_vecs_resid_batch;
+								if (calc_pred_cov) {
+									batch_size = std::min(nsim_var_pred, 16 * num_threads);
+									rand_vecs_resid_batch.resize(num_REs_pred, batch_size);
+								}
+								std::vector<vec_t> sample_resid_var_of_thread(num_threads);
+								for (int batch_start = 0; batch_start < nsim_var_pred; batch_start += batch_size) {
+									const int num_in_batch = std::min(batch_size, nsim_var_pred - batch_start);
+#pragma omp parallel for schedule(static)
+									for (int k = 0; k < num_in_batch; ++k) {
+										vec_t rand_vec_i = rand_vecs.row(batch_start + k);
+										TriangularSolveGivenCholesky<T_chol, T_mat, vec_t, vec_t>(chol_fact_resid_[cluster_i], rand_vec_i, rand_vec_i, true);
+										vec_t rand_vec_resid = sigma_resid_pred_obs * rand_vec_i;
+										if (calc_pred_var) {
+											vec_t& sample_resid_var_private = sample_resid_var_of_thread[omp_get_thread_num()];
+											if (sample_resid_var_private.size() == 0) {
+												sample_resid_var_private = vec_t::Zero(num_REs_pred);
+											}
+											sample_resid_var_private += rand_vec_resid.cwiseProduct(rand_vec_resid);
+										}
+										if (calc_pred_cov) {
+											rand_vecs_resid_batch.col(k) = rand_vec_resid;
 										}
 									}
-									if (calc_pred_var) {
-										vec_t pred_resid_var_private = rand_vec_resid.cwiseProduct(rand_vec_resid);
-#pragma omp critical
-										{
-											sample_resid_var += pred_resid_var_private;
-										}
+									if (calc_pred_cov) {
+										const auto batch = rand_vecs_resid_batch.leftCols(num_in_batch);
+										sample_resid_cov.noalias() += batch * batch.transpose();
 									}
 								}
 								if (calc_pred_cov) {
 									sample_resid_cov /= nsim_var_pred;
 								}
 								if (calc_pred_var) {
+									AddPartialSumsOfThreads(sample_resid_var_of_thread, sample_resid_var);
 									sample_resid_var /= nsim_var_pred;
 
 									// Alterative version for predictive variances using aproach of Bekas et al. (2007)
@@ -14239,32 +15021,44 @@ namespace GPBoost {
 								}//end calc_pred_var
 							}//end calc_pred_cov_var_FSA_cholesky_ == "stochatic"
 							else if (calc_pred_cov_var_FSA_cholesky_ == "exact_stable") {
-								//The following is too slow and requires too much memory
 								den_mat_t resid_obs_inv_sqrt_cross_cov;
 								TriangularSolveGivenCholesky<T_chol, T_mat, den_mat_t, den_mat_t>(chol_fact_resid_[cluster_i], (*cross_cov), resid_obs_inv_sqrt_cross_cov, false);
-								T_mat resid_obs_inv_sqrt_resid_pred_obs_t;
-								TriangularSolveGivenCholesky<T_chol, T_mat, T_mat, T_mat>(chol_fact_resid_[cluster_i], sigma_resid_pred_obs.transpose(), resid_obs_inv_sqrt_resid_pred_obs_t, false);
-								den_mat_t Maux_rhs = cross_cov_pred_ip.transpose() - resid_obs_inv_sqrt_cross_cov.transpose() * resid_obs_inv_sqrt_resid_pred_obs_t;
-								den_mat_t woodburry_part_sqrt;
-								TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(chol_fact_sigma_woodbury_[cluster_i], Maux_rhs, woodburry_part_sqrt, false);
-								if (calc_pred_cov) {
-									T_mat Maux;
-									ConvertTo_T_mat_FromDense<T_mat>(woodburry_part_sqrt.transpose() * woodburry_part_sqrt, Maux);
-									pred_cov += Maux;
-									pred_cov -= (T_mat)(resid_obs_inv_sqrt_resid_pred_obs_t.transpose() * resid_obs_inv_sqrt_resid_pred_obs_t);
-								}//end calc_pred_cov
-								if (calc_pred_var) {
+								const T_mat sigma_resid_obs_pred = sigma_resid_pred_obs.transpose();
+								// The variances are calculated in batches of prediction points, since L^-1 * sigma_resid_obs_pred (L = Cholesky factor
+								//	of the residual covariance matrix) can have many more non-zeros than sigma_resid_obs_pred. The covariance matrix
+								//	needs all points at once. Every point is calculated in the same way in every batch
+								int batch_size = num_REs_pred;
+								if (!calc_pred_cov) {
+									batch_size = std::min(num_REs_pred, std::max(16 * omp_get_max_threads(), (1 << 22) / num_REs_obs));
+								}
+								for (int batch_start = 0; batch_start < num_REs_pred; batch_start += batch_size) {
+									const int num_in_batch = std::min(batch_size, num_REs_pred - batch_start);
+									const T_mat sigma_resid_obs_pred_batch = sigma_resid_obs_pred.middleCols(batch_start, num_in_batch);
+									T_mat resid_obs_inv_sqrt_resid_pred_obs_t;
+									TriangularSolveGivenCholesky<T_chol, T_mat, T_mat, T_mat>(chol_fact_resid_[cluster_i], sigma_resid_obs_pred_batch, resid_obs_inv_sqrt_resid_pred_obs_t, false);
+									den_mat_t Maux_rhs = cross_cov_pred_ip.middleRows(batch_start, num_in_batch).transpose() -
+										resid_obs_inv_sqrt_cross_cov.transpose() * resid_obs_inv_sqrt_resid_pred_obs_t;
+									den_mat_t woodburry_part_sqrt;
+									TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(chol_fact_sigma_woodbury_[cluster_i], Maux_rhs, woodburry_part_sqrt, false);
+									if (calc_pred_cov) {
+										T_mat Maux;
+										ConvertTo_T_mat_FromDense<T_mat>(woodburry_part_sqrt.transpose() * woodburry_part_sqrt, Maux);
+										pred_cov += Maux;
+										pred_cov -= (T_mat)(resid_obs_inv_sqrt_resid_pred_obs_t.transpose() * resid_obs_inv_sqrt_resid_pred_obs_t);
+									}//end calc_pred_cov
+									if (calc_pred_var) {
 #pragma omp parallel for schedule(static)
-									for (int i = 0; i < num_REs_pred; ++i) {
-										pred_var[i] += woodburry_part_sqrt.col(i).array().square().sum();
-										pred_var[i] -= resid_obs_inv_sqrt_resid_pred_obs_t.col(i).squaredNorm();
-									}
-								}//end calc_pred_var
+										for (int i = 0; i < num_in_batch; ++i) {
+											pred_var[batch_start + i] += woodburry_part_sqrt.col(i).array().square().sum();
+											pred_var[batch_start + i] -= resid_obs_inv_sqrt_resid_pred_obs_t.col(i).squaredNorm();
+										}
+									}//end calc_pred_var
+								}
 							}//end (calc_pred_cov_var_FSA_cholesky_ == "exact_stable"
 							else if (calc_pred_cov_var_FSA_cholesky_ == "exact") {
 								if (calc_pred_cov) {
-									Log::REFatal("Predictive covariance matrices are currently not implemented for gp_approx = 'full_scale_tapering' and "
-										"for the 'fitc' approximation when having multiple observations at the same location. Use gp_approx = 'full_scale_tapering_pred_var_stochastic_stable' instead");
+									Log::REFatal("Predictive covariance matrices are currently not implemented for gp_approx = 'full_scale_tapering_pred_var_exact'. "
+										"Use gp_approx = 'full_scale_tapering' instead");
 									den_mat_t sigma_obs_pred_dense = (*cross_cov) * GetForCluster(chol_fact_sigma_ip_, cluster_i, 0).solve(cross_cov_pred_ip.transpose());
 									sigma_obs_pred_dense += sigma_resid_pred_obs.transpose();
 									den_mat_t sigma_resid_inv_sigma_obs_pred = chol_fact_resid_[cluster_i].solve(sigma_obs_pred_dense);
@@ -14377,41 +15171,40 @@ namespace GPBoost {
 #else
 								num_threads = 1;
 #endif
-								// seeded at every call so that repeated predictions with the same model give the same result
-								cg_generator_ = RNG_t(seed_rand_vec_trace_);
-								std::uniform_int_distribution<> unif(0, 2147483646);
-								std::vector<RNG_t> parallel_rngs;
-								for (int ig = 0; ig < num_threads; ++ig) {
-									int seed_local = unif(cg_generator_);
-									parallel_rngs.push_back(RNG_t(seed_local));
-								}
 								bool cg_na_or_inf = false;
+								//every thread accumulates into its own vectors, which are added up in the order of the threads at the end
+								std::vector<vec_t> stoch_part_pred_var_of_thread(num_threads), diag_P_stoch_of_thread(num_threads),
+									c_var_of_thread(num_threads), c_p_z_of_thread(num_threads), c_p_of_thread(num_threads);
 #pragma omp parallel
 								{
-									//every thread accumulates into its own vectors, added up in one '#pragma omp critical' at the end
-									vec_t stoch_part_pred_var_private = vec_t::Zero(stoch_part_pred_var.size());
-									vec_t diag_P_stoch_private, c_var_private, c_p_z_private, c_p_private;
+									int thread_nb;
+#ifdef _OPENMP
+									thread_nb = omp_get_thread_num();
+#else
+									thread_nb = 0;
+#endif
+									vec_t& stoch_part_pred_var_private = stoch_part_pred_var_of_thread[thread_nb];
+									vec_t& diag_P_stoch_private = diag_P_stoch_of_thread[thread_nb];
+									vec_t& c_var_private = c_var_of_thread[thread_nb];
+									vec_t& c_p_z_private = c_p_z_of_thread[thread_nb];
+									vec_t& c_p_private = c_p_of_thread[thread_nb];
+									stoch_part_pred_var_private = vec_t::Zero(stoch_part_pred_var.size());
 									if (cg_preconditioner_type_ == "fitc") {
 										diag_P_stoch_private = vec_t::Zero(diag_P_stoch.size());
 										c_var_private = vec_t::Zero(c_var.size());
 										c_p_z_private = vec_t::Zero(c_p_z.size());
 										c_p_private = vec_t::Zero(c_p.size());
 									}
-#pragma omp for reduction(||:cg_na_or_inf)
+#pragma omp for schedule(static) reduction(||:cg_na_or_inf)
 									for (int i = 0; i < nsim_var_pred; ++i) {
 										//z_i ~ N(0,I)
-										int thread_nb;
-#ifdef _OPENMP
-										thread_nb = omp_get_thread_num();
-#else
-										thread_nb = 0;
-#endif
 										// Sample vector
+										RNG_t rng = RNGForPredictiveVarianceSimulation(seed_rand_vec_trace_, i);
 										std::uniform_real_distribution<double> udist(0.0, 1.0);
 										vec_t rand_vec_probe_init(num_REs_pred);
 										for (int j = 0; j < num_REs_pred; j++) {
 											// Map uniform [0,1) to Rademacher -1 or 1
-											rand_vec_probe_init(j) = (udist(parallel_rngs[thread_nb]) < 0.5) ? -1.0 : 1.0;
+											rand_vec_probe_init(j) = (udist(rng) < 0.5) ? -1.0 : 1.0;
 										}
 										// sigma_resid_pred^T * rand_vec_probe_init
 										vec_t rand_vec_probe_pred = sigma_resid_pred_obs.transpose() * rand_vec_probe_init;
@@ -14442,16 +15235,13 @@ namespace GPBoost {
 										}
 										stoch_part_pred_var_private += sample_sigma;
 									}
-#pragma omp critical
-									{
-										stoch_part_pred_var += stoch_part_pred_var_private;
-										if (cg_preconditioner_type_ == "fitc") {
-											diag_P_stoch += diag_P_stoch_private;
-											c_var += c_var_private;
-											c_p_z += c_p_z_private;
-											c_p += c_p_private;
-										}
-									}
+								}
+								AddPartialSumsOfThreads(stoch_part_pred_var_of_thread, stoch_part_pred_var);
+								if (cg_preconditioner_type_ == "fitc") {
+									AddPartialSumsOfThreads(diag_P_stoch_of_thread, diag_P_stoch);
+									AddPartialSumsOfThreads(c_var_of_thread, c_var);
+									AddPartialSumsOfThreads(c_p_z_of_thread, c_p_z);
+									AddPartialSumsOfThreads(c_p_of_thread, c_p);
 								}
 								NaN_found = NaN_found || cg_na_or_inf;
 								stoch_part_pred_var /= nsim_var_pred;
@@ -14460,13 +15250,14 @@ namespace GPBoost {
 									c_var /= nsim_var_pred;
 									c_p_z /= nsim_var_pred;
 									c_p /= nsim_var_pred;
+									// Optimal c: the covariance and the variance with both samples centered at their sample means ('c_var' is the second
+									//	moment of the control variate around its known mean 'diag_P'), so that c = 1 if the samples are equal
 									vec_t c_cov = c_p_z - stoch_part_pred_var.cwiseProduct(c_p);
-									// Optimal c
-									vec_t c_opt = c_cov.array() / c_var.array();
-									// Correction if c_opt_i = inf
+									vec_t c_var_centered = c_var - c_p.cwiseProduct(c_p);
+									vec_t c_opt = c_cov.array() / c_var_centered.array();
 #pragma omp parallel for schedule(static)   
 									for (int i = 0; i < c_opt.size(); ++i) {
-										if (c_var.coeffRef(i) == 0) {
+										if (c_var_centered.coeffRef(i) <= CONTROL_VARIATE_REL_ZERO_VAR * c_var.coeffRef(i)) {
 											c_opt[i] = 1;
 										}
 									}
@@ -14513,9 +15304,12 @@ namespace GPBoost {
 								den_mat_t cross_cov_sigma_resid_inv_cross_cov = (*cross_cov).transpose() * sigma_resid_inv_cross_cov;
 								// Ensure symmetry
 								cross_cov_sigma_resid_inv_cross_cov = (cross_cov_sigma_resid_inv_cross_cov + cross_cov_sigma_resid_inv_cross_cov.transpose()) / 2;
-								// Woodburry factor
+								// Woodburry factor, with the jitter of the inducing point matrix as in its factorization 'chol_fact_sigma_ip_'
+								den_mat_t sigma_woodbury_pred = sigma_ip;
+								sigma_woodbury_pred.diagonal().array() *= JitterMultInducingPoints(sigma_ip, gauss_likelihood_);
+								sigma_woodbury_pred += cross_cov_sigma_resid_inv_cross_cov;
 								chol_den_mat_t Woodburry_fact_chol;
-								Woodburry_fact_chol.compute(sigma_ip_stable + cross_cov_sigma_resid_inv_cross_cov);
+								Woodburry_fact_chol.compute(sigma_woodbury_pred);
 								den_mat_t Woodburry_fact;
 								TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(Woodburry_fact_chol, sigma_resid_inv_cross_cov.transpose(), Woodburry_fact, false);
 								den_mat_t sigma_resid_pred_obs_WF(num_REs_pred, (*cross_cov).cols());

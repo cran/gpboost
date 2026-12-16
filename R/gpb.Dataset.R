@@ -125,7 +125,8 @@ Dataset <- R6::R6Class(
         # Check for character name
         if (is.character(private$categorical_feature)) {
 
-            cate_indices <- as.list(match(private$categorical_feature, private$colnames) - 1L)
+            cate_indices <- as.list(match(gpb.normalize.feature.names(private$categorical_feature),
+                                          gpb.normalize.feature.names(private$colnames)) - 1L)
 
             # Provided indices, but some indices are not existing?
             if (sum(is.na(cate_indices)) > 0L) {
@@ -239,6 +240,7 @@ Dataset <- R6::R6Class(
         }
 
         # Construct subset
+        private$take_ar1_mf_fidelity_from_reference()
         handle <- .Call(
           LGBM_DatasetGetSubset_R
           , ref_handle
@@ -309,8 +311,8 @@ Dataset <- R6::R6Class(
       # Check for handle
       if (!gpb.is.null.handle(x = private$handle)) {
 
-        num_row <- 0L
-        num_col <- 0L
+        num_row <- integer(1L)
+        num_col <- integer(1L)
 
         # Get numeric data and numeric features
         .Call(
@@ -423,7 +425,7 @@ Dataset <- R6::R6Class(
         }
 
         # Get field size of info
-        info_len <- 0L
+        info_len <- integer(1L)
         .Call(
           LGBM_DatasetGetFieldSize_R
           , private$handle
@@ -629,10 +631,17 @@ Dataset <- R6::R6Class(
 
     },
 
+    # The fidelity indicator of an AR1 multifidelity model that gpb.train or gpb.cv have added as a feature, or NULL
+    get_ar1_mf_fidelity = function() {
+      private$take_ar1_mf_fidelity_from_reference()
+      return(private$ar1_mf_fidelity)
+    },
+
     add_ar1_mf_fidelity_feature = function(fidelity) {
       fidelity <- as.vector(fidelity)
-      if (private$ar1_mf_fidelity_added) {
-        if (!identical(fidelity, private$ar1_mf_fidelity)) {
+      added_fidelity <- self$get_ar1_mf_fidelity()
+      if (!is.null(added_fidelity)) {
+        if (!identical(fidelity, added_fidelity)) {
           stop("This Dataset already contains a different AR1 multifidelity indicator")
         }
         return(invisible(self))
@@ -649,10 +658,7 @@ Dataset <- R6::R6Class(
       }
       if (!gpb.is.null.handle(private$handle)) private$finalize()
       private$raw_data <- cbind(private$raw_data, AR1_MF_fidelity = fidelity)
-      if (!is.null(private$colnames) && !("AR1_MF_fidelity" %in% private$colnames)) {
-        private$colnames <- c(private$colnames, "AR1_MF_fidelity")
-      }
-      private$ar1_mf_fidelity_added <- TRUE
+      private$add_ar1_mf_fidelity_colname()
       private$ar1_mf_fidelity <- fidelity
       private$version <- private$version + 1L
       invisible(self)
@@ -660,6 +666,13 @@ Dataset <- R6::R6Class(
 
     # Save binary model
     save_binary = function(fname) {
+
+      # A gpb.Dataset loaded from the file would not know that its last feature is the fidelity indicator
+      if (!is.null(self$get_ar1_mf_fidelity())) {
+        stop(paste0("This gpb.Dataset has the fidelity indicator of an AR1 multifidelity GP model as an additional ",
+                    "feature and cannot be saved to a binary file. Save it before it is used with a model with a ",
+                    "fidelity-specific mean"))
+      }
 
       # Store binary data
       self$construct()
@@ -684,8 +697,28 @@ Dataset <- R6::R6Class(
     used_indices = NULL,
     info = NULL,
     version = 0L,
-    ar1_mf_fidelity_added = FALSE,
     ar1_mf_fidelity = NULL,
+
+    # A slice gets the features that the gpb.Dataset that it is a slice of has when the slice is constructed, and
+    # gpb.train and gpb.cv can add the fidelity indicator to that gpb.Dataset after the slice has been created
+    take_ar1_mf_fidelity_from_reference = function() {
+      if (!is.null(private$used_indices) && gpb.is.null.handle(private$handle)) {
+        reference_fidelity <- private$reference$get_ar1_mf_fidelity()
+        if (!is.null(reference_fidelity)) {
+          private$ar1_mf_fidelity <- reference_fidelity[private$used_indices]
+          # The column names of the slice are those of the gpb.Dataset when the slice has been created
+          private$add_ar1_mf_fidelity_colname()
+        }
+      }
+      return(invisible(NULL))
+    },
+
+    add_ar1_mf_fidelity_colname = function() {
+      if (!is.null(private$colnames) && !("AR1_MF_fidelity" %in% private$colnames)) {
+        private$colnames <- c(private$colnames, "AR1_MF_fidelity")
+      }
+      return(invisible(NULL))
+    },
     
     # Finalize will free up the handles
     finalize = function() {

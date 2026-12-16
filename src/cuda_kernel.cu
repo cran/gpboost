@@ -7,937 +7,1505 @@
 * Licensed under the Apache License Version 2.0. See LICENSE file in the project root for license information.
 */
 #ifdef USE_CUDA_GP
-#include <chrono>  // only for debugging
-#include <thread> // only for debugging
-#include <cstdio>
+#include <algorithm>
+#include <atomic>
+#include <climits>
+#include <cstdint>
+#include <limits>
 #include <math.h>
+#include <memory>
+#include <mutex>
+#include <vector>
 #include <GPBoost/GP_utils.h>
+#include <GPBoost/cov_fcts_scalar.h>
+#include <GPBoost/kd_tree.h>
+#include <GPBoost/cuda_context.h>
+#include <GPBoost/cuda_matrix_kernels.h>
 #include <cuda_runtime.h>
-#include <curand_kernel.h>
 #include <cublas_v2.h>
 #include <cusparse.h>
 #include <device_launch_parameters.h>
-#include <cusolverDn.h>
 #include <LightGBM/utils/log.h>
 using LightGBM::Log;
 
-// Define infinity
-#ifndef CUDART_INF
-#define CUDART_INF __longlong_as_double(0x7ff0000000000000ULL)
-#endif
-
-// Maximum neighbor size per data point
-#define MAX_K 64
-
-
 namespace GPBoost {
 
-#define CUDA_CHECK(call)                                                     \
-{                                                                            \
-    cudaError_t err = call;                                                  \
-    if (err != cudaSuccess) {                                                \
-        fprintf(stderr, "CUDA error at %s:%d: %s\n",                         \
-                __FILE__, __LINE__, cudaGetErrorString(err));fflush(stdout); \
-        return false;                                                        \
-    }                                                                        \
-}
-    __device__ double Matern_GPU_case(double var, double range_dist, int shape) {
-        switch (shape) {
-        case 5:  return var * exp(-range_dist);
-        case 15: return var * (1. + range_dist) * exp(-range_dist);
-        case 25: return var * (1. + range_dist + range_dist * range_dist / 3.) * exp(-range_dist);
-        default: return 0.0;
-        }
+    bool gpu_context_available() {
+        return GPUContext::Get().Available();
     }
 
+    /*! \brief Descriptors of a sparse-sparse product, destroyed at the end of the scope */
+    struct SpGEMMDescriptors {
+        cusparseSpMatDescr_t A = nullptr;
+        cusparseSpMatDescr_t B = nullptr;
+        cusparseSpMatDescr_t C = nullptr;
+        cusparseSpGEMMDescr_t spgemm = nullptr;
 
-    // Device function: compute distance
-    __device__ __forceinline__ double distances_funct_device(
-        double corr_diag_i,            // index i
-        double corr_diag_j,    // indices j
-        int num_ip,                      // number of inducing points
-        int dim_coords,             // coordinate dimension
-        const double* __restrict__ col_i,      // precomputed
-        const double* __restrict__ col_j,      // precomputed
-        const double* __restrict__ coord_i_ptr,      // precomputed
-        const double* __restrict__ coord_j_ptr,      // precomputed
-        const double var,
-        const int shape,
-        const double range,
-        double EPSILON_NUMBERS
-    ) {
-        // Step 1: dot product
-        double dot = 0.0;
-        for (int d = 0; d < num_ip; d++) {
-            dot = fma(col_j[d], col_i[d], dot);
+        ~SpGEMMDescriptors() {
+            if (spgemm != nullptr) {
+                cusparseSpGEMM_destroyDescr(spgemm);
+            }
+            if (C != nullptr) {
+                cusparseDestroySpMat(C);
+            }
+            if (B != nullptr) {
+                cusparseDestroySpMat(B);
+            }
+            if (A != nullptr) {
+                cusparseDestroySpMat(A);
+            }
         }
-        // Step 2: Euclidean distance
-        double sum = 0.0;
-        for (int d = 0; d < dim_coords; d++) {
-            double diff = coord_j_ptr[d] - coord_i_ptr[d];
-            sum = fma(diff, diff, sum);
-        }
-        double range_dist = range * sqrt(sum);
-        double cov = Matern_GPU_case(var, range_dist, shape);
-        double num = cov - dot;
-        return  corr_diag_i * corr_diag_j / (num * num);
+    };
+
+
+    /*!
+    * \brief 'space_time_gneiting' covariance with nu = 0.5, 1.5, or 2.5 with the same operations as
+    *		'SpaceTimeGneitingCovariance_vec' in cov_fcts.h. Eigen sums the squares of the spatial differences in another order
+    *		for more than two spatial coordinates
+    * \param coords_candidate Time (first coordinate) and spatial coordinates of the candidate neighbor
+    * \param coords_query Time and spatial coordinates of the point whose neighbors are searched
+    */
+    __device__ double SpaceTimeGneitingCovarianceDevice(const double* coords_candidate,
+        const double* coords_query,
+        int dim,
+        const double* pars,
+        int half_integer_order) {
+        const int dim_space = dim - 1;
+        const double dist_time = fabs(coords_candidate[0] - coords_query[0]);
+        const double dist_space = sqrt(SquaredDistance(coords_candidate + 1, coords_query + 1, dim_space));
+        double psi, scaled_dist, scaled_var;
+        SpaceTimeGneitingTerms(dist_time, dist_space, dim_space, pars, psi, scaled_dist, scaled_var);
+        return MaternCovariance(scaled_dist, scaled_var, half_integer_order);
     }
 
+    /*!
+    * \brief Covariance of a candidate neighbor and a point for 'score_type' 1 (Matern), 2 ('space_time_gneiting'), 3 (Gaussian),
+    *		or 4 (powered exponential), see 'find_nearest_neighbors_bruteforce_GPU'
+    */
+    __device__ double CovarianceDevice(int score_type,
+        const double* coords_candidate,
+        const double* coords_query,
+        int dim,
+        const double* cov_pars,
+        int half_integer_order) {
+        if (score_type == 2) {
+            return SpaceTimeGneitingCovarianceDevice(coords_candidate, coords_query, dim, cov_pars, half_integer_order);
+        }
+        const double dist = sqrt(SquaredDistance(coords_candidate, coords_query, dim));
+        if (score_type == 1) {
+            return MaternCovariance(cov_pars[1] * dist, cov_pars[0], half_integer_order);
+        }
+        if (score_type == 3) {
+            return GaussianCovariance(dist, cov_pars[0], cov_pars[1]);
+        }
+        return PoweredExponentialCovariance(dist, cov_pars[0], cov_pars[1], cov_pars[2]);
+    }
 
-    // Brute-force kNN kernel -----------------
-    __global__ void knn_bruteforce_kernel(
-        int n, int d, int k,
-        const double* coords,              // [n * d], row-major
-        const double* corr_diag,           // [n]
-        const double* chol_ip_cross_cov,   // [num_ip * n]
-        const double* __restrict__ pars,      // precomputed
+    /*!
+    * \brief 'CovarianceDevice' in single precision, from the differences of the coordinates in double precision. Its absolute
+    *		error is a few units in the last place times the variance: the relative errors of the distances and of the factor
+    *		of the Gneiting function are multiplied by the derivatives of x -> x^-e and of the Matern function, which are bounded
+    * \param cov_pars The parameters of 'CovarianceDevice' in single precision
+    */
+    __device__ float CovarianceFloat(int score_type,
+        const double* coords_candidate,
+        const double* coords_query,
+        int dim,
+        const float* cov_pars,
+        int half_integer_order) {
+        int first_space = 1;
+        if (score_type == 1) {
+            first_space = 0;
+        }
+        float squared_dist_space = 0.f;
+        for (int k = first_space; k < dim; ++k) {
+            const float diff = (float)(coords_candidate[k] - coords_query[k]);
+            squared_dist_space += diff * diff;
+        }
+        if (score_type == 1) {
+            return MaternCovariance(cov_pars[1] * sqrtf(squared_dist_space), cov_pars[0], half_integer_order);
+        }
+        const float dist_time = fabsf((float)(coords_candidate[0] - coords_query[0]));
+        float psi, scaled_dist, scaled_var;
+        SpaceTimeGneitingTerms(dist_time, sqrtf(squared_dist_space), dim - 1, cov_pars, psi, scaled_dist, scaled_var);
+        return MaternCovariance(scaled_dist, scaled_var, half_integer_order);
+    }
+
+    /*!
+    * \brief Brute-force search with one block per point, see 'find_nearest_neighbors_bruteforce_GPU'. Every thread keeps a sorted
+    *		list of the neighbors among its candidates in shared memory, and the first thread merges these lists
+    */
+    __global__ void knn_bruteforce_kernel(int first_i,
+        int num_candidates,
+        int dim,
+        int num_neighbors,
+        int score_type,
+        const double* coords,// num_data x dim, row-major
+        const double* cov_pars,
+        int half_integer_order,
+        const double* corr_diag,
+        const double* chol_ip_cross_cov,// num_ip x num_data, column-major
         int num_ip,
-        const int shape,
-        const double range,
-        double EPSILON_NUMBERS,
-        int dist_funct,
-        int* knn_idx,   // [n * k], output
-        int start_at,
-        int end_at,
-        int start_dim
-    ) {
-
-        if (k > MAX_K) return;
-
-        int i = blockIdx.x + start_at;   // one block per query point
-        if (i >= n) return;
-
-        int tid = threadIdx.x;
-
-        extern __shared__ double shmem[];
-        double* dist_buf = shmem;          // [blockDim.x * k]
-        int* idx_buf = (int*)&dist_buf[blockDim.x * k];
-        // local top-k buffers
-        double local_dist[MAX_K];
-        int local_idx[MAX_K];
-        for (int kk = 0; kk < k; kk++) {
-            local_dist[kk] = CUDART_INF;
-            local_idx[kk] = -1;
+        int* neighbors_out) {// (num_data - first_i) x num_neighbors, row-major
+        const int i = first_i + blockIdx.x;
+        extern __shared__ double shared_mem[];
+        double* scores_all = shared_mem;
+        int* neighbors_all = (int*)&scores_all[(size_t)blockDim.x * num_neighbors];
+        double* scores = &scores_all[(size_t)threadIdx.x * num_neighbors];
+        int* neighbors = &neighbors_all[(size_t)threadIdx.x * num_neighbors];
+        for (int k = 0; k < num_neighbors; ++k) {
+            scores[k] = INFINITY;
+            neighbors[k] = INT_MAX;
         }
-        const double* __restrict__ col_i = chol_ip_cross_cov + i * num_ip;
-        const double* __restrict__ coord_i_ptr = coords + i * d;
-        double corr_diag_i;
-        if (dist_funct != 3) {
-            corr_diag_i = corr_diag[i];
-        }
-        // each thread checks candidates j < i
-        int end_at_i = min(i, end_at);
-        for (int j = tid; j < end_at_i; j += blockDim.x) {
-            const double* __restrict__ col_j = chol_ip_cross_cov + j * num_ip;
-            const double* __restrict__ coord_j_ptr = coords + j * d;
-            double sum = 0.0;
-            for (int dd = start_dim; dd < d; dd++) {
-                double diff = coord_j_ptr[dd] - coord_i_ptr[dd];
-                sum = fma(diff, diff, sum);
-            }
-            double inv_r = rsqrt(sum);
-            double range_dist = 0.;
-            double var;
-            if (dist_funct != 3) {
-                var = pars[0];
-            }
-            double dot = 0.0;
-            for (int dd = 0; dd < num_ip; dd++) {
-                dot = fma(col_j[dd], col_i[dd], dot);
-            }
-            if (dist_funct == 1) {
-                range_dist = range / inv_r;
-            }
-            else if (dist_funct == 2) {
-                double dt = fabs(coord_i_ptr[0] - coord_j_ptr[0]);
-                double d_aux_time_log = (dt < EPSILON_NUMBERS) ? 0. : log(pars[1] * exp(log(dt) * 2 * pars[3]) + 1.);
-                range_dist = pars[2] / (exp(d_aux_time_log * pars[5] * 0.5) * inv_r);
-                var = pars[0] / (exp(d_aux_time_log * (pars[6] + pars[5] * (d - 1) * 0.5)));
-            }
-            double dij;
-            if (dist_funct == 3) {
-                dij = sum;
+        const double* coords_i = &coords[(size_t)i * dim];
+        const double* col_i = &chol_ip_cross_cov[(size_t)i * num_ip];
+        const int end_j = min(i, num_candidates);
+        for (int j = threadIdx.x; j < end_j; j += blockDim.x) {
+            const double* coords_j = &coords[(size_t)j * dim];
+            double score;
+            if (score_type == 0) {
+                score = SquaredDistance(coords_j, coords_i, dim);
             }
             else {
-                double cov = Matern_GPU_case(var, range_dist, shape);
-
-                double num = cov - dot;
-                dij = corr_diag_i * corr_diag[j] / (num * num);
+                const double cov = CovarianceDevice(score_type, coords_j, coords_i, dim, cov_pars, half_integer_order);
+                // the CPU calculates these inner products in a matrix product, which sums in another order
+                const double* col_j = &chol_ip_cross_cov[(size_t)j * num_ip];
+                double inner_product = 0.;
+                for (int k = 0; k < num_ip; ++k) {
+                    inner_product += col_j[k] * col_i[k];
+                }
+                score = CorrelationDistance(cov - inner_product, corr_diag[i], corr_diag[j]);
             }
-            // insert into local top-k
-            int worst = 0;
-            for (int kk = 1; kk < k; kk++) {
-                if (local_dist[kk] > local_dist[worst]) worst = kk;
-            }
-            if (dij < local_dist[worst]) {
-                local_dist[worst] = dij;
-                local_idx[worst] = j;
-            }
-        }
-        // write local results to shared memory
-        for (int kk = 0; kk < k; kk++) {
-            dist_buf[tid * k + kk] = local_dist[kk];
-            idx_buf[tid * k + kk] = local_idx[kk];
+            InsertNeighbor(score, j, num_neighbors, neighbors, scores);
         }
         __syncthreads();
-
-        // block reduction: keep only best k
-        if (tid == 0) {
-            double final_dist[MAX_K];
-            int final_idx[MAX_K];
-            for (int kk = 0; kk < k; kk++) {
-                final_dist[kk] = CUDART_INF;
-                final_idx[kk] = -1;
-            }
-
-            int total = blockDim.x * k;
-            for (int t = 0; t < total; t++) {
-                double dval = dist_buf[t];
-                int jval = idx_buf[t];
-                if (jval < 0) continue;
-
-                int worst = 0;
-                for (int kk = 1; kk < k; kk++) {
-                    if (final_dist[kk] > final_dist[worst]) worst = kk;
-                }
-                if (dval < final_dist[worst]) {
-                    final_dist[worst] = dval;
-                    final_idx[worst] = jval;
+        if (threadIdx.x == 0) {
+            for (int t = 1; t < (int)blockDim.x; ++t) {
+                for (int k = 0; k < num_neighbors && neighbors_all[(size_t)t * num_neighbors + k] != INT_MAX; ++k) {
+                    InsertNeighbor(scores_all[(size_t)t * num_neighbors + k], neighbors_all[(size_t)t * num_neighbors + k],
+                        num_neighbors, neighbors, scores);
                 }
             }
-
-            // insertion sort: sort results ascending (closest first)
-            for (int a = 1; a < k; a++) {
-                double key_dist = final_dist[a];
-                int key_idx = final_idx[a];
-                int b = a - 1;
-                while (b >= 0 && final_dist[b] > key_dist) {
-                    final_dist[b + 1] = final_dist[b];
-                    final_idx[b + 1] = final_idx[b];
-                    b--;
-                }
-                final_dist[b + 1] = key_dist;
-                final_idx[b + 1] = key_idx;
-            }
-
-            // write out
-            for (int kk = 0; kk < k; kk++) {
-                knn_idx[(i - start_at) * k + kk] = final_idx[kk];
+            for (int k = 0; k < num_neighbors; ++k) {
+                neighbors_out[(size_t)blockIdx.x * num_neighbors + k] = neighbors[k];
             }
         }
     }
 
-    bool find_nearest_neighbors_bruteforce_GPU(
-        const den_mat_t& coords,
+    // Tiles of 'correlation_neighbors_tiled_kernel': points per block, candidates per tile, rows of 'chol_ip_cross_cov' in
+    //	shared memory at a time, and threads per block (16 x 16 threads with 2 points and 4 candidates each)
+    constexpr int kTilePoints = 32;
+    constexpr int kTileCandidates = 64;
+    constexpr int kTileRows = 16;
+    constexpr int kTileThreads = 256;
+
+    /*! \brief Shared memory of a block of 'correlation_neighbors_tiled_kernel' */
+    size_t TiledKernelSharedMemory(int num_neighbors) {
+        return (size_t)(kTileRows * kTilePoints + kTileRows * kTileCandidates + kTilePoints * kTileCandidates) * sizeof(double) +
+            (size_t)kTilePoints * num_neighbors * (sizeof(double) + sizeof(int));
+    }
+
+    /*!
+    * \brief Brute-force search for the correlation-based neighbors ('score_type' 1 to 4) of 'kTilePoints' points per block,
+    *		see 'find_nearest_neighbors_bruteforce_GPU'. The candidates are processed in tiles of 'kTileCandidates' points. The
+    *		inner products of the columns of 'chol_ip_cross_cov' are calculated from blocks of rows in shared memory, which
+    *		every thread uses for 2 points and 4 candidates, and every thread of the first warp then inserts the candidates of
+    *		one point into its list. The inner products are summed in the same order as in 'knn_bruteforce_kernel', so that
+    *		both kernels find the same neighbors. The blocks with the most candidates start first
+    * \param points Increasing points whose neighbors are searched, 'kTilePoints' per block, and 'num_data' is their number; if null,
+    *		the points first_i, ..., num_data - 1
+    */
+    __global__ void correlation_neighbors_tiled_kernel(int first_i,
         int num_data,
+        int num_candidates,
+        int dim,
         int num_neighbors,
-        const vec_t& pars,
-        int start_at,
-        int brute_force_threshold,
-        int end_at,
-        int dim_coords,
-        const vec_t& corr_diag,
-        const den_mat_t& chol_ip_cross_cov,
-        const int shape,
-        const double range,
-        double EPSILON_NUMBERS,
-        int dist_funct,
-        std::vector<std::vector<int>>& neighbors,
-        int start_dim
-    ) {
-        if (num_neighbors > MAX_K) return false;
-        // --- prepare sizes ---
-        int total_threads = num_data - brute_force_threshold;
-
-        // --- allocate device memory ---
-        double* d_coords = nullptr;
-        double* d_corr_diag = nullptr;
-        double* d_chol_ip_cross_cov = nullptr;
-        double* d_pars = nullptr;
-        int* d_neighbors = nullptr;
-
-        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> coords_row = coords;
-
-        CUDA_CHECK(cudaMalloc(&d_coords, coords_row.size() * sizeof(double)));
-        if (dist_funct != 3) {
-            CUDA_CHECK(cudaMalloc(&d_corr_diag, corr_diag.size() * sizeof(double)));
-            CUDA_CHECK(cudaMalloc(&d_pars, pars.size() * sizeof(double)));
-            CUDA_CHECK(cudaMalloc(&d_chol_ip_cross_cov, chol_ip_cross_cov.size() * sizeof(double)));
+        int score_type,
+        const double* coords,// num_data x dim, row-major
+        const double* cov_pars,
+        int half_integer_order,
+        const double* corr_diag,
+        const double* chol_ip_cross_cov,// num_ip x num_data, column-major
+        int num_ip,
+        const int* points,
+        int* neighbors_out) {// one row of num_neighbors per point, in the order of the points
+        extern __shared__ double shared_mem[];
+        double* rows_points = shared_mem;// kTileRows x kTilePoints
+        double* rows_candidates = &rows_points[kTileRows * kTilePoints];// kTileRows x kTileCandidates
+        double* tile_scores = &rows_candidates[kTileRows * kTileCandidates];// kTilePoints x kTileCandidates
+        double* list_scores = &tile_scores[kTilePoints * kTileCandidates];// kTilePoints x num_neighbors
+        int* list_neighbors = (int*)&list_scores[(size_t)kTilePoints * num_neighbors];
+        // position of the first point of the block among the points and number of points of the block
+        int first_position = (gridDim.x - 1 - blockIdx.x) * kTilePoints;
+        if (points == nullptr) {
+            first_position += first_i;
         }
-        CUDA_CHECK(cudaMalloc(&d_neighbors, total_threads * num_neighbors * sizeof(int)));
-
-        // --- copy data to device ---
-        CUDA_CHECK(cudaMemcpy(d_coords, coords_row.data(), coords_row.size() * sizeof(double), cudaMemcpyHostToDevice));
-        if (dist_funct != 3) {
-            CUDA_CHECK(cudaMemcpy(d_corr_diag, corr_diag.data(), corr_diag.size() * sizeof(double), cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(d_pars, pars.data(), pars.size() * sizeof(double), cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(d_chol_ip_cross_cov, chol_ip_cross_cov.data(), chol_ip_cross_cov.size() * sizeof(double), cudaMemcpyHostToDevice));
-        }
-        // --- launch kernel ---
-        //int threads = 128;
-        //int blocks = total_threads;   // one block per query point
-        //size_t shmem_size = threads * num_neighbors * (sizeof(double) + sizeof(int));
-
-        int blocks = total_threads;   // one block per query point
-
-        // --- adapt threads at runtime so launches are valid on any GPU ---
-        cudaDeviceProp prop;
-        int dev;
-        cudaGetDevice(&dev);
-        cudaGetDeviceProperties(&prop, dev);
-
-        int maxThreadsPerBlock = prop.maxThreadsPerBlock;
-        size_t maxSharedPerBlock = prop.sharedMemPerBlock;
-
-        // start from the device maximum rounded down to a warp multiple
-        int threads = (maxThreadsPerBlock / 32) * 32;
-        if (threads < 32) threads = 32;
-
-        // helper to compute shared mem required by a block with `t` threads
-        auto shmemNeededForThreads = [&](int t) -> size_t {
-            return (size_t)t * num_neighbors * (sizeof(double) + sizeof(int));
-            };
-
-        // reduce threads (preserving warp multiples) while shared mem would exceed device limit
-        while (threads > 32 && shmemNeededForThreads(threads) > maxSharedPerBlock) {
-            threads /= 2; // still a multiple of 32 because we started from a warp-multiple
-        }
-
-        // final safety check: even one warp must fit in shared memory
-        size_t shmem_size = shmemNeededForThreads(threads);
-
-        Log::REDebug("Launch %i %i %i", blocks, threads, shmem_size);
-        knn_bruteforce_kernel << <blocks, threads, shmem_size >> > (
-            num_data, dim_coords, num_neighbors,
-            d_coords, d_corr_diag, d_chol_ip_cross_cov, d_pars,
-            (int)chol_ip_cross_cov.rows(), shape,
-            range, EPSILON_NUMBERS, dist_funct,
-            d_neighbors, brute_force_threshold, end_at, start_dim
-            );
-        cudaError_t launchErr = cudaGetLastError();
-        if (launchErr != cudaSuccess) {
-            fprintf(stderr, "kNN kernel launch failed: %s\n", cudaGetErrorString(launchErr)); fflush(stdout);
-            return false;
-        }
-        cudaError_t execErr = cudaDeviceSynchronize();
-        if (execErr != cudaSuccess) {
-            fprintf(stderr, "kNN kernel execution failed: %s\n", cudaGetErrorString(execErr)); fflush(stdout);
-            return false;
-        }
-        // --- copy back results ---
-        std::vector<int> h_neighbors(total_threads * num_neighbors);
-
-        CUDA_CHECK(cudaMemcpy(h_neighbors.data(), d_neighbors, h_neighbors.size() * sizeof(int), cudaMemcpyDeviceToHost));
-        // --- fill results ---
-#pragma omp parallel for schedule(static)
-        for (int i = brute_force_threshold; i < num_data; i++) {
-            for (int j = 0; j < num_neighbors; j++) {
-                neighbors[i - start_at][j] = h_neighbors[(i - brute_force_threshold) * num_neighbors + j];
+        const int num_block_points = min(kTilePoints, num_data - first_position);
+        // the point at a position of the block, and the last point for the positions after it
+        auto point_at = [&](int position) {
+            const int clamped = first_position + min(position, num_block_points - 1);
+            if (points == nullptr) {
+                return clamped;
             }
+            return points[clamped];
+        };
+        // thread (tx, ty) calculates the points ty and ty + 16 and the candidates tx, tx + 16, tx + 32, and tx + 48 of a tile
+        const int tx = threadIdx.x % 16;
+        const int ty = threadIdx.x / 16;
+        for (int e = threadIdx.x; e < kTilePoints * num_neighbors; e += blockDim.x) {
+            list_scores[e] = INFINITY;
+            list_neighbors[e] = INT_MAX;
         }
-        // --- cleanup ---
-        cudaFree(d_coords);
-        if (dist_funct != 3) {
-            cudaFree(d_corr_diag);
-            cudaFree(d_pars);
-            cudaFree(d_chol_ip_cross_cov);
-        }
-        cudaFree(d_neighbors);
-        return true;
-    }
-
-    __device__ void SortVectorsDecreasing_GPU(double* a, int* b, int n) {
-        int j, k, l;
-        double v;
-        for (j = 1; j <= n - 1; j++) {
-            k = j;
-            while (k > 0 && a[k] < a[k - 1]) {  // decreasing order!
-                v = a[k];
-                l = b[k];
-                a[k] = a[k - 1];
-                b[k] = b[k - 1];
-                a[k - 1] = v;
-                b[k - 1] = l;
-                k--;
-            }
-        }
-    }
-
-    __device__ void find_nearest_neighbors_fast_internal_GPU(
-        const int i,
-        const int num_data,
-        const int num_neighbors,
-        const int end_search_at,
-        const int dim_coords,
-        const double* coords,          // [num_data * dim_coords], row-major
-        const int* sort_sum,           // [num_data]
-        const int* sort_inv_sum,       // [num_data]
-        const double* coords_sum,      // [num_data]
-        int* neighbors_i,              // [num_neighbors], output
-        double* nn_square_dist         // [num_neighbors], output
-    ) {
-
-        bool down = true;
-        bool up = true;
-        int up_i = sort_inv_sum[i];
-        int down_i = sort_inv_sum[i];
-
-        double smd, sed;
-        while (up || down) {
-            if (down_i == 0) { down = false; }
-            if (up_i == (num_data - 1)) { up = false; }
-
-            if (down) {
-                down_i--;
-                int cand = sort_sum[down_i];
-                if (cand < i && cand <= end_search_at) {
-                    smd = (coords_sum[cand] - coords_sum[i]) * (coords_sum[cand] - coords_sum[i]);
-                    if (smd > dim_coords * nn_square_dist[num_neighbors - 1]) {
-                        down = false;
+        const int end_candidates = min(point_at(kTilePoints - 1), num_candidates);
+        for (int first_candidate = 0; first_candidate < end_candidates; first_candidate += kTileCandidates) {
+            double inner_products[2][4] = {};
+            for (int first_row = 0; first_row < num_ip; first_row += kTileRows) {
+                const int num_rows = min(kTileRows, num_ip - first_row);
+                __syncthreads();
+                for (int e = threadIdx.x; e < kTileRows * kTilePoints; e += blockDim.x) {
+                    const int row = e % kTileRows;
+                    const int i = point_at(e / kTileRows);
+                    double value = 0.;
+                    if (row < num_rows) {
+                        value = chol_ip_cross_cov[(size_t)i * num_ip + first_row + row];
                     }
-                    else {
-                        // squared Euclidean distance
-                        sed = 0.0;
-                        for (int d = 0; d < dim_coords; d++) {
-                            double diff = coords[cand * dim_coords + d] - coords[i * dim_coords + d];
-                            sed += diff * diff;
-                        }
-                        if (sed < nn_square_dist[num_neighbors - 1]) {
-                            nn_square_dist[num_neighbors - 1] = sed;
-                            neighbors_i[num_neighbors - 1] = cand;
-                            SortVectorsDecreasing_GPU(nn_square_dist, neighbors_i, num_neighbors);
+                    rows_points[row * kTilePoints + e / kTileRows] = value;
+                }
+                for (int e = threadIdx.x; e < kTileRows * kTileCandidates; e += blockDim.x) {
+                    const int row = e % kTileRows;
+                    const int j = min(first_candidate + e / kTileRows, end_candidates - 1);
+                    double value = 0.;
+                    if (row < num_rows) {
+                        value = chol_ip_cross_cov[(size_t)j * num_ip + first_row + row];
+                    }
+                    rows_candidates[row * kTileCandidates + e / kTileRows] = value;
+                }
+                __syncthreads();
+                for (int row = 0; row < num_rows; ++row) {
+                    for (int p = 0; p < 2; ++p) {
+                        const double value_point = rows_points[row * kTilePoints + ty + 16 * p];
+                        for (int c = 0; c < 4; ++c) {
+                            inner_products[p][c] = fma(rows_candidates[row * kTileCandidates + tx + 16 * c], value_point,
+                                inner_products[p][c]);
                         }
                     }
                 }
             }
-            if (up) {
-                up_i++;
-                int cand = sort_sum[up_i];
-                if (cand < i && cand <= end_search_at) {
-                    smd = (coords_sum[cand] - coords_sum[i]) * (coords_sum[cand] - coords_sum[i]);
-                    if (smd > dim_coords * nn_square_dist[num_neighbors - 1]) {
-                        up = false;
+            for (int p = 0; p < 2; ++p) {
+                const int position = ty + 16 * p;
+                const int i = point_at(position);
+                for (int c = 0; c < 4; ++c) {
+                    const int j = first_candidate + tx + 16 * c;
+                    double score = INFINITY;
+                    if (position < num_block_points && j < min(i, num_candidates)) {
+                        const double cov = CovarianceDevice(score_type, &coords[(size_t)j * dim], &coords[(size_t)i * dim], dim,
+                            cov_pars, half_integer_order);
+                        score = CorrelationDistance(cov - inner_products[p][c], corr_diag[i], corr_diag[j]);
                     }
-                    else {
-                        // squared Euclidean distance
-                        sed = 0.0;
-                        for (int d = 0; d < dim_coords; d++) {
-                            double diff = coords[cand * dim_coords + d] - coords[i * dim_coords + d];
-                            sed += diff * diff;
-                        }
-                        if (sed < nn_square_dist[num_neighbors - 1]) {
-                            nn_square_dist[num_neighbors - 1] = sed;
-                            neighbors_i[num_neighbors - 1] = cand;
-                            SortVectorsDecreasing_GPU(nn_square_dist, neighbors_i, num_neighbors);
-                        }
-                    }
+                    tile_scores[position * kTileCandidates + tx + 16 * c] = score;
                 }
+            }
+            __syncthreads();
+            if ((int)threadIdx.x < num_block_points) {
+                const int point = threadIdx.x;
+                const int end_c = min(kTileCandidates, min(point_at(point), num_candidates) - first_candidate);
+                for (int c = 0; c < end_c; ++c) {
+                    InsertNeighbor(tile_scores[point * kTileCandidates + c], first_candidate + c, num_neighbors,
+                        &list_neighbors[point * num_neighbors], &list_scores[point * num_neighbors]);
+                }
+            }
+            __syncthreads();
+        }
+        // also needed if the block has no candidates, since other threads initialized the lists
+        __syncthreads();
+        int first_row_out = first_position;
+        if (points == nullptr) {
+            first_row_out -= first_i;
+        }
+        for (int e = threadIdx.x; e < kTilePoints * num_neighbors; e += blockDim.x) {
+            if (e / num_neighbors < num_block_points) {
+                neighbors_out[(size_t)first_row_out * num_neighbors + e] = list_neighbors[e];
             }
         }
     }
 
-    // Kernel
-    __global__ void find_neighbors_kernel(
-        int first_i,
-        int num_data,
-        int num_neighbors,
-        int num_close_neighbors,
-        int start_at,
-        int end_search_at,
-        int dim_coords,
-        const double* coords,         // [num_data * dim_coords]
-        const int* sort_sum,          // [num_data]
-        const int* sort_inv_sum,      // [num_data]
-        const double* coords_sum,     // [num_data]
-        int* neighbors,               // [(num_data - first_i) * num_neighbors]
-        double* dist_obs_neighbors,   // same shape (optional)
-        bool save_distances,
-        bool check_has_duplicates,
-        int* has_duplicates_flag     // global flag (0 or 1)
-    ) {
-        int tid = blockIdx.x * blockDim.x + threadIdx.x;
-        int i = first_i + tid;
-        if (i >= num_data) return;
-        // output pointers for this thread
-        int* neighbors_i = &neighbors[(i - first_i) * num_neighbors];
-        double* dist_i = nullptr;
-        if (save_distances) {
-            dist_i = &dist_obs_neighbors[(i - first_i) * num_neighbors];
-        }
-        double nn_square_dist[MAX_K];
+    // Rows of 'chol_ip_cross_cov' whose products 'correlation_neighbors_single_kernel' sums in single precision before it adds
+    //	the sum in double precision (a multiple of 'kTileRows')
+    constexpr int kSingleSumRows = 64;
+    // Bound of the absolute error of 'CovarianceFloat' relative to the variance: 512 units in the last place of single
+    //	precision, about ten times the largest error of the Matern and Gneiting covariance functions
+    constexpr double kCovarianceErrorFloat = 512. / 16777216.;
 
-        // sanity checks
-        if (num_neighbors > MAX_K) {
-            // out-of-bounds risk, just bail
+    /*! \brief Shared memory of the tiles of 'correlation_neighbors_single_kernel', later used for the rescored scores */
+    constexpr size_t kSingleTileBytes = (size_t)(kTileRows * kTilePoints + kTileRows * kTileCandidates +
+        2 * kTilePoints * kTileCandidates) * sizeof(float);
+
+    /*! \brief Shared memory of a block of 'correlation_neighbors_single_kernel' that keeps 'capacity' candidates per point */
+    size_t SingleKernelSharedMemory(int num_neighbors,
+        int capacity) {
+        return kSingleTileBytes + (size_t)kTilePoints * num_neighbors * sizeof(float) +
+            (size_t)kTilePoints * capacity * (sizeof(int) + sizeof(float)) + (size_t)4 * kTilePoints * sizeof(int);
+    }
+
+    /*! \brief Largest number of candidates per point that 'correlation_neighbors_single_kernel' can keep */
+    int SingleKernelCapacity(int num_neighbors,
+        size_t shared_mem_per_block) {
+        const size_t fixed = SingleKernelSharedMemory(num_neighbors, 0);
+        if (fixed >= shared_mem_per_block) {
+            return 0;
+        }
+        const size_t capacity = std::min((shared_mem_per_block - fixed) / (kTilePoints * (sizeof(int) + sizeof(float))),
+            kSingleTileBytes / (kTilePoints * sizeof(double)));
+        return (int)capacity;
+    }
+
+    /*! \brief Inserts a value into the decreasingly sorted k largest values */
+    __device__ void InsertLargest(float value,
+        int k,
+        float* values) {
+        if (!(value > values[k - 1])) {
             return;
         }
-        // initialize nearest
-        for (int j = 0; j < num_neighbors; j++) {
-            nn_square_dist[j] = CUDART_INF;
-            neighbors_i[j] = -1;
+        int t = k - 1;
+        while (t > 0 && value > values[t - 1]) {
+            values[t] = values[t - 1];
+            --t;
         }
-        find_nearest_neighbors_fast_internal_GPU(
-            i, num_data, num_neighbors, end_search_at,
-            dim_coords, coords, sort_sum, sort_inv_sum, coords_sum,
-            neighbors_i, nn_square_dist
-        );
-        // --- distances & duplicates ---
-        if (save_distances || (check_has_duplicates && (*has_duplicates_flag == 0))) {
-            for (int j = 0; j < num_neighbors; j++) {
-                double dij = sqrt(nn_square_dist[j]);
-                if (save_distances) dist_i[j] = dij;
-                if (check_has_duplicates && (*has_duplicates_flag == 0) && dij < 1e-12) {
-                    atomicExch(has_duplicates_flag, 1);
+        values[t] = value;
+    }
+
+    /*!
+    * \brief A candidate whose upper bound of the absolute residual correlation is below this threshold has a larger correlation
+    *		distance in double precision than the 'num_neighbors' candidates whose lower bounds are at least 'kth_lower'. The
+    *		margin keeps the distances apart by much more than their rounding errors, also where absolute correlations above one
+    *		are set to one
+    */
+    __device__ float RescoringThreshold(float kth_lower) {
+        const float capped = fminf(kth_lower, 1.f);
+        if (!(capped > 1e-6f)) {
+            return -INFINITY;
+        }
+        return capped * (1.f - 2e-6f);
+    }
+
+    /*!
+    * \brief The search of 'correlation_neighbors_tiled_kernel' with the absolute residual correlations of the candidates in single
+    *		precision and bounds of their errors. The products of the columns of 'chol_ip_cross_cov' are summed in single
+    *		precision over 'kSingleSumRows' rows at a time and these sums in double precision. The error of an inner product is at
+    *		most 'inner_product_error' times the product of the norms of the columns, the error of the covariance at most
+    *		'covariance_error' (both include the rounding errors of the double-precision search). Every point keeps up to
+    *		'capacity' candidates with the largest upper bounds among those whose upper bound is not below the threshold of the
+    *		'num_neighbors' largest lower bounds so far ('RescoringThreshold'). The threshold increases during the search, so that
+    *		the candidates that are dropped for lack of space cannot be neighbors if their upper bounds are below the final
+    *		threshold; otherwise the point is marked in 'overflow_out' and has to be searched again in double precision. The kept
+    *		candidates above the final threshold are rescored with the operations of 'correlation_neighbors_tiled_kernel', so that
+    *		both kernels find the same neighbors
+    */
+    __global__ void correlation_neighbors_single_kernel(int first_i,
+        int num_data,
+        int num_candidates,
+        int dim,
+        int num_neighbors,
+        int score_type,
+        const double* coords,// num_data x dim, row-major
+        const double* cov_pars,
+        const float* cov_pars_float,
+        int half_integer_order,
+        const double* corr_diag,
+        const double* chol_ip_cross_cov,// num_ip x num_data, column-major
+        const float* chol_ip_cross_cov_float,
+        const float* norms,// norms of the columns of 'chol_ip_cross_cov', rounded up
+        const float* inv_sd,// 1 / sqrt(corr_diag), 0 where 'corr_diag' is not positive
+        int num_ip,
+        float inner_product_error,
+        float covariance_error,
+        int capacity,
+        int* neighbors_out,// (num_data - first_i) x num_neighbors, row-major
+        int* overflow_out) {// num_data - first_i
+        extern __shared__ double shared_mem[];
+        float* rows_points = (float*)shared_mem;// kTileRows x kTilePoints
+        float* rows_candidates = &rows_points[kTileRows * kTilePoints];// kTileRows x kTileCandidates
+        float* tile_lower = &rows_candidates[kTileRows * kTileCandidates];// kTilePoints x kTileCandidates
+        float* tile_upper = &tile_lower[kTilePoints * kTileCandidates];// kTilePoints x kTileCandidates
+        double* rescored = shared_mem;// kTilePoints x capacity, after the tiles
+        float* largest_lower = &tile_upper[kTilePoints * kTileCandidates];// kTilePoints x num_neighbors, decreasing
+        int* kept = (int*)&largest_lower[kTilePoints * num_neighbors];// kTilePoints x capacity
+        float* kept_upper = (float*)&kept[kTilePoints * capacity];// kTilePoints x capacity
+        int* num_kept = (int*)&kept_upper[kTilePoints * capacity];// kTilePoints
+        int* smallest_kept = &num_kept[kTilePoints];// kTilePoints, position of the smallest kept upper bound
+        float* largest_dropped = (float*)&smallest_kept[kTilePoints];// kTilePoints, largest upper bound of a dropped candidate
+        int* overflow = (int*)&largest_dropped[kTilePoints];// kTilePoints
+        const int first_point = first_i + (gridDim.x - 1 - blockIdx.x) * kTilePoints;
+        const int end_point = min(first_point + kTilePoints, num_data);
+        // thread (tx, ty) calculates the points ty and ty + 16 and the candidates tx, tx + 16, tx + 32, and tx + 48 of a tile
+        const int tx = threadIdx.x % 16;
+        const int ty = threadIdx.x / 16;
+        for (int e = threadIdx.x; e < kTilePoints * num_neighbors; e += blockDim.x) {
+            largest_lower[e] = -INFINITY;
+        }
+        if (threadIdx.x < kTilePoints) {
+            num_kept[threadIdx.x] = 0;
+            smallest_kept[threadIdx.x] = 0;
+            largest_dropped[threadIdx.x] = -INFINITY;
+        }
+        const int end_candidates = min(end_point - 1, num_candidates);
+        for (int first_candidate = 0; first_candidate < end_candidates; first_candidate += kTileCandidates) {
+            double inner_products[2][4] = {};
+            float partial_sums[2][4] = {};
+            for (int first_row = 0; first_row < num_ip; first_row += kTileRows) {
+                const int num_rows = min(kTileRows, num_ip - first_row);
+                __syncthreads();
+                for (int e = threadIdx.x; e < kTileRows * kTilePoints; e += blockDim.x) {
+                    const int row = e % kTileRows;
+                    const int i = min(first_point + e / kTileRows, num_data - 1);
+                    float value = 0.f;
+                    if (row < num_rows) {
+                        value = chol_ip_cross_cov_float[(size_t)i * num_ip + first_row + row];
+                    }
+                    rows_points[row * kTilePoints + e / kTileRows] = value;
+                }
+                for (int e = threadIdx.x; e < kTileRows * kTileCandidates; e += blockDim.x) {
+                    const int row = e % kTileRows;
+                    const int j = min(first_candidate + e / kTileRows, num_data - 1);
+                    float value = 0.f;
+                    if (row < num_rows) {
+                        value = chol_ip_cross_cov_float[(size_t)j * num_ip + first_row + row];
+                    }
+                    rows_candidates[row * kTileCandidates + e / kTileRows] = value;
+                }
+                __syncthreads();
+                for (int row = 0; row < num_rows; ++row) {
+                    for (int p = 0; p < 2; ++p) {
+                        const float value_point = rows_points[row * kTilePoints + ty + 16 * p];
+                        for (int c = 0; c < 4; ++c) {
+                            partial_sums[p][c] = fmaf(rows_candidates[row * kTileCandidates + tx + 16 * c], value_point,
+                                partial_sums[p][c]);
+                        }
+                    }
+                }
+                if ((first_row + kTileRows) % kSingleSumRows == 0 || first_row + kTileRows >= num_ip) {
+                    for (int p = 0; p < 2; ++p) {
+                        for (int c = 0; c < 4; ++c) {
+                            inner_products[p][c] += partial_sums[p][c];
+                            partial_sums[p][c] = 0.f;
+                        }
+                    }
+                }
+            }
+            for (int p = 0; p < 2; ++p) {
+                const int i = first_point + ty + 16 * p;
+                for (int c = 0; c < 4; ++c) {
+                    const int j = first_candidate + tx + 16 * c;
+                    float lower = -INFINITY;
+                    float upper = -INFINITY;
+                    if (i < end_point && j < min(i, num_candidates)) {
+                        const float cov = CovarianceFloat(score_type, &coords[(size_t)j * dim], &coords[(size_t)i * dim], dim,
+                            cov_pars_float, half_integer_order);
+                        const float resid_cov = cov - (float)inner_products[p][c];
+                        const float scale = inv_sd[i] * inv_sd[j];
+                        // the last term covers the rounding of the residual covariance and of the products with 'inv_sd'
+                        const float error = (covariance_error + inner_product_error * norms[i] * norms[j] + 1e-6f * fabsf(resid_cov)) *
+                            scale * 1.001f;
+                        lower = fabsf(resid_cov) * scale - error;
+                        upper = fabsf(resid_cov) * scale + error;
+                    }
+                    tile_lower[(ty + 16 * p) * kTileCandidates + tx + 16 * c] = lower;
+                    tile_upper[(ty + 16 * p) * kTileCandidates + tx + 16 * c] = upper;
+                }
+            }
+            __syncthreads();
+            if (threadIdx.x < kTilePoints && first_point + (int)threadIdx.x < end_point) {
+                const int point = threadIdx.x;
+                float* largest_point = &largest_lower[point * num_neighbors];
+                int* kept_point = &kept[point * capacity];
+                float* kept_upper_point = &kept_upper[point * capacity];
+                int count = num_kept[point];
+                int smallest = smallest_kept[point];
+                float dropped = largest_dropped[point];
+                const int end_c = min(kTileCandidates, min(first_point + point, num_candidates) - first_candidate);
+                for (int c = 0; c < end_c; ++c) {
+                    InsertLargest(tile_lower[point * kTileCandidates + c], num_neighbors, largest_point);
+                    const float upper = tile_upper[point * kTileCandidates + c];
+                    if (upper < RescoringThreshold(largest_point[num_neighbors - 1])) {
+                        continue;
+                    }
+                    if (count < capacity) {
+                        kept_point[count] = first_candidate + c;
+                        kept_upper_point[count] = upper;
+                        if (upper < kept_upper_point[smallest]) {
+                            smallest = count;
+                        }
+                        ++count;
+                    }
+                    else if (upper > kept_upper_point[smallest]) {
+                        // the candidate replaces the one with the smallest upper bound
+                        dropped = fmaxf(dropped, kept_upper_point[smallest]);
+                        kept_point[smallest] = first_candidate + c;
+                        kept_upper_point[smallest] = upper;
+                        for (int e = 0; e < count; ++e) {
+                            if (kept_upper_point[e] < kept_upper_point[smallest]) {
+                                smallest = e;
+                            }
+                        }
+                    }
+                    else {
+                        dropped = fmaxf(dropped, upper);
+                    }
+                }
+                num_kept[point] = count;
+                smallest_kept[point] = smallest;
+                largest_dropped[point] = dropped;
+            }
+            __syncthreads();
+        }
+        // also needed if the block has no candidates, since other threads initialized the lists
+        __syncthreads();
+        if (threadIdx.x < kTilePoints) {
+            overflow[threadIdx.x] = 0;
+            if (largest_dropped[threadIdx.x] >= RescoringThreshold(largest_lower[threadIdx.x * num_neighbors + num_neighbors - 1])) {
+                overflow[threadIdx.x] = 1;
+            }
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < kTilePoints * capacity; e += blockDim.x) {
+            const int point = e / capacity;
+            const int i = first_point + point;
+            double score = INFINITY;
+            if (i < end_point && overflow[point] == 0 && e % capacity < num_kept[point] &&
+                kept_upper[e] >= RescoringThreshold(largest_lower[point * num_neighbors + num_neighbors - 1])) {
+                const int j = kept[e];
+                const double* col_i = &chol_ip_cross_cov[(size_t)i * num_ip];
+                const double* col_j = &chol_ip_cross_cov[(size_t)j * num_ip];
+                double inner_product = 0.;
+                for (int k = 0; k < num_ip; ++k) {
+                    inner_product = fma(col_j[k], col_i[k], inner_product);
+                }
+                const double cov = CovarianceDevice(score_type, &coords[(size_t)j * dim], &coords[(size_t)i * dim], dim, cov_pars,
+                    half_integer_order);
+                score = CorrelationDistance(cov - inner_product, corr_diag[i], corr_diag[j]);
+            }
+            rescored[e] = score;
+        }
+        __syncthreads();
+        if (threadIdx.x < kTilePoints && first_point + (int)threadIdx.x < end_point) {
+            const int point = threadIdx.x;
+            const int i = first_point + point;
+            overflow_out[i - first_i] = overflow[point];
+            if (overflow[point] == 0) {
+                // the 'num_neighbors' smallest scores, ties broken by the index as in 'InsertNeighbor'
+                double* scores_point = &rescored[point * capacity];
+                const int* kept_point = &kept[point * capacity];
+                for (int t = 0; t < num_neighbors; ++t) {
+                    int best = -1;
+                    for (int e = 0; e < num_kept[point]; ++e) {
+                        if (scores_point[e] == INFINITY) {
+                            continue;
+                        }
+                        if (best < 0 || scores_point[e] < scores_point[best] ||
+                            (scores_point[e] == scores_point[best] && kept_point[e] < kept_point[best])) {
+                            best = e;
+                        }
+                    }
+                    int neighbor = INT_MAX;
+                    if (best >= 0) {
+                        neighbor = kept_point[best];
+                        scores_point[best] = INFINITY;
+                    }
+                    neighbors_out[(size_t)(i - first_i) * num_neighbors + t] = neighbor;
                 }
             }
         }
     }
 
-    bool find_nearest_neighbors_Vecchia_fast_GPU(
-        const den_mat_t& coords,
+    /*!
+    * \brief Single-precision copy of 'chol_ip_cross_cov', the norms of its columns rounded up, and 1 / sqrt(corr_diag), which is
+    *		0 where 'corr_diag' is not positive
+    */
+    __global__ void prepare_single_search_kernel(int num_data,
+        int num_ip,
+        const double* chol_ip_cross_cov,
+        const double* corr_diag,
+        float* chol_ip_cross_cov_float,
+        float* norms,
+        float* inv_sd) {
+        const int j = blockIdx.x * blockDim.x + threadIdx.x;
+        if (j >= num_data) {
+            return;
+        }
+        double squared_norm = 0.;
+        for (int k = 0; k < num_ip; ++k) {
+            const double value = chol_ip_cross_cov[(size_t)j * num_ip + k];
+            chol_ip_cross_cov_float[(size_t)j * num_ip + k] = (float)value;
+            squared_norm += value * value;
+        }
+        norms[j] = (float)sqrt(squared_norm) * (1.f + 1e-6f);
+        inv_sd[j] = 0.f;
+        if (corr_diag[j] > 0.) {
+            inv_sd[j] = (float)(1. / sqrt(corr_diag[j]));
+        }
+    }
+
+    bool find_nearest_neighbors_bruteforce_GPU(const den_mat_t& coords,
         int num_data,
+        int first_i,
+        int num_candidates,
         int num_neighbors,
-        int num_close_neighbors,
+        int score_type,
+        const vec_t& cov_pars,
+        int half_integer_order,
+        const vec_t& corr_diag,
+        const den_mat_t& chol_ip_cross_cov,
         int start_at,
-        int end_search_at,
-        int dim_coords,
-        const std::vector<int>& sort_sum,
-        const std::vector<int>& sort_inv_sum,
-        const std::vector<double>& coords_sum,
-        std::vector<std::vector<int>>& neighbors,
-        std::vector<den_mat_t>& dist_obs_neighbors,
-        bool save_distances,
-        bool& has_duplicates,
-        bool check_has_duplicates
-    ) {
-        int first_i = (start_at <= num_neighbors) ? (num_neighbors + 1) : start_at;
-        int total_threads = num_data - first_i;
-        // --- allocate device memory ---
-        double* d_coords = nullptr;
-        int* d_sort_sum = nullptr;
-        int* d_sort_inv_sum = nullptr;
-        double* d_coords_sum = nullptr;
-        int* d_neighbors = nullptr;
-        double* d_dist_obs_neighbors = nullptr;
-        int* d_has_duplicates = nullptr;
+        std::vector<std::vector<int>>& neighbors) {
+        GPUContext& context = GPUContext::Get();
+        // the sorted lists of 32 threads, one warp, need to fit into the shared memory of a block
+        const size_t shared_mem_per_thread = (size_t)num_neighbors * (sizeof(double) + sizeof(int));
+        if (!context.Available() || 32 * shared_mem_per_thread > context.SharedMemPerBlock()) {
+            return false;
+        }
+        const int num_queries = num_data - first_i;
+        if (num_queries <= 0) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(context.Mutex());
+        cudaStream_t stream = context.Stream();
+        const size_t num_neighbor_entries = (size_t)num_queries * num_neighbors;
+        const int num_ip = (int)chol_ip_cross_cov.rows();
         Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> coords_row = coords;
-        CUDA_CHECK(cudaMalloc(&d_coords, coords_row.size() * sizeof(double)));
-        CUDA_CHECK(cudaMalloc(&d_sort_sum, num_data * sizeof(int)));
-        CUDA_CHECK(cudaMalloc(&d_sort_inv_sum, num_data * sizeof(int)));
-        CUDA_CHECK(cudaMalloc(&d_coords_sum, num_data * sizeof(double)));
-        CUDA_CHECK(cudaMalloc(&d_neighbors, total_threads * num_neighbors * sizeof(int)));
-        if (save_distances) {
-            CUDA_CHECK(cudaMalloc(&d_dist_obs_neighbors, total_threads * num_neighbors * sizeof(double)));
-        }
-        CUDA_CHECK(cudaMalloc(&d_has_duplicates, sizeof(int)));
-        // --- copy host data to device ---
-        CUDA_CHECK(cudaMemcpy(d_coords, coords_row.data(), num_data * dim_coords * sizeof(double), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_sort_sum, sort_sum.data(), num_data * sizeof(int), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_sort_inv_sum, sort_inv_sum.data(), num_data * sizeof(int), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_coords_sum, coords_sum.data(), num_data * sizeof(double), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemset(d_has_duplicates, 0, sizeof(int)));
-        int threads = 256;
-        int blocks = (total_threads + threads - 1) / threads;
-        printf("Launching kernel with %d blocks, %d threads (n=%d)\n",
-            threads, blocks, total_threads);
-        fflush(stdout);
-        // --- run neighbor kernel ---
-        find_neighbors_kernel << <blocks, threads >> > (
-            first_i,
-            num_data,
-            num_neighbors,
-            num_close_neighbors,
-            start_at,
-            end_search_at,
-            dim_coords,
-            d_coords,
-            d_sort_sum,
-            d_sort_inv_sum,
-            d_coords_sum,
-            d_neighbors,
-            d_dist_obs_neighbors,
-            save_distances,
-            check_has_duplicates,
-            d_has_duplicates
-            );
-        cudaError_t launchErr = cudaGetLastError();
-        if (launchErr != cudaSuccess) {
-            fprintf(stderr, "Neighbor kernel launch failed: %s\n", cudaGetErrorString(launchErr)); fflush(stdout);
+        DeviceBuffer d_coords(stream), d_cov_pars(stream), d_corr_diag(stream), d_chol_ip_cross_cov(stream), d_neighbors(stream);
+        if (!d_coords.Allocate(coords_row.size() * sizeof(double)) || !d_neighbors.Allocate(num_neighbor_entries * sizeof(int))) {
             return false;
         }
-        cudaError_t execErr = cudaDeviceSynchronize();
-        if (execErr != cudaSuccess) {
-            fprintf(stderr, "Neighbor kernel execution failed: %s\n", cudaGetErrorString(execErr)); fflush(stdout);
-            return false;
-        }
-
-        // --- copy back results ---
-        std::vector<int> h_neighbors(total_threads * num_neighbors);
-        CUDA_CHECK(cudaMemcpy(h_neighbors.data(), d_neighbors, h_neighbors.size() * sizeof(int), cudaMemcpyDeviceToHost));
-
-        std::vector<double> h_dist;
-        if (save_distances) {
-            h_dist.resize(total_threads * num_neighbors);
-            CUDA_CHECK(cudaMemcpy(h_dist.data(), d_dist_obs_neighbors, h_dist.size() * sizeof(double), cudaMemcpyDeviceToHost));
-        }
-        int h_has_duplicates = 0;
-        if (check_has_duplicates) {
-            CUDA_CHECK(cudaMemcpy(&h_has_duplicates, d_has_duplicates, sizeof(int), cudaMemcpyDeviceToHost));
-            has_duplicates = (h_has_duplicates == 1);
-        }
-
-        // --- fill into neighbors/dist_obs_neighbors ---
-        for (int i = first_i; i < num_data; i++) {
-            for (int j = 0; j < num_neighbors; j++) {
-                neighbors[i - start_at][j] = h_neighbors[(i - first_i) * num_neighbors + j];
+        CUDA_CHECK(cudaMemcpyAsync(d_coords.Get<double>(), coords_row.data(), coords_row.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+        if (score_type != 0) {
+            if (!d_cov_pars.Allocate(cov_pars.size() * sizeof(double)) || !d_corr_diag.Allocate(corr_diag.size() * sizeof(double))) {
+                return false;
             }
-            if (save_distances) {
-                dist_obs_neighbors[i - start_at].resize(num_neighbors, 1);
-                for (int j = 0; j < num_neighbors; j++) {
-                    dist_obs_neighbors[i - start_at](j, 0) =
-                        h_dist[(i - first_i) * num_neighbors + j];
+            CUDA_CHECK(cudaMemcpyAsync(d_cov_pars.Get<double>(), cov_pars.data(), cov_pars.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_corr_diag.Get<double>(), corr_diag.data(), corr_diag.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+            if (num_ip > 0) {
+                if (!d_chol_ip_cross_cov.Allocate(chol_ip_cross_cov.size() * sizeof(double))) {
+                    return false;
+                }
+                CUDA_CHECK(cudaMemcpyAsync(d_chol_ip_cross_cov.Get<double>(), chol_ip_cross_cov.data(), chol_ip_cross_cov.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+            }
+        }
+        // single precision with double-precision rescoring on devices with slow double precision, for the covariance functions of
+        //	'CovarianceFloat' and if a point can keep at least twice as many candidates as it has neighbors
+        const int capacity = SingleKernelCapacity(num_neighbors, context.SharedMemPerBlock());
+        std::vector<int> h_overflow;
+        // tiled search of the points first_point, ..., end_point - 1, false if the kernel cannot be launched
+        auto search_tiled = [&](int first_point, int end_point) {
+            correlation_neighbors_tiled_kernel << <(end_point - first_point + kTilePoints - 1) / kTilePoints, kTileThreads,
+                TiledKernelSharedMemory(num_neighbors), stream >> > (first_point, end_point, num_candidates, (int)coords.cols(), num_neighbors,
+                score_type, d_coords.Get<double>(), d_cov_pars.Get<double>(), half_integer_order, d_corr_diag.Get<double>(),
+                d_chol_ip_cross_cov.Get<double>(), num_ip, nullptr, d_neighbors.Get<int>() + (size_t)(first_point - first_i) * num_neighbors);
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        };
+        if ((score_type == 1 || score_type == 2) && context.SingleToDoublePrecisionPerfRatio() >= 8 && capacity >= 2 * num_neighbors) {
+            DeviceBuffer d_chol_ip_cross_cov_float(stream), d_norms(stream), d_inv_sd(stream), d_cov_pars_float(stream), d_overflow(stream);
+            if (!d_chol_ip_cross_cov_float.Allocate(chol_ip_cross_cov.size() * sizeof(float)) || !d_norms.Allocate(num_data * sizeof(float)) ||
+                !d_inv_sd.Allocate(num_data * sizeof(float)) || !d_cov_pars_float.Allocate(cov_pars.size() * sizeof(float)) ||
+                !d_overflow.Allocate(num_queries * sizeof(int))) {
+                return false;
+            }
+            std::vector<float> cov_pars_float(cov_pars.data(), cov_pars.data() + cov_pars.size());
+            CUDA_CHECK(cudaMemcpyAsync(d_cov_pars_float.Get<float>(), cov_pars_float.data(), cov_pars_float.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+            prepare_single_search_kernel << <(num_data + 255) / 256, 256, 0, stream >> > (num_data, num_ip, d_chol_ip_cross_cov.Get<double>(),
+                d_corr_diag.Get<double>(), d_chol_ip_cross_cov_float.Get<float>(), d_norms.Get<float>(), d_inv_sd.Get<float>());
+            CUDA_CHECK(cudaGetLastError());
+            // Products of single-precision numbers (relative error u = 2^-24 each) summed over 'kSingleSumRows' rows in single
+            //	precision (relative error at most kSingleSumRows * u / (1 - kSingleSumRows * u)), these sums in double precision, and
+            //	the conversion of the result, and the rounding errors of the double-precision search
+            const double u = std::ldexp(1., -24);
+            const float inner_product_error = (float)(3. * u + kSingleSumRows * u / (1. - kSingleSumRows * u) + 1e-12);
+            // the variance is the first parameter of both covariance functions
+            const float covariance_error = (float)(kCovarianceErrorFloat * cov_pars[0]);
+            const size_t shared_mem_size = SingleKernelSharedMemory(num_neighbors, capacity);
+            // single-precision search of the points first_point, ..., end_point - 1, false if the kernel cannot be launched
+            auto search_single = [&](int first_point, int end_point) {
+                correlation_neighbors_single_kernel << <(end_point - first_point + kTilePoints - 1) / kTilePoints, kTileThreads,
+                    shared_mem_size, stream >> > (first_point, end_point, num_candidates, (int)coords.cols(), num_neighbors, score_type,
+                    d_coords.Get<double>(), d_cov_pars.Get<double>(), d_cov_pars_float.Get<float>(), half_integer_order,
+                    d_corr_diag.Get<double>(), d_chol_ip_cross_cov.Get<double>(), d_chol_ip_cross_cov_float.Get<float>(), d_norms.Get<float>(),
+                    d_inv_sd.Get<float>(), num_ip, inner_product_error, covariance_error, capacity,
+                    d_neighbors.Get<int>() + (size_t)(first_point - first_i) * num_neighbors, d_overflow.Get<int>() + (first_point - first_i));
+                CUDA_CHECK(cudaGetLastError());
+                return true;
+            };
+            // The last points, which have the most candidates, are searched first. If more than half of them have to be searched again
+            //	in double precision, the bounds are too wide for single precision to pay off, and the tiled kernel searches the others
+            const int first_sample = std::max(first_i, num_data - 64 * kTilePoints);
+            CUDA_CHECK(cudaMemsetAsync(d_overflow.Get<int>(), 0, num_queries * sizeof(int), stream));
+            if (!search_single(first_sample, num_data)) {
+                return false;
+            }
+            h_overflow.resize(num_queries);
+            CUDA_CHECK(cudaMemcpyAsync(&h_overflow[first_sample - first_i], d_overflow.Get<int>() + (first_sample - first_i),
+                (num_data - first_sample) * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            const int num_sample_overflow = (int)std::count(h_overflow.begin() + (first_sample - first_i), h_overflow.end(), 1);
+            const bool single_for_others = 2 * num_sample_overflow <= num_data - first_sample;
+            Log::REDebug("Single-precision brute-force neighbor search on the GPU with double-precision rescoring (%d bytes of shared "
+                "memory per block, up to %d candidates per point): %d of the last %d points need double precision, the other points are "
+                "searched in %s precision", (int)shared_mem_size, capacity, num_sample_overflow, num_data - first_sample,
+                single_for_others ? "single" : "double");
+            if (first_sample > first_i) {
+                if (single_for_others) {
+                    if (!search_single(first_i, first_sample)) {
+                        return false;
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(h_overflow.data(), d_overflow.Get<int>(), (first_sample - first_i) * sizeof(int),
+                        cudaMemcpyDeviceToHost, stream));
+                }
+                else if (!search_tiled(first_i, first_sample)) {
+                    return false;
                 }
             }
         }
-        // --- cleanup ---
-        cudaFree(d_coords);
-        cudaFree(d_sort_sum);
-        cudaFree(d_sort_inv_sum);
-        cudaFree(d_coords_sum);
-        cudaFree(d_neighbors);
-        if (save_distances) cudaFree(d_dist_obs_neighbors);
-        cudaFree(d_has_duplicates);
+        else if (score_type != 0 && TiledKernelSharedMemory(num_neighbors) <= context.SharedMemPerBlock()) {
+            Log::REDebug("Tiled brute-force neighbor search on the GPU: %d blocks of %d threads, %d bytes of shared memory per block",
+                (num_queries + kTilePoints - 1) / kTilePoints, kTileThreads, (int)TiledKernelSharedMemory(num_neighbors));
+            if (!search_tiled(first_i, num_data)) {
+                return false;
+            }
+        }
+        else {
+            // largest multiple of the warp size for which the lists of the threads fit into shared memory
+            int threads = (context.MaxThreadsPerBlock() / 32) * 32;
+            while (threads > 32 && threads * shared_mem_per_thread > context.SharedMemPerBlock()) {
+                threads /= 2;
+            }
+            const size_t shared_mem_size = threads * shared_mem_per_thread;
+            Log::REDebug("Brute-force neighbor search on the GPU: %d blocks of %d threads, %d bytes of shared memory per block",
+                num_queries, threads, (int)shared_mem_size);
+            knn_bruteforce_kernel << <num_queries, threads, shared_mem_size, stream >> > (first_i, num_candidates, (int)coords.cols(),
+                num_neighbors, score_type, d_coords.Get<double>(), d_cov_pars.Get<double>(), half_integer_order, d_corr_diag.Get<double>(),
+                d_chol_ip_cross_cov.Get<double>(), num_ip, d_neighbors.Get<int>());
+        }
+        CUDA_CHECK(cudaGetLastError());
+        std::vector<int> h_neighbors(num_neighbor_entries);
+        CUDA_CHECK(cudaMemcpyAsync(h_neighbors.data(), d_neighbors.Get<int>(), num_neighbor_entries * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        // points with too many candidates within the error bounds of single precision are searched again in double precision
+        std::vector<int> overflow_points;
+        for (int q = 0; q < (int)h_overflow.size(); ++q) {
+            if (h_overflow[q] != 0) {
+                overflow_points.push_back(first_i + q);
+            }
+        }
+        if (!overflow_points.empty()) {
+            const int num_overflow = (int)overflow_points.size();
+            Log::REDebug("%d of %d points are searched again in double precision", num_overflow, num_queries);
+            DeviceBuffer d_points(stream), d_rows(stream);
+            if (!d_points.Allocate(num_overflow * sizeof(int)) || !d_rows.Allocate((size_t)num_overflow * num_neighbors * sizeof(int))) {
+                return false;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_points.Get<int>(), overflow_points.data(), num_overflow * sizeof(int), cudaMemcpyHostToDevice, stream));
+            // the tiled kernel fits into the shared memory whenever the single-precision kernel does (up to 41 neighbors)
+            correlation_neighbors_tiled_kernel << <(num_overflow + kTilePoints - 1) / kTilePoints, kTileThreads,
+                TiledKernelSharedMemory(num_neighbors), stream >> > (0, num_overflow, num_candidates, (int)coords.cols(), num_neighbors,
+                score_type, d_coords.Get<double>(), d_cov_pars.Get<double>(), half_integer_order, d_corr_diag.Get<double>(),
+                d_chol_ip_cross_cov.Get<double>(), num_ip, d_points.Get<int>(), d_rows.Get<int>());
+            CUDA_CHECK(cudaGetLastError());
+            std::vector<int> h_rows((size_t)num_overflow * num_neighbors);
+            CUDA_CHECK(cudaMemcpyAsync(h_rows.data(), d_rows.Get<int>(), h_rows.size() * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            for (int r = 0; r < num_overflow; ++r) {
+                std::copy(&h_rows[(size_t)r * num_neighbors], &h_rows[(size_t)(r + 1) * num_neighbors],
+                    &h_neighbors[(size_t)(overflow_points[r] - first_i) * num_neighbors]);
+            }
+        }
+#pragma omp parallel for schedule(static)
+        for (int i = first_i; i < num_data; ++i) {
+            std::copy(&h_neighbors[(size_t)(i - first_i) * num_neighbors], &h_neighbors[(size_t)(i - first_i + 1) * num_neighbors],
+                neighbors[i - start_at].begin());
+        }
         return true;
     }
 
-    bool try_matmul_gpu(const den_mat_t& A, const den_mat_t& B, den_mat_t& C) {
-        int M = A.rows(), K = A.cols(), N = B.cols();
-        if (K != B.rows()) {
+
+    bool try_matmul_gpu(const den_mat_t& A, bool transpose_A, const den_mat_t& B, den_mat_t& C) {
+        GPUContext& context = GPUContext::Get();
+        // op(A) = A or A^T is M x K
+        const int M = (int)(transpose_A ? A.cols() : A.rows());
+        const int K = (int)(transpose_A ? A.rows() : A.cols());
+        const int N = (int)B.cols();
+        if (!context.Available() || K != B.rows()) {
             return false;
         }
-
-        C.resize(M, N);
-
-        const double* h_A = A.data();
-        const double* h_B = B.data();
-        double* h_C = C.data();
-
-        double* d_A = nullptr, * d_B = nullptr, * d_C = nullptr;
-        cudaError_t cuda_stat;
-        cublasStatus_t stat;
-        cublasHandle_t handle;
-
-        size_t size_A = M * K * sizeof(double);
-        size_t size_B = K * N * sizeof(double);
-        size_t size_C = M * N * sizeof(double);
-
-        cuda_stat = cudaMalloc((void**)&d_A, size_A);
-        if (cuda_stat != cudaSuccess) return false;
-        cuda_stat = cudaMalloc((void**)&d_B, size_B);
-        if (cuda_stat != cudaSuccess) {
-            cudaFree(d_A);
+        std::lock_guard<std::mutex> lock(context.Mutex());
+        cudaStream_t stream = context.Stream();
+        const size_t size_A = (size_t)M * K * sizeof(double);
+        const size_t size_B = (size_t)K * N * sizeof(double);
+        const size_t size_C = (size_t)M * N * sizeof(double);
+        DeviceBuffer d_A(stream), d_B(stream), d_C(stream);
+        if (!d_A.Allocate(size_A) || !d_B.Allocate(size_B) || !d_C.Allocate(size_C)) {
             return false;
         }
-
-        cuda_stat = cudaMalloc((void**)&d_C, size_C);
-        if (cuda_stat != cudaSuccess) {
-            cudaFree(d_A); cudaFree(d_B);
-            return false;
-        }
-
-        cudaMemcpy(d_A, h_A, size_A, cudaMemcpyHostToDevice);
-        cudaMemcpy(d_B, h_B, size_B, cudaMemcpyHostToDevice);
-
-        stat = cublasCreate(&handle);
-        if (stat != CUBLAS_STATUS_SUCCESS) {
-            cudaFree(d_A); cudaFree(d_B); cudaFree(d_C);
-            return false;
-        }
-
+        CUDA_CHECK(cudaMemcpyAsync(d_A.Get<double>(), A.data(), size_A, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_B.Get<double>(), B.data(), size_B, cudaMemcpyHostToDevice, stream));
         const double alpha = 1.0;
         const double beta = 0.0;
+        // column-major: C (M x N) = op(A) (M x K) * B (K x N); the leading dimension of A is its number of rows
+        const cublasOperation_t op_A = transpose_A ? CUBLAS_OP_T : CUBLAS_OP_N;
+        CUBLAS_CHECK(cublasDgemm(context.Cublas(), op_A, CUBLAS_OP_N, M, N, K,
+            &alpha, d_A.Get<double>(), (int)A.rows(), d_B.Get<double>(), K, &beta, d_C.Get<double>(), M));
+        C.resize(M, N);
+        CUDA_CHECK(cudaMemcpyAsync(C.data(), d_C.Get<double>(), size_C, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return true;
+    }
 
-        // cuBLAS performs: C = alpha * op(A) * op(B) + beta * C
-        // We want: C = A * B
-        // A: MxK, B: KxN, C: MxN
-        // So op(A) = A, op(B) = B
-        stat = cublasDgemm(handle,
-            CUBLAS_OP_N, CUBLAS_OP_N,  // No transpose
-            M, N, K,                   // C is MxN, A is MxK, B is KxN
-            &alpha,
-            d_A, M,  // lda = leading dim of A = M (since column-major)
-            d_B, K,  // ldb = leading dim of B = K
-            &beta,
-            d_C, M); // ldc = leading dim of C = M
+    namespace {
 
-        if (stat != CUBLAS_STATUS_SUCCESS) {
-            cublasDestroy(handle);
-            cudaFree(d_A); cudaFree(d_B); cudaFree(d_C);
-            return false;
+        __global__ void ScaleRowsColumnMajor(int64_t n,
+            int64_t size,
+            const double* d,
+            const double* X,
+            double* Y) {
+            const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+            if (idx < size) {
+                Y[idx] = d[idx % n] * X[idx];
+            }
         }
 
-        cudaMemcpy(h_C, d_C, size_C, cudaMemcpyDeviceToHost);
+    }  // namespace
 
-        cublasDestroy(handle);
-        cudaFree(d_A); cudaFree(d_B); cudaFree(d_C);
+    bool ScaleRowsColumnMajorOnDevice(int64_t n,
+        int64_t size,
+        const double* d,
+        const double* X,
+        double* Y,
+        cudaStream_t stream) {
+        const int threads = 256;
+        ScaleRowsColumnMajor<<<(unsigned int)((size + threads - 1) / threads), threads, 0, stream>>>(n, size, d, X, Y);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
 
-        //Log::REInfo("[GPU] Matrix multiplication completed with cuBLAS.");
+    namespace {
+
+        /*! \brief Copy on the GPU of a matrix with a version from NewMatrixVersion() */
+        struct KeptMatrix {
+            KeptMatrix(int64_t version_, cudaStream_t stream) : version(version_), data(stream) {
+            }
+            int64_t version;
+            DeviceBuffer data;
+            uint64_t last_use = 0;
+        };
+
+        // Matrices kept on the GPU for later products (e.g., the cross-covariances of FITC and of its preconditioner, and
+        //	Sigma_nm Sigma_m^-1 in the gradient of FITC); the one that was used least recently is released when another one is
+        //	added. The vector is used with the mutex of the GPU context held, and it is never destroyed, since releasing a
+        //	matrix at the exit of the process could come after its destruction
+        constexpr size_t kMaxKeptMatrices = 2;
+        std::vector<std::unique_ptr<KeptMatrix>>& KeptMatrices() {
+            static std::vector<std::unique_ptr<KeptMatrix>>* kept = new std::vector<std::unique_ptr<KeptMatrix>>();
+            return *kept;
+        }
+        uint64_t num_uses_kept_matrices = 0;
+        // false as long as no matrix has been kept, so that releasing one does not start the GPU context
+        std::atomic<bool> any_kept_matrix(false);
+
+        /*! \brief The kept matrix with version 'version', which is then the most recently used one, or nullptr if there is none */
+        double* FindKeptMatrix(int64_t version) {
+            for (const std::unique_ptr<KeptMatrix>& matrix : KeptMatrices()) {
+                if (matrix->version == version) {
+                    matrix->last_use = ++num_uses_kept_matrices;
+                    return matrix->data.Get<double>();
+                }
+            }
+            return nullptr;
+        }
+
+        /*!
+        * \brief Memory of 'bytes' bytes for a matrix that is kept with version 'version', after releasing the least recently used
+        *       kept matrix if the maximal number of them is kept. nullptr if the memory cannot be allocated
+        */
+        double* NewKeptMatrix(int64_t version,
+            size_t bytes,
+            cudaStream_t stream) {
+            std::vector<std::unique_ptr<KeptMatrix>>& kept = KeptMatrices();
+            if (kept.size() == kMaxKeptMatrices) {
+                auto least_recent = std::min_element(kept.begin(), kept.end(),
+                    [](const std::unique_ptr<KeptMatrix>& a, const std::unique_ptr<KeptMatrix>& b) { return a->last_use < b->last_use; });
+                kept.erase(least_recent);
+            }
+            std::unique_ptr<KeptMatrix> matrix(new KeptMatrix(version, stream));
+            if (!matrix->data.Allocate(bytes)) {
+                return nullptr;
+            }
+            matrix->last_use = ++num_uses_kept_matrices;
+            kept.push_back(std::move(matrix));
+            any_kept_matrix = true;
+            return kept.back()->data.Get<double>();
+        }
+
+        void EraseKeptMatrix(int64_t version) {
+            std::vector<std::unique_ptr<KeptMatrix>>& kept = KeptMatrices();
+            kept.erase(std::remove_if(kept.begin(), kept.end(),
+                [version](const std::unique_ptr<KeptMatrix>& matrix) { return matrix->version == version; }), kept.end());
+        }
+
+        /*!
+        * \brief The copy of A on the GPU: the kept copy with version 'A_version', uploaded first if it is not there, or, for
+        *       A_version < 0, a copy in 'temporary'. nullptr if the memory cannot be allocated
+        */
+        const double* DeviceCopy(const den_mat_t& A,
+            int64_t A_version,
+            DeviceBuffer& temporary,
+            cudaStream_t stream) {
+            const size_t bytes = sizeof(double) * (size_t)A.rows() * (size_t)A.cols();
+            if (A_version < 0) {
+                if (!temporary.Allocate(bytes) ||
+                    cudaMemcpyAsync(temporary.Get<double>(), A.data(), bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                    return nullptr;
+                }
+                return temporary.Get<double>();
+            }
+            double* kept_copy = FindKeptMatrix(A_version);
+            if (kept_copy != nullptr) {
+                return kept_copy;
+            }
+            kept_copy = NewKeptMatrix(A_version, bytes, stream);
+            if (kept_copy == nullptr) {
+                return nullptr;
+            }
+            if (cudaMemcpyAsync(kept_copy, A.data(), bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                EraseKeptMatrix(A_version);
+                return nullptr;
+            }
+            return kept_copy;
+        }
+
+    }  // namespace
+
+    void ReleaseMatrixOnGPU(int64_t version) {
+        if (version < 0 || !any_kept_matrix) {
+            return;
+        }
+        GPUContext& context = GPUContext::Get();
+        std::lock_guard<std::mutex> lock(context.Mutex());
+        EraseKeptMatrix(version);
+    }
+
+    void ReleaseUnusedGPUMemory() {
+        GPUContext& context = GPUContext::Get();
+        if (!context.Available()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(context.Mutex());
+        context.ReleaseUnusedMemory();
+    }
+
+    bool try_matmul_AtDB_gpu(const den_mat_t& A,
+        int64_t A_version,
+        const vec_t* d,
+        const den_mat_t* B,
+        den_mat_t& C) {
+        GPUContext& context = GPUContext::Get();
+        const den_mat_t& B_mat = (B == nullptr) ? A : *B;
+        if (!context.Available() || A.rows() != B_mat.rows()) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(context.Mutex());
+        cudaStream_t stream = context.Stream();
+        const int n = (int)A.rows();
+        const int k = (int)A.cols();
+        const int l = (int)B_mat.cols();
+        DeviceBuffer A_temporary(stream), B_copy(stream), d_copy(stream), d_C(stream);
+        const double* d_A = DeviceCopy(A, A_version, A_temporary, stream);
+        if (d_A == nullptr) {
+            return false;
+        }
+        // diag(d) B is formed on the GPU from the copy of B, or of A if B = A
+        const double* d_B = d_A;
+        if (B != nullptr || d != nullptr) {
+            const int64_t size_B = (int64_t)n * l;
+            if (!B_copy.Allocate(sizeof(double) * size_B)) {
+                return false;
+            }
+            if (B != nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(B_copy.Get<double>(), B->data(), sizeof(double) * size_B, cudaMemcpyHostToDevice, stream));
+            }
+            else {
+                CUDA_CHECK(cudaMemcpyAsync(B_copy.Get<double>(), d_A, sizeof(double) * size_B, cudaMemcpyDeviceToDevice, stream));
+            }
+            if (d != nullptr) {
+                if (!d_copy.Allocate(sizeof(double) * n)) {
+                    return false;
+                }
+                CUDA_CHECK(cudaMemcpyAsync(d_copy.Get<double>(), d->data(), sizeof(double) * n, cudaMemcpyHostToDevice, stream));
+                if (!ScaleRowsColumnMajorOnDevice(n, size_B, d_copy.Get<double>(), B_copy.Get<double>(), B_copy.Get<double>(), stream)) {
+                    return false;
+                }
+            }
+            d_B = B_copy.Get<double>();
+        }
+        if (!d_C.Allocate(sizeof(double) * k * l)) {
+            return false;
+        }
+        const double alpha = 1.0;
+        const double beta = 0.0;
+        // column-major: C (k x l) = A^T (k x n) * diag(d) B (n x l)
+        CUBLAS_CHECK(cublasDgemm(context.Cublas(), CUBLAS_OP_T, CUBLAS_OP_N, k, l, n, &alpha, d_A, n, d_B, n, &beta, d_C.Get<double>(), k));
+        C.resize(k, l);
+        CUDA_CHECK(cudaMemcpyAsync(C.data(), d_C.Get<double>(), sizeof(double) * k * l, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return true;
+    }
+
+    namespace {
+
+        /*! \brief Squared norms of the rows of an n x k column-major matrix X with leading dimension n */
+        __global__ void RowSquaredNorms(int64_t n,
+            int k,
+            const double* X,
+            double* norms) {
+            const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+            if (row < n) {
+                double sum = 0.;
+                for (int j = 0; j < k; ++j) {
+                    const double x = X[row + j * n];
+                    sum += x * x;
+                }
+                norms[row] = sum;
+            }
+        }
+
+        /*!
+        * \brief terms[i] = 2 a_i^T c_i - a_i^T h_i for the rows a_i, c_i, and h_i of the n x k column-major matrices A, C, and H with
+        *       the leading dimensions lda, ldc, and ldh
+        */
+        __global__ void FITCDiagGradTerms(int64_t n,
+            int k,
+            const double* A,
+            int64_t lda,
+            const double* C,
+            int64_t ldc,
+            const double* H,
+            int64_t ldh,
+            double* terms) {
+            const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+            if (row < n) {
+                double a_c = 0.;
+                double a_h = 0.;
+                for (int j = 0; j < k; ++j) {
+                    const double a = A[row + j * lda];
+                    a_c += a * C[row + j * ldc];
+                    a_h += a * H[row + j * ldh];
+                }
+                terms[row] = 2 * a_c - a_h;
+            }
+        }
+
+        /*! \brief Number of rows of a block of an n x k matrix of doubles of at most about 1 GB */
+        int RowsPerBlock(int n,
+            int k) {
+            const int64_t max_block_bytes = (int64_t)1 << 30;
+            return (int)std::max<int64_t>(1, std::min<int64_t>(n, max_block_bytes / ((int64_t)k * (int64_t)sizeof(double))));
+        }
+
+        /*! \brief X = Sigma_nm Sigma_m^-1 = Sigma_nm L^-T L^-1 for the n x k copy of Sigma_nm on the GPU and the Cholesky factor L of Sigma_m */
+        bool CrossCovTimesInverse(const den_mat_t& L_host,
+            const double* d_cross_cov,
+            int n,
+            int k,
+            double* d_X,
+            GPUContext& context,
+            cudaStream_t stream) {
+            DeviceBuffer d_L(stream);
+            if (!d_L.Allocate(sizeof(double) * (size_t)k * k)) {
+                return false;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_L.Get<double>(), L_host.data(), sizeof(double) * (size_t)k * k, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_X, d_cross_cov, sizeof(double) * (size_t)n * k, cudaMemcpyDeviceToDevice, stream));
+            const double one = 1.0;
+            CUBLAS_CHECK(cublasDtrsm(context.Cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                n, k, &one, d_L.Get<double>(), k, d_X, n));
+            CUBLAS_CHECK(cublasDtrsm(context.Cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                n, k, &one, d_L.Get<double>(), k, d_X, n));
+            return true;
+        }
+
+    }  // namespace
+
+    bool try_predictive_process_variance_gpu(const chol_den_mat_t& chol,
+        const den_mat_t& cross_cov,
+        int64_t cross_cov_version,
+        vec_t& variance) {
+        GPUContext& context = GPUContext::Get();
+        const den_mat_t L_host = chol.matrixL();
+        const int n = (int)cross_cov.rows();
+        const int k = (int)cross_cov.cols();
+        if (!context.Available() || L_host.rows() != k) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(context.Mutex());
+        cudaStream_t stream = context.Stream();
+        const int block_rows = RowsPerBlock(n, k);
+        DeviceBuffer cross_cov_temporary(stream), d_L(stream), d_X(stream), d_variance(stream);
+        const double* d_cross_cov = DeviceCopy(cross_cov, cross_cov_version, cross_cov_temporary, stream);
+        if (d_cross_cov == nullptr || !d_L.Allocate(sizeof(double) * (size_t)k * k) ||
+            !d_X.Allocate(sizeof(double) * (size_t)block_rows * k) || !d_variance.Allocate(sizeof(double) * (size_t)n)) {
+            return false;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_L.Get<double>(), L_host.data(), sizeof(double) * (size_t)k * k, cudaMemcpyHostToDevice, stream));
+        const double one = 1.0;
+        const int threads = 256;
+        for (int first_row = 0; first_row < n; first_row += block_rows) {
+            const int num_rows = std::min(block_rows, n - first_row);
+            // X = (rows of Sigma_nm) L^-T, whose squared row norms are the variances
+            CUDA_CHECK(cudaMemcpy2DAsync(d_X.Get<double>(), sizeof(double) * num_rows, d_cross_cov + first_row, sizeof(double) * n,
+                sizeof(double) * num_rows, k, cudaMemcpyDeviceToDevice, stream));
+            CUBLAS_CHECK(cublasDtrsm(context.Cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                num_rows, k, &one, d_L.Get<double>(), k, d_X.Get<double>(), num_rows));
+            RowSquaredNorms<<<(unsigned int)((num_rows + threads - 1) / threads), threads, 0, stream>>>(num_rows, k, d_X.Get<double>(),
+                d_variance.Get<double>() + first_row);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        variance.resize(n);
+        CUDA_CHECK(cudaMemcpyAsync(variance.data(), d_variance.Get<double>(), sizeof(double) * (size_t)n, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return true;
+    }
+
+    bool try_fitc_grad_terms_gpu(const chol_den_mat_t& chol,
+        const den_mat_t& cross_cov,
+        int64_t cross_cov_version,
+        int64_t cross_cov_sigma_ip_inv_version,
+        const den_mat_t& sigma_ip_grad,
+        const den_mat_t& cross_cov_grad,
+        const vec_t& d,
+        vec_t& diag_terms,
+        den_mat_t& cross_cov_d_cross_cov_grad) {
+        GPUContext& context = GPUContext::Get();
+        const int n = (int)cross_cov.rows();
+        const int k = (int)cross_cov.cols();
+        if (!context.Available() || cross_cov_grad.rows() != n || cross_cov_grad.cols() != k || sigma_ip_grad.rows() != k ||
+            sigma_ip_grad.cols() != k || d.size() != n) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(context.Mutex());
+        cudaStream_t stream = context.Stream();
+        const int64_t size = (int64_t)n * k;
+        DeviceBuffer cross_cov_temporary(stream), d_cross_cov_grad(stream), d_sigma_ip_grad(stream), d_d(stream), d_AG(stream),
+            d_terms(stream), d_product(stream);
+        const double* d_cross_cov = DeviceCopy(cross_cov, cross_cov_version, cross_cov_temporary, stream);
+        if (d_cross_cov == nullptr) {
+            return false;
+        }
+        // A = Sigma_nm Sigma_m^-1 is calculated in the first call for its version and then kept. The copy of Sigma_nm has just
+        //	been used, so that it is not the kept matrix that is released for A
+        const double* d_A = FindKeptMatrix(cross_cov_sigma_ip_inv_version);
+        if (d_A == nullptr) {
+            double* d_new_A = NewKeptMatrix(cross_cov_sigma_ip_inv_version, sizeof(double) * size, stream);
+            if (d_new_A == nullptr) {
+                return false;
+            }
+            if (!CrossCovTimesInverse(chol.matrixL(), d_cross_cov, n, k, d_new_A, context, stream)) {
+                EraseKeptMatrix(cross_cov_sigma_ip_inv_version);
+                return false;
+            }
+            d_A = d_new_A;
+        }
+        const int block_rows = RowsPerBlock(n, k);
+        if (!d_cross_cov_grad.Allocate(sizeof(double) * size) || !d_sigma_ip_grad.Allocate(sizeof(double) * (size_t)k * k) ||
+            !d_d.Allocate(sizeof(double) * (size_t)n) || !d_AG.Allocate(sizeof(double) * (size_t)block_rows * k) ||
+            !d_terms.Allocate(sizeof(double) * (size_t)n) || !d_product.Allocate(sizeof(double) * (size_t)k * k)) {
+            return false;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_cross_cov_grad.Get<double>(), cross_cov_grad.data(), sizeof(double) * size, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_sigma_ip_grad.Get<double>(), sigma_ip_grad.data(), sizeof(double) * (size_t)k * k, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_d.Get<double>(), d.data(), sizeof(double) * (size_t)n, cudaMemcpyHostToDevice, stream));
+        const double one = 1.0;
+        const double zero = 0.0;
+        const int threads = 256;
+        for (int first_row = 0; first_row < n; first_row += block_rows) {
+            const int num_rows = std::min(block_rows, n - first_row);
+            // the rows of A G for the rows of the block
+            CUBLAS_CHECK(cublasDgemm(context.Cublas(), CUBLAS_OP_N, CUBLAS_OP_N, num_rows, k, k, &one, d_A + first_row, n,
+                d_sigma_ip_grad.Get<double>(), k, &zero, d_AG.Get<double>(), num_rows));
+            FITCDiagGradTerms<<<(unsigned int)((num_rows + threads - 1) / threads), threads, 0, stream>>>(num_rows, k, d_A + first_row, n,
+                d_cross_cov_grad.Get<double>() + first_row, n, d_AG.Get<double>(), num_rows, d_terms.Get<double>() + first_row);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        // Sigma_mn diag(d) (derivative of Sigma_nm), with the copy of the derivative scaled in place
+        if (!ScaleRowsColumnMajorOnDevice(n, size, d_d.Get<double>(), d_cross_cov_grad.Get<double>(), d_cross_cov_grad.Get<double>(), stream)) {
+            return false;
+        }
+        CUBLAS_CHECK(cublasDgemm(context.Cublas(), CUBLAS_OP_T, CUBLAS_OP_N, k, k, n, &one, d_cross_cov, n, d_cross_cov_grad.Get<double>(), n,
+            &zero, d_product.Get<double>(), k));
+        diag_terms.resize(n);
+        cross_cov_d_cross_cov_grad.resize(k, k);
+        CUDA_CHECK(cudaMemcpyAsync(diag_terms.data(), d_terms.Get<double>(), sizeof(double) * (size_t)n, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(cross_cov_d_cross_cov_grad.data(), d_product.Get<double>(), sizeof(double) * (size_t)k * k,
+            cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return true;
+    }
+
+    namespace {
+
+        /*! \brief Copy on the GPU of a compressed row-major sparse matrix */
+        struct DeviceCsr {
+            explicit DeviceCsr(cudaStream_t stream) : row_ptr(stream), col_idx(stream), values(stream) {
+            }
+
+            bool Upload(const sp_mat_rm_t& M, cudaStream_t stream) {
+                num_rows = (int)M.rows();
+                num_cols = (int)M.cols();
+                nnz = (int)M.nonZeros();
+                if (!row_ptr.Allocate(sizeof(int) * (num_rows + 1)) || !col_idx.Allocate(sizeof(int) * nnz) ||
+                    !values.Allocate(sizeof(double) * nnz)) {
+                    return false;
+                }
+                CUDA_CHECK(cudaMemcpyAsync(row_ptr.Get<int>(), M.outerIndexPtr(), sizeof(int) * (num_rows + 1), cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(col_idx.Get<int>(), M.innerIndexPtr(), sizeof(int) * nnz, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(values.Get<double>(), M.valuePtr(), sizeof(double) * nnz, cudaMemcpyHostToDevice, stream));
+                return true;
+            }
+
+            int num_rows = 0;
+            int num_cols = 0;
+            int nnz = 0;
+            DeviceBuffer row_ptr;
+            DeviceBuffer col_idx;
+            DeviceBuffer values;
+        };
+
+        __global__ void CsrTimesDense(int num_rows,
+            int num_cols,
+            int num_rows_X,
+            const int* row_ptr,
+            const int* col_idx,
+            const double* values,
+            const double* X,
+            double* Y) {
+            const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+            if (idx >= (int64_t)num_rows * num_cols) {
+                return;
+            }
+            const int row = (int)(idx % num_rows);
+            const double* x = X + (idx / num_rows) * num_rows_X;
+            double sum = 0.;
+            for (int p = row_ptr[row]; p < row_ptr[row + 1]; ++p) {
+                sum = __dadd_rn(sum, __dmul_rn(values[p], x[col_idx[p]]));
+            }
+            Y[idx] = sum;
+        }
+
+    }  // namespace
+
+    bool CsrTimesDenseOnDevice(int num_rows,
+        int num_cols,
+        int num_rows_X,
+        const int* row_ptr,
+        const int* col_idx,
+        const double* values,
+        const double* X,
+        double* Y,
+        cudaStream_t stream) {
+        const int64_t size = (int64_t)num_rows * num_cols;
+        const int threads = 256;
+        CsrTimesDense<<<(unsigned int)((size + threads - 1) / threads), threads, 0, stream>>>(num_rows, num_cols, num_rows_X,
+            row_ptr, col_idx, values, X, Y);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+
+    namespace {
+
+        bool MultiplySparseDense(const DeviceCsr& A,
+            const double* X,
+            double* Y,
+            int num_cols,
+            cudaStream_t stream) {
+            return CsrTimesDenseOnDevice(A.num_rows, num_cols, A.num_cols, A.row_ptr.Get<int>(), A.col_idx.Get<int>(),
+                A.values.Get<double>(), X, Y, stream);
+        }
+
+    }  // namespace
+
+    bool try_vecchia_cross_cov_products_gpu(const sp_mat_rm_t& B,
+        const vec_t& D_inv_diag,
+        const sp_mat_rm_t& Bt_D_inv,
+        const den_mat_t& cross_cov,
+        int64_t cross_cov_version,
+        den_mat_t& D_inv_B_cross_cov,
+        den_mat_t& Bt_D_inv_B_cross_cov,
+        den_mat_t& gram) {
+        GPUContext& context = GPUContext::Get();
+        const int n = (int)cross_cov.rows();
+        const int k = (int)cross_cov.cols();
+        // cuSPARSE reads the arrays of compressed matrices
+        if (!context.Available() || !B.isCompressed() || !Bt_D_inv.isCompressed() || B.rows() != n || B.cols() != n ||
+            Bt_D_inv.rows() != n || Bt_D_inv.cols() != n || D_inv_diag.size() != n) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(context.Mutex());
+        cudaStream_t stream = context.Stream();
+        // the columns of Sigma_nm are processed in blocks, so that the two n x w matrices of a block take at most about 1 GB
+        const int64_t max_block_bytes = (int64_t)1 << 30;
+        const int width = (int)std::max<int64_t>(1, std::min<int64_t>(k, max_block_bytes / (2 * (int64_t)n * (int64_t)sizeof(double))));
+        DeviceCsr d_B(stream), d_Bt_D_inv(stream);
+        DeviceBuffer cross_cov_temporary(stream), d_D_inv(stream), d_X(stream), d_Z(stream), d_gram(stream);
+        const double* d_cross_cov = DeviceCopy(cross_cov, cross_cov_version, cross_cov_temporary, stream);
+        if (d_cross_cov == nullptr || !d_B.Upload(B, stream) || !d_Bt_D_inv.Upload(Bt_D_inv, stream) ||
+            !d_D_inv.Allocate(sizeof(double) * n) || !d_X.Allocate(sizeof(double) * (size_t)n * width) ||
+            !d_Z.Allocate(sizeof(double) * (size_t)n * width) || !d_gram.Allocate(sizeof(double) * (size_t)k * k)) {
+            return false;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_D_inv.Get<double>(), D_inv_diag.data(), sizeof(double) * n, cudaMemcpyHostToDevice, stream));
+        D_inv_B_cross_cov.resize(n, k);
+        Bt_D_inv_B_cross_cov.resize(n, k);
+        const double one = 1.0;
+        const double zero = 0.0;
+        for (int first_col = 0; first_col < k; first_col += width) {
+            const int num_cols = std::min(width, k - first_col);
+            const int64_t block_size = (int64_t)n * num_cols;
+            const size_t offset = (size_t)n * first_col;
+            // B Sigma_nm and B^T D^-1 B Sigma_nm for the columns of the block
+            if (!MultiplySparseDense(d_B, d_cross_cov + offset, d_X.Get<double>(), num_cols, stream) ||
+                !MultiplySparseDense(d_Bt_D_inv, d_X.Get<double>(), d_Z.Get<double>(), num_cols, stream)) {
+                return false;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(Bt_D_inv_B_cross_cov.data() + offset, d_Z.Get<double>(), sizeof(double) * block_size,
+                cudaMemcpyDeviceToHost, stream));
+            // the columns of the block of Sigma_nm^T (B^T D^-1 B Sigma_nm)
+            CUBLAS_CHECK(cublasDgemm(context.Cublas(), CUBLAS_OP_T, CUBLAS_OP_N, k, num_cols, n, &one, d_cross_cov, n, d_Z.Get<double>(), n,
+                &zero, d_gram.Get<double>() + (size_t)k * first_col, k));
+            if (!ScaleRowsColumnMajorOnDevice(n, block_size, d_D_inv.Get<double>(), d_X.Get<double>(), d_X.Get<double>(), stream)) {
+                return false;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(D_inv_B_cross_cov.data() + offset, d_X.Get<double>(), sizeof(double) * block_size,
+                cudaMemcpyDeviceToHost, stream));
+        }
+        gram.resize(k, k);
+        CUDA_CHECK(cudaMemcpyAsync(gram.data(), d_gram.Get<double>(), sizeof(double) * (size_t)k * k, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        // symmetric up to rounding; the Cholesky factorization reads the lower triangle, which is copied to the upper one as on the CPU
+        gram.triangularView<Eigen::StrictlyUpper>() = gram.transpose();
         return true;
     }
 
     bool try_spmatmul_gpu(const sp_mat_rm_t& A, const sp_mat_rm_t& B, sp_mat_rm_t& C) {
-        if (A.cols() != B.rows()) return false;
-
-        cusparseHandle_t handle = nullptr;
-        cusparseSpMatDescr_t matA = nullptr, matB = nullptr, matC = nullptr;
-        cusparseSpGEMMDescr_t spgemmDescr = nullptr;
-
-        int m = A.rows(), k = A.cols(), n = B.cols();
-        int A_nnz = A.nonZeros(), B_nnz = B.nonZeros();
-
-        int* d_A_rowPtr = nullptr, * d_A_colInd = nullptr;
-        double* d_A_values = nullptr;
-        int* d_B_rowPtr = nullptr, * d_B_colInd = nullptr;
-        double* d_B_values = nullptr;
-        int* d_C_rowPtr = nullptr, * d_C_colInd = nullptr;
-        double* d_C_values = nullptr;
-        void* dBuffer1 = nullptr, * dBuffer2 = nullptr;
-
-        // Allocate device memory for A
-        cudaMalloc(&d_A_rowPtr, (m + 1) * sizeof(int));
-        cudaMalloc(&d_A_colInd, A_nnz * sizeof(int));
-        cudaMalloc(&d_A_values, A_nnz * sizeof(double));
-
-        // Allocate device memory for B
-        cudaMalloc(&d_B_rowPtr, (k + 1) * sizeof(int));
-        cudaMalloc(&d_B_colInd, B_nnz * sizeof(int));
-        cudaMalloc(&d_B_values, B_nnz * sizeof(double));
-
-        // Copy A and B to device
-        cudaMemcpy(d_A_rowPtr, A.outerIndexPtr(), (m + 1) * sizeof(int), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_A_colInd, A.innerIndexPtr(), A_nnz * sizeof(int), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_A_values, A.valuePtr(), A_nnz * sizeof(double), cudaMemcpyHostToDevice);
-
-        cudaMemcpy(d_B_rowPtr, B.outerIndexPtr(), (k + 1) * sizeof(int), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_B_colInd, B.innerIndexPtr(), B_nnz * sizeof(int), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_B_values, B.valuePtr(), B_nnz * sizeof(double), cudaMemcpyHostToDevice);
-
-        // cuSPARSE setup
-        cusparseCreate(&handle);
-        //cusparseCreateSpGEMMDescr(&spgemmDesc);
-        cusparseSpGEMM_createDescr(&spgemmDescr);
-        cusparseCreateCsr(&matA, m, k, A_nnz, d_A_rowPtr, d_A_colInd, d_A_values,
-            CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F);
-
-        cusparseCreateCsr(&matB, k, n, B_nnz, d_B_rowPtr, d_B_colInd, d_B_values,
-            CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F);
-
-        cusparseCreateCsr(&matC, m, n, 0, nullptr, nullptr, nullptr,
-            CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F);
-
-        double alpha = 1.0, beta = 0.0;
-        size_t bufferSize1 = 0, bufferSize2 = 0;
-
-        // Phase 1: Work estimation
-        cusparseSpGEMM_workEstimation(handle, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
-            &alpha, matA, matB, &beta, matC, CUDA_R_64F,
-            CUSPARSE_SPGEMM_DEFAULT, spgemmDescr, &bufferSize1, nullptr);
-        cudaMalloc(&dBuffer1, bufferSize1);
-        cusparseSpGEMM_workEstimation(handle, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
-            &alpha, matA, matB, &beta, matC, CUDA_R_64F,
-            CUSPARSE_SPGEMM_DEFAULT, spgemmDescr, &bufferSize1, dBuffer1);
-
-        // Phase 2: Compute
-        cusparseSpGEMM_compute(handle, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
-            &alpha, matA, matB, &beta, matC, CUDA_R_64F,
-            CUSPARSE_SPGEMM_DEFAULT, spgemmDescr, &bufferSize2, nullptr);
-        cudaMalloc(&dBuffer2, bufferSize2);
-        cusparseSpGEMM_compute(handle, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
-            &alpha, matA, matB, &beta, matC, CUDA_R_64F,
-            CUSPARSE_SPGEMM_DEFAULT, spgemmDescr, &bufferSize2, dBuffer2);
-
-        // Phase 3: Copy to finalize matC
+        GPUContext& context = GPUContext::Get();
+        // cuSPARSE reads the arrays of compressed matrices
+        if (!context.Available() || A.cols() != B.rows() || !A.isCompressed() || !B.isCompressed()) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(context.Mutex());
+        cudaStream_t stream = context.Stream();
+        cusparseHandle_t handle = context.Cusparse();
+        const int m = (int)A.rows();
+        const int k = (int)A.cols();
+        const int n = (int)B.cols();
+        const int A_nnz = (int)A.nonZeros();
+        const int B_nnz = (int)B.nonZeros();
+        DeviceBuffer d_A_rowPtr(stream), d_A_colInd(stream), d_A_values(stream);
+        DeviceBuffer d_B_rowPtr(stream), d_B_colInd(stream), d_B_values(stream);
+        DeviceBuffer d_C_rowPtr(stream), d_C_colInd(stream), d_C_values(stream);
+        DeviceBuffer d_buffer1(stream), d_buffer2(stream);
+        if (!d_A_rowPtr.Allocate((m + 1) * sizeof(int)) || !d_A_colInd.Allocate(A_nnz * sizeof(int)) ||
+            !d_A_values.Allocate(A_nnz * sizeof(double)) || !d_B_rowPtr.Allocate((k + 1) * sizeof(int)) ||
+            !d_B_colInd.Allocate(B_nnz * sizeof(int)) || !d_B_values.Allocate(B_nnz * sizeof(double)) ||
+            !d_C_rowPtr.Allocate((m + 1) * sizeof(int))) {
+            return false;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_A_rowPtr.Get<int>(), A.outerIndexPtr(), (m + 1) * sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_A_colInd.Get<int>(), A.innerIndexPtr(), A_nnz * sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_A_values.Get<double>(), A.valuePtr(), A_nnz * sizeof(double), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_B_rowPtr.Get<int>(), B.outerIndexPtr(), (k + 1) * sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_B_colInd.Get<int>(), B.innerIndexPtr(), B_nnz * sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_B_values.Get<double>(), B.valuePtr(), B_nnz * sizeof(double), cudaMemcpyHostToDevice, stream));
+        SpGEMMDescriptors descriptors;
+        CUSPARSE_CHECK(cusparseSpGEMM_createDescr(&descriptors.spgemm));
+        CUSPARSE_CHECK(cusparseCreateCsr(&descriptors.A, m, k, A_nnz, d_A_rowPtr.Get<int>(), d_A_colInd.Get<int>(), d_A_values.Get<double>(),
+            CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F));
+        CUSPARSE_CHECK(cusparseCreateCsr(&descriptors.B, k, n, B_nnz, d_B_rowPtr.Get<int>(), d_B_colInd.Get<int>(), d_B_values.Get<double>(),
+            CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F));
+        CUSPARSE_CHECK(cusparseCreateCsr(&descriptors.C, m, n, 0, nullptr, nullptr, nullptr,
+            CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F));
+        const double alpha = 1.0;
+        const double beta = 0.0;
+        const cusparseOperation_t op = CUSPARSE_OPERATION_NON_TRANSPOSE;
+        size_t buffer_size1 = 0;
+        size_t buffer_size2 = 0;
+        CUSPARSE_CHECK(cusparseSpGEMM_workEstimation(handle, op, op, &alpha, descriptors.A, descriptors.B, &beta, descriptors.C,
+            CUDA_R_64F, CUSPARSE_SPGEMM_DEFAULT, descriptors.spgemm, &buffer_size1, nullptr));
+        if (!d_buffer1.Allocate(buffer_size1)) {
+            return false;
+        }
+        CUSPARSE_CHECK(cusparseSpGEMM_workEstimation(handle, op, op, &alpha, descriptors.A, descriptors.B, &beta, descriptors.C,
+            CUDA_R_64F, CUSPARSE_SPGEMM_DEFAULT, descriptors.spgemm, &buffer_size1, d_buffer1.Get<void>()));
+        CUSPARSE_CHECK(cusparseSpGEMM_compute(handle, op, op, &alpha, descriptors.A, descriptors.B, &beta, descriptors.C,
+            CUDA_R_64F, CUSPARSE_SPGEMM_DEFAULT, descriptors.spgemm, &buffer_size2, nullptr));
+        if (!d_buffer2.Allocate(buffer_size2)) {
+            return false;
+        }
+        CUSPARSE_CHECK(cusparseSpGEMM_compute(handle, op, op, &alpha, descriptors.A, descriptors.B, &beta, descriptors.C,
+            CUDA_R_64F, CUSPARSE_SPGEMM_DEFAULT, descriptors.spgemm, &buffer_size2, d_buffer2.Get<void>()));
         int64_t C_num_rows, C_num_cols, C_nnz;
-        cusparseSpMatGetSize(matC, &C_num_rows, &C_num_cols, &C_nnz);
-        cudaMalloc(&d_C_rowPtr, (m + 1) * sizeof(int));
-        cudaMalloc(&d_C_colInd, C_nnz * sizeof(int));
-        cudaMalloc(&d_C_values, C_nnz * sizeof(double));
-
-        cusparseCsrSetPointers(matC, d_C_rowPtr, d_C_colInd, d_C_values);
-        cusparseSpGEMM_copy(handle, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
-            &alpha, matA, matB, &beta, matC, CUDA_R_64F,
-            CUSPARSE_SPGEMM_DEFAULT, spgemmDescr);
-
-        // Copy result to host
-        std::vector<int> h_C_rowPtr(m + 1);
-        std::vector<int> h_C_colInd(C_nnz);
-        std::vector<double> h_C_values(C_nnz);
-
-        cudaMemcpy(h_C_rowPtr.data(), d_C_rowPtr, (m + 1) * sizeof(int), cudaMemcpyDeviceToHost);
-        cudaMemcpy(h_C_colInd.data(), d_C_colInd, C_nnz * sizeof(int), cudaMemcpyDeviceToHost);
-        cudaMemcpy(h_C_values.data(), d_C_values, C_nnz * sizeof(double), cudaMemcpyDeviceToHost);
-
-        // Build result Eigen matrix
+        CUSPARSE_CHECK(cusparseSpMatGetSize(descriptors.C, &C_num_rows, &C_num_cols, &C_nnz));
+        if (C_nnz > INT_MAX || !d_C_colInd.Allocate(C_nnz * sizeof(int)) || !d_C_values.Allocate(C_nnz * sizeof(double))) {
+            return false;
+        }
+        CUSPARSE_CHECK(cusparseCsrSetPointers(descriptors.C, d_C_rowPtr.Get<int>(), d_C_colInd.Get<int>(), d_C_values.Get<double>()));
+        CUSPARSE_CHECK(cusparseSpGEMM_copy(handle, op, op, &alpha, descriptors.A, descriptors.B, &beta, descriptors.C,
+            CUDA_R_64F, CUSPARSE_SPGEMM_DEFAULT, descriptors.spgemm));
         C.resize(m, n);
-        C.makeCompressed();
-        C.reserve(C_nnz);
-        std::copy(h_C_rowPtr.begin(), h_C_rowPtr.end(), C.outerIndexPtr());
-        std::copy(h_C_colInd.begin(), h_C_colInd.end(), C.innerIndexPtr());
-        std::copy(h_C_values.begin(), h_C_values.end(), C.valuePtr());
+        C.resizeNonZeros((Eigen::Index)C_nnz);
+        CUDA_CHECK(cudaMemcpyAsync(C.outerIndexPtr(), d_C_rowPtr.Get<int>(), (m + 1) * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(C.innerIndexPtr(), d_C_colInd.Get<int>(), C_nnz * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(C.valuePtr(), d_C_values.Get<double>(), C_nnz * sizeof(double), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return true;
+    }
 
-        // Cleanup
-        cudaFree(d_A_rowPtr); cudaFree(d_A_colInd); cudaFree(d_A_values);
-        cudaFree(d_B_rowPtr); cudaFree(d_B_colInd); cudaFree(d_B_values);
-        cudaFree(d_C_rowPtr); cudaFree(d_C_colInd); cudaFree(d_C_values);
-        cudaFree(dBuffer1); cudaFree(dBuffer2);
-        cusparseDestroySpMat(matA); cusparseDestroySpMat(matB); cusparseDestroySpMat(matC);
-        //cusparseDestroySpGEMMDescr(spgemmDesc);
-        cusparseSpGEMM_destroyDescr(spgemmDescr);
-        cusparseDestroy(handle);
-
+    /*!
+    * \brief X = L^-1 R for the Cholesky factor L of 'chol', and X = (L L^T)^-1 R if 'solve_transposed' is true
+    */
+    bool try_triangular_solves_gpu(const chol_den_mat_t& chol, const den_mat_t& R_host, den_mat_t& X_host, bool solve_transposed) {
+        GPUContext& context = GPUContext::Get();
+        const den_mat_t L_host = chol.matrixL();
+        const int n = (int)L_host.rows();
+        const int m = (int)R_host.cols();
+        if (!context.Available() || R_host.rows() != n) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(context.Mutex());
+        cudaStream_t stream = context.Stream();
+        const size_t size_L = (size_t)n * n * sizeof(double);
+        const size_t size_X = (size_t)n * m * sizeof(double);
+        DeviceBuffer d_L(stream), d_X(stream);
+        if (!d_L.Allocate(size_L) || !d_X.Allocate(size_X)) {
+            return false;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_L.Get<double>(), L_host.data(), size_L, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_X.Get<double>(), R_host.data(), size_X, cudaMemcpyHostToDevice, stream));
+        const double alpha = 1.0;
+        CUBLAS_CHECK(cublasDtrsm(context.Cublas(), CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+            n, m, &alpha, d_L.Get<double>(), n, d_X.Get<double>(), n));
+        if (solve_transposed) {
+            CUBLAS_CHECK(cublasDtrsm(context.Cublas(), CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                n, m, &alpha, d_L.Get<double>(), n, d_X.Get<double>(), n));
+        }
+        // R_host and X_host can be the same matrix; it is only written after R_host has been copied
+        X_host.resize(n, m);
+        CUDA_CHECK(cudaMemcpyAsync(X_host.data(), d_X.Get<double>(), size_X, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
         return true;
     }
 
     bool try_solve_lower_triangular_gpu(const chol_den_mat_t& chol, const den_mat_t& R_host, den_mat_t& X_host) {
-        den_mat_t L_host = chol.matrixL();
-        int n = L_host.rows();
-        int m = R_host.cols();
-        if (L_host.cols() != n || R_host.rows() != n) {
-            return false;
-        }
-        X_host.resize(n, m);
-        // Allocate device memory
-        double* d_L = nullptr;
-        double* d_X = nullptr;
-
-        cudaMalloc(&d_L, n * n * sizeof(double));
-        cudaMalloc(&d_X, n * m * sizeof(double));
-
-        cudaMemcpy(d_L, L_host.data(), n * n * sizeof(double), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_X, R_host.data(), n * m * sizeof(double), cudaMemcpyHostToDevice);
-
-        // Create cuBLAS handle
-        cublasHandle_t handle;
-        cublasStatus_t stat = cublasCreate(&handle);
-        if (stat != CUBLAS_STATUS_SUCCESS) {
-            cudaFree(d_L); cudaFree(d_X);
-            return false;
-        }
-        const double alpha = 1.0;
-
-        // Solve: L * X = R -> X = L^{-1} * R
-        // L is lower-triangular, column-major
-        // Left-side, lower-triangular, no transpose, non-unit diagonal
-        stat = cublasDtrsm(
-            handle,
-            CUBLAS_SIDE_LEFT,      // Solve L * X = R
-            CUBLAS_FILL_MODE_LOWER,
-            CUBLAS_OP_N,           // No transpose
-            CUBLAS_DIAG_NON_UNIT,  // Assume general diagonal
-            n,                     // number of rows of L and X
-            m,                     // number of columns of X
-            &alpha,                // Scalar alpha
-            d_L, n,                // L, leading dimension n
-            d_X, n                 // R becomes X, leading dimension n
-        );
-
-        if (stat != CUBLAS_STATUS_SUCCESS) {
-            cudaFree(d_L); cudaFree(d_X);
-            cublasDestroy(handle);
-            return false;
-        }
-
-        // Copy result back
-        cudaMemcpy(X_host.data(), d_X, n * m * sizeof(double), cudaMemcpyDeviceToHost);
-
-        // Cleanup
-        cudaFree(d_L);
-        cudaFree(d_X);
-        cublasDestroy(handle);
-
-        //Log::REInfo("[GPU] Triangular solve with CUBLAS.");
-        return true;
+        return try_triangular_solves_gpu(chol, R_host, X_host, false);
     }
 
     bool try_solve_cholesky_gpu(const chol_den_mat_t& chol, const den_mat_t& R_host, den_mat_t& X_host) {
-        den_mat_t L_host = chol.matrixL();  // L from LL^T
-        int n = L_host.rows();
-        int m = R_host.cols();
-
-        if (L_host.cols() != n || R_host.rows() != n) {
-            return false;
-        }
-        X_host.resize(n, m);
-        // Allocate memory
-        double* d_L = nullptr;
-        double* d_Y = nullptr;
-        double* d_X = nullptr;
-
-        cudaMalloc(&d_L, n * n * sizeof(double));
-        cudaMalloc(&d_Y, n * m * sizeof(double));
-        cudaMalloc(&d_X, n * m * sizeof(double));
-
-        cudaMemcpy(d_L, L_host.data(), n * n * sizeof(double), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_Y, R_host.data(), n * m * sizeof(double), cudaMemcpyHostToDevice);  // Start Y = R
-
-        // Create cuBLAS handle
-        cublasHandle_t handle;
-        cublasCreate(&handle);
-
-        const double alpha = 1.0;
-
-        // Step 1: Solve L * Y = R
-        cublasStatus_t stat1 = cublasDtrsm(
-            handle,
-            CUBLAS_SIDE_LEFT,
-            CUBLAS_FILL_MODE_LOWER,
-            CUBLAS_OP_N,
-            CUBLAS_DIAG_NON_UNIT,
-            n, m,
-            &alpha,
-            d_L, n,
-            d_Y, n  // In-place
-        );
-
-        if (stat1 != CUBLAS_STATUS_SUCCESS) {
-            cudaFree(d_L); cudaFree(d_Y); cudaFree(d_X);
-            cublasDestroy(handle);
-            return false;
-        }
-
-        // Step 2: Solve L^T * X = Y
-        cudaMemcpy(d_X, d_Y, n * m * sizeof(double), cudaMemcpyDeviceToDevice);  // Copy Y into X
-
-        cublasStatus_t stat2 = cublasDtrsm(
-            handle,
-            CUBLAS_SIDE_LEFT,
-            CUBLAS_FILL_MODE_LOWER,
-            CUBLAS_OP_T,  // Transpose
-            CUBLAS_DIAG_NON_UNIT,
-            n, m,
-            &alpha,
-            d_L, n,
-            d_X, n  // In-place
-        );
-
-        if (stat2 != CUBLAS_STATUS_SUCCESS) {
-            cudaFree(d_L); cudaFree(d_Y); cudaFree(d_X);
-            cublasDestroy(handle);
-            return false;
-        }
-
-        // Copy result back
-        X_host.resize(n, m);
-        cudaMemcpy(X_host.data(), d_X, n * m * sizeof(double), cudaMemcpyDeviceToHost);
-
-        // Cleanup
-        cudaFree(d_L);
-        cudaFree(d_Y);
-        cudaFree(d_X);
-        cublasDestroy(handle);
-
-        //Log::REInfo("[GPU] Full Cholesky solve (Sigma^-1 * R) with cuBLAS.");
-        return true;
+        return try_triangular_solves_gpu(chol, R_host, X_host, true);
     }
 
 }  // namespace GPBoost

@@ -17,19 +17,10 @@ using LightGBM::Log;
 namespace GPBoost {
 
 	/*!
-	* \brief Determine unique locations and map duplicates in coordinates to first occurance of unique locations
-	* \param coords Coordinates
-	* \param num_data Number of data points
-	* \param[out] uniques Index of unique coordinates / points
-	* \param[out] unique_idx Index that indicates for every data point the corresponding unique point. Used for constructing incidence matrix Z_ if there are duplicates
-	*/
-	void DetermineUniqueDuplicateCoords(const den_mat_t& coords,
-		data_size_t num_data,
-		std::vector<int>& uniques,
-		std::vector<int>& unique_idx);
-
-	/*!
-	* \brief Determine unique locations and map duplicates in coordinates to first occurance of unique locations
+	* \brief Determine unique locations and map duplicates in coordinates to first occurance of unique locations. Two points are
+	*		duplicates if their distance is below EPSILON_NUMBERS. The tolerance is absolute, as in the other checks for duplicates
+	*		(e.g., in the neighbor search of the Vecchia approximation), so that whether two points are duplicates does not
+	*		depend on the other points
 	* \param coords Coordinates
 	* \param num_data Number of data points
 	* \param[out] uniques Index of unique coordinates / points
@@ -538,16 +529,15 @@ namespace GPBoost {
 		den_mat_t& means);
 
 	/*
-	Calculate means based on data points and their cluster assignments.
+	One iteration of Lloyd's algorithm: every data point is assigned to its closest mean, and every mean is replaced by the mean of
+	its data points.
 	* \param data data coordinates
-	* \param  clusters index of the mean each data point is closest to
-	* \param[out] means data cluster means that determine the inducing points
-	* \param[out] indices indices of closest data points to means
+	* \param[out] clusters index of the mean each data point is closest to (the first one if several are equally close)
+	* \param[in,out] means data cluster means that determine the inducing points; a mean without data points is not changed
 	*/
 	void calculate_means(const den_mat_t& data,
 		vec_t& clusters,
-		den_mat_t& means,
-		vec_t& indices);
+		den_mat_t& means);
 
 	/*
 	This implementation of k-means uses [Lloyd's Algorithm](https://en.wikipedia.org/wiki/Lloyd%27s_algorithm)
@@ -602,6 +592,56 @@ namespace GPBoost {
 	void matmul(const den_mat_t& A, const den_mat_t& B, den_mat_t& C, bool GPU_use);
 
 	/*!
+	* \brief Matrix-multiplication A^T * B = C (dense) without forming A^T
+	* \param A_transposed A.transpose() of a matrix A
+	* \param B Second Matrix
+	* \param[out] C = A^T * B
+	* \param GPU_use if false Use CPU
+	*/
+	void matmul(const Eigen::Transpose<den_mat_t>& A_transposed, const den_mat_t& B, den_mat_t& C, bool GPU_use);
+	void matmul(const Eigen::Transpose<const den_mat_t>& A_transposed, const den_mat_t& B, den_mat_t& C, bool GPU_use);
+
+	/*!
+	* \brief A version number that is unique in the process. A matrix that is used in several products on the GPU gets a new one
+	*		whenever it changes, so that a product reuses the copy on the GPU of the matrix with the same version
+	*/
+	int64_t NewMatrixVersion();
+
+	/*! \brief Releases the copy on the GPU of the matrix with version 'version', if there is one */
+	void ReleaseMatrixOnGPU(int64_t version);
+
+	/*!
+	* \brief Returns the GPU memory that GPBoost keeps for later allocations but no longer uses to the driver, so that other
+	*		libraries can use it
+	*/
+	void ReleaseUnusedGPUMemory();
+
+	/*! \brief Whether a model with GPU_use = true uses the GPU: the library has been built with CUDA and a CUDA device can be used */
+	bool CUDAAvailable();
+
+	/*!
+	* \brief Matrix-multiplication A^T * diag(d) * B = C (dense) for matrices with many more rows than columns, see 'CalcAtDB()'
+	* \param A First Matrix
+	* \param d Diagonal of the weight matrix
+	* \param B Second Matrix
+	* \param[out] C = A^T * diag(d) * B
+	* \param GPU_use if false Use CPU
+	* \param A_version Version of A from NewMatrixVersion(), with which its copy on the GPU is kept for later products, or -1 if
+	*		the copy is not kept
+	*/
+	void matmul_AtDB(const den_mat_t& A, const vec_t& d, const den_mat_t& B, den_mat_t& C, bool GPU_use, int64_t A_version = -1);
+
+	/*!
+	* \brief Symmetric matrix-multiplication A^T * diag(d) * A = C (dense) for a matrix with many more rows than columns, see 'CalcAtDA()'
+	* \param A Matrix
+	* \param d Diagonal of the weight matrix, nullptr for the identity
+	* \param[out] C = A^T * diag(d) * A
+	* \param GPU_use if false Use CPU
+	* \param A_version Version of A, see matmul_AtDB()
+	*/
+	void matmul_AtDA(const den_mat_t& A, const vec_t* d, den_mat_t& C, bool GPU_use, int64_t A_version = -1);
+
+	/*!
 	* \brief Matrix-multiplication A * B = C (sparse)
 	* \param A First Matrix
 	* \param B Second Matrix
@@ -627,6 +667,68 @@ namespace GPBoost {
 	* \param GPU_use if false Use CPU
 	*/
 	void solve_linear_sys(const chol_den_mat_t& chol, const den_mat_t& R_host, den_mat_t& X_host, bool GPU_use);
+
+	/*!
+	* \brief Products of the matrices B and D of a Vecchia approximation with the cross-covariance Sigma_nm of a full-scale
+	*		Vecchia approximation on the GPU. The Gram matrix is calculated as Sigma_nm^T (B^T D^-1 B Sigma_nm), which equals
+	*		(B Sigma_nm)^T (D^-1 B Sigma_nm) of 'CalcGramCrossCovVecchia()' on the CPU up to rounding
+	* \param B Matrix B
+	* \param D_inv_diag Diagonal of D^-1
+	* \param Bt_D_inv B^T D^-1
+	* \param cross_cov Sigma_nm
+	* \param cross_cov_version Version of Sigma_nm, see matmul_AtDB()
+	* \param[out] D_inv_B_cross_cov D^-1 B Sigma_nm
+	* \param[out] Bt_D_inv_B_cross_cov B^T D^-1 B Sigma_nm
+	* \param[out] gram Sigma_nm^T B^T D^-1 B Sigma_nm
+	* \return False if the products have not been calculated on the GPU (no CUDA build or device, or not enough memory)
+	*/
+	bool VecchiaCrossCovProductsGPU(const sp_mat_rm_t& B,
+		const vec_t& D_inv_diag,
+		const sp_mat_rm_t& Bt_D_inv,
+		const den_mat_t& cross_cov,
+		int64_t cross_cov_version,
+		den_mat_t& D_inv_B_cross_cov,
+		den_mat_t& Bt_D_inv_B_cross_cov,
+		den_mat_t& gram);
+
+	/*!
+	* \brief Variances of the predictive process of a FITC approximation, i.e., the diagonal of Sigma_nm Sigma_m^-1 Sigma_mn, on the GPU
+	* \param chol Cholesky factorization of Sigma_m
+	* \param cross_cov Sigma_nm
+	* \param cross_cov_version Version of Sigma_nm, see matmul_AtDB()
+	* \param[out] variance Diagonal of Sigma_nm Sigma_m^-1 Sigma_mn
+	* \return False if the variances have not been calculated on the GPU (no CUDA build or device, or not enough memory)
+	*/
+	bool PredictiveProcessVarianceGPU(const chol_den_mat_t& chol,
+		const den_mat_t& cross_cov,
+		int64_t cross_cov_version,
+		vec_t& variance);
+
+	/*!
+	* \brief Terms of the derivative of a FITC approximation with respect to a covariance parameter on the GPU. With A = Sigma_nm Sigma_m^-1,
+	*		the derivative G of Sigma_m, and the derivative C of Sigma_nm, these are 2 a_i^T c_i - a_i^T G a_i for every row i of A and
+	*		C, and Sigma_mn diag(d) C. A is calculated in the first call with a version 'cross_cov_sigma_ip_inv_version' and kept on
+	*		the GPU for the further calls with this version, until it is released with ReleaseMatrixOnGPU()
+	* \param chol Cholesky factorization of Sigma_m
+	* \param cross_cov Sigma_nm
+	* \param cross_cov_version Version of Sigma_nm, see matmul_AtDB()
+	* \param cross_cov_sigma_ip_inv_version Version of A from NewMatrixVersion()
+	* \param sigma_ip_grad G
+	* \param cross_cov_grad C
+	* \param d Diagonal of the weight matrix
+	* \param[out] diag_terms 2 a_i^T c_i - a_i^T G a_i
+	* \param[out] cross_cov_d_cross_cov_grad Sigma_mn diag(d) C
+	* \return False if the terms have not been calculated on the GPU (no CUDA build or device, or not enough memory)
+	*/
+	bool FITCGradTermsGPU(const chol_den_mat_t& chol,
+		const den_mat_t& cross_cov,
+		int64_t cross_cov_version,
+		int64_t cross_cov_sigma_ip_inv_version,
+		const den_mat_t& sigma_ip_grad,
+		const den_mat_t& cross_cov_grad,
+		const vec_t& d,
+		vec_t& diag_terms,
+		den_mat_t& cross_cov_d_cross_cov_grad);
 
 }  // namespace GPBoost
 

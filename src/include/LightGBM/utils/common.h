@@ -16,6 +16,7 @@
 #include <limits>
 #include <string>
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -899,22 +900,34 @@ static T SafeLog(T x) {
   }
 }
 
-inline bool CheckAllowedJSON(const std::string& s) {
-  unsigned char char_code;
+/*!
+* \brief Escape a string such that it can be written between the quotes of a JSON string
+*/
+inline std::string EscapeJSONString(const std::string& s) {
+  static const char hex_digits[] = "0123456789abcdef";
+  std::string ret;
+  ret.reserve(s.size());
   for (auto c : s) {
-    char_code = static_cast<unsigned char>(c);
-    if (char_code == 34      // "
-        || char_code == 44   // ,
-        || char_code == 58   // :
-        || char_code == 91   // [
-        || char_code == 93   // ]
-        || char_code == 123  // {
-        || char_code == 125  // }
-        ) {
-      return false;
+    const unsigned char char_code = static_cast<unsigned char>(c);
+    switch (c) {
+      case '"': ret += "\\\""; break;
+      case '\\': ret += "\\\\"; break;
+      case '\b': ret += "\\b"; break;
+      case '\f': ret += "\\f"; break;
+      case '\n': ret += "\\n"; break;
+      case '\r': ret += "\\r"; break;
+      case '\t': ret += "\\t"; break;
+      default:
+        if (char_code < 0x20) {
+          ret += "\\u00";
+          ret += hex_digits[char_code >> 4];
+          ret += hex_digits[char_code & 0xF];
+        } else {
+          ret += c;
+        }
     }
   }
-  return true;
+  return ret;
 }
 
 inline int RoundInt(double x) {
@@ -1140,12 +1153,23 @@ struct __StringToTHelper<T, true> {
     // Fast (common) path: For numeric inputs in RFC 7159 format:
     const bool fast_parse_succeeded = fast_double_parser::parse_number(str.c_str(), &tmp);
 
-    // Rare path: Not in RFC 7159 format. Possible "inf", "nan", etc. Fallback to standard library:
+    // Rare path: not in RFC 7159 format, e.g., the non-finite values "inf", "-inf", and "nan", which
+    // std::stringstream cannot parse
     if (!fast_parse_succeeded) {
-      std::stringstream ss;
-      Common::C_stringstream(ss);
-      ss << str;
-      ss >> tmp;
+      std::string str_lower(str);
+      std::transform(str_lower.begin(), str_lower.end(), str_lower.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (str_lower == "inf") {
+        tmp = std::numeric_limits<double>::infinity();
+      } else if (str_lower == "-inf") {
+        tmp = -std::numeric_limits<double>::infinity();
+      } else if (str_lower == "nan") {
+        tmp = std::numeric_limits<double>::quiet_NaN();
+      } else if (str_lower == "-nan") {
+        tmp = -std::numeric_limits<double>::quiet_NaN();
+      } else {
+        Log::Fatal("Failed to parse double: %s", str.c_str());
+      }
     }
 
     return static_cast<T>(tmp);

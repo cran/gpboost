@@ -81,77 +81,43 @@ namespace GPBoost {
 #ifdef USE_CUDA_GP
 
 	/*!
-	* \brief Finds the nearest_neighbors among the previous observations using bruteforce comparisons
-	* \param coords Coordinates of observations
-	* \param num_data Number of observations
-	* \param num_neighbors Maximal number of neighbors
-	* \param pars Covariance parameters
-	* \param start_at First query point
-	* \param brute_force_threshold
-	* \param end_at Last query point
-	* \param dim_coords Dimension of coordinates
-	* \param corr_diag Diagonal of covariance matrix
-	* \param chol_ip_cross_cov inverse of Cholesky factor of inducing point matrix times cross covariance: Sigma_ip^-1/2 Sigma_cross_cov
-	* \param shape Shape parameter
-	* \param range Range parameter
-	* \param EPSILON_NUMBERS very small number
-	* \param dist_funct diastance function
-	* \param neighbors Vecchia neighbors
-	* \param start_at Used for space-time-Gneiting
+	* \brief Brute-force search on the GPU for the neighbors of the points i = first_i, ..., num_data - 1 among the points
+	*		j < min(i, num_candidates): the nearest neighbors ('score_type' 0) or the neighbors with the largest correlations, or
+	*		residual correlations if 'chol_ip_cross_cov' has rows, of a Matern covariance function ('score_type' 1), of the
+	*		'space_time_gneiting' covariance function ('score_type' 2), of the Gaussian covariance function ('score_type' 3), or of
+	*		the powered exponential covariance function ('score_type' 4). The scores and the order of ties are those of the searches
+	*		on the CPU, see 'FindCorrelationNeighborsBruteForce', 'CorrelationDistance', and 'InsertNeighbor'. On devices with
+	*		slow double precision, the correlations are first calculated in single precision with bounds of their errors, and only
+	*		the candidates that the bounds do not exclude are rescored in double precision
+	* \param coords Coordinates, scaled for the anisotropic Matern covariance functions
+	* \param num_data Number of points
+	* \param first_i First point whose neighbors are searched
+	* \param num_candidates The candidates of point i are the points j < min(i, num_candidates)
+	* \param num_neighbors Number of neighbors
+	* \param score_type 0: squared Euclidean distance, 1: Matern correlation, 2: 'space_time_gneiting' correlation, 3: Gaussian
+	*		correlation, 4: powered exponential correlation
+	* \param cov_pars The variance and the range for 'score_type' 1 and 3, all covariance parameters with alpha, nu, and beta for
+	*		'score_type' 2 (see 'GneitingParsWithAlphaNuBeta'), and the variance, the range, and the exponent of the distance for
+	*		'score_type' 4
+	* \param half_integer_order Smoothness parameter minus 0.5 (0, 1, or 2) for 'score_type' 1 and 2
+	* \param corr_diag Variances, minus the squared norms of the columns of 'chol_ip_cross_cov' for residual correlations
+	* \param chol_ip_cross_cov Sigma_ip^-1/2 Sigma_cross_cov for residual correlations, otherwise a matrix without rows
+	* \param start_at Index of the first point in 'neighbors'
+	* \param[out] neighbors Neighbors of the points first_i, ..., num_data - 1, sorted by increasing score and index
+	* \return False if the GPU is not available or there are too many neighbors
 	*/
-	bool find_nearest_neighbors_bruteforce_GPU(
-		const den_mat_t& coords,
+	bool find_nearest_neighbors_bruteforce_GPU(const den_mat_t& coords,
 		int num_data,
+		int first_i,
+		int num_candidates,
 		int num_neighbors,
-		const vec_t& pars,
-		int start_at,
-		int brute_force_threshold,
-		int end_at,
-		int dim_coords,
+		int score_type,
+		const vec_t& cov_pars,
+		int half_integer_order,
 		const vec_t& corr_diag,
 		const den_mat_t& chol_ip_cross_cov,
-		const int shape,
-		const double range,
-		double EPSILON_NUMBERS,
-		int dist_funct,
-		std::vector<std::vector<int>>& neighbors,
-		int start_dim
-	);
-
-	/*!
-	* \brief Finds the nearest_neighbors among the previous observations using the fast mean-distance-ordered nn search by Ra and Kim (1993)
-	* \param coords Coordinates of observations
-	* \param num_data Number of observations
-	* \param num_neighbors Maximal number of neighbors
-	* \param num_close_neighbors
-	* \param start_at First query point
-	* \param end_search_at Last query point
-	* \param dim_coords Dimension of coordinates
-	* \param sort_sum Diagonal of covariance matrix
-	* \param sort_inv_sum
-	* \param coords_sum
-	* \param neighbors Vecchia neighbors
-	* \param dist_obs_neighbors Distances of Vecchia neighbors and coresponding points
-	* \param save_distances
-	* \param has_duplicates
-	* \param check_has_duplicates 	*/
-	bool find_nearest_neighbors_Vecchia_fast_GPU(
-		const den_mat_t& coords,
-		int num_data,
-		int num_neighbors,
-		int num_close_neighbors,
 		int start_at,
-		int end_search_at,
-		int dim_coords,
-		const std::vector<int>& sort_sum,
-		const std::vector<int>& sort_inv_sum,
-		const std::vector<double>& coords_sum,
-		std::vector<std::vector<int>>& neighbors,
-		std::vector<den_mat_t>& dist_obs_neighbors,
-		bool save_distances,
-		bool& has_duplicates,
-		bool check_has_duplicates
-	);
+		std::vector<std::vector<int>>& neighbors);
 
 #endif  // USE_CUDA_GP
 
@@ -178,66 +144,13 @@ namespace GPBoost {
 		bool distances_saved);
 
 	/*!
-	* \brief Construct Cover Tree
-	* \param coords_mat Coordinates
-	* \param chol_ip_cross_cov inverse of Cholesky factor of inducing point matrix times cross covariance: Sigma_ip^-1/2 Sigma_cross_cov
-	* \param corr_diag The diagonal of Sigma - Sigma_nm Sigma_m^(-1) Sigma_mn
-	* \param start Start index
-	* \param re_comps_vecchia_cluster_i Container that collects the individual component models
-	* \param[out] cover_tree
-	* \param[out] level depth of tree
-	* \param distances_saved
-	* \param dist_function distance function
-	*/
-	void CoverTree_kNN(const den_mat_t& coords_mat,
-		const ColumnBlocksView& chol_ip_cross_cov,
-		const vec_t& corr_diag,
-		const int start,
-		std::vector<std::shared_ptr<RECompGP<den_mat_t>>>& re_comps_vecchia_cluster_i,
-		std::map<int, std::vector<int>>& cover_tree,
-		int& level,
-		bool distances_saved,
-		string_t dist_function);
-
-	/*!
-	* \brief Find kNN
-	* \param i Index
-	* \param k number of neighbors
-	* \param levels depth of tree
-	* \param distances_saved
-	* \param coord Coordinates
-	* \param chol_ip_cross_cov inverse of Cholesky factor of inducing point matrix times cross covariance: Sigma_ip^-1/2 Sigma_cross_cov
-	* \param corr_diag The diagonal of Sigma - Sigma_nm Sigma_m^(-1) Sigma_mn
-	* \param re_comps_vecchia_cluster_i Container that collects the individual component models
-	* \param[out] neighbors_i
-	* \param[out] dist_of_neighbors_i
-	* \param cover_tree
-	* \param dist_function distance function
-	* \param first_candidate First index of the points in the tree
-	* \param end_candidates One past the last index of the points in the tree. The neighbors are searched among the points
-	*		of the tree with indices smaller than 'i', also if the search in the tree is replaced by a brute-force search
-	*/
-	void find_kNN_CoverTree(const int i,
-		const int k,
-		const int levels,
-		const bool distances_saved,
-		const den_mat_t& coords,
-		const ColumnBlocksView& chol_ip_cross_cov,
-		const vec_t& corr_diag,
-		std::vector<std::shared_ptr<RECompGP<den_mat_t>>>& re_comps_vecchia_cluster_i,
-		std::vector<int>& neighbors_i,
-		std::vector<double>& dist_of_neighbors_i,
-		const std::map<int, std::vector<int>>& cover_tree,
-		string_t dist_function,
-		int first_candidate,
-		int end_candidates);
-
-	/*!
 	* \brief Finds the nearest_neighbors among the previous observations
 	* \param coords Coordinates of observations
 	* \param num_data Number of observations
 	* \param num_neighbors Maximal number of neighbors
 	* \param chol_ip_cross_cov inverse of Cholesky factor of inducing point matrix times cross covariance: Sigma_ip^-1/2 Sigma_cross_cov
+	* \param chol_fact_sigma_ip Cholesky factor of the inducing point matrix with which 'chol_ip_cross_cov' is calculated, for the
+	*		k-d tree search of the neighbors with the largest residual correlations, or nullptr
 	* \param vecchia_neighbor_selection The way how neighbors are selected
 	* \param re_comps_vecchia_cluster_i Container that collects the individual component models
 	* \param[out] neighbors Vector with indices of neighbors for every observations (length = num_data - start_at)
@@ -247,7 +160,6 @@ namespace GPBoost {
 	* \param end_search_at Index of last point which can be a neighbor (useful for prediction when the neighbors are only to be found among the observed data, otherwise = num_data - 1 (if end_search_at < 0, we set end_search_at = num_data - 1)
 	* \param[out] check_has_duplicates If true, it is checked whether there are duplicates in coords among the neighbors (result written on output)
 	* \param save_distances If true, distances are saved in dist_obs_neighbors and dist_between_neighbors
-	* \param prediction If true find neighbors for prediction locations
 	* \param cond_on_all If true condition on all points
 	* \param number of observations
 	* \param GPU_use If true, try to leverage GPU
@@ -256,6 +168,7 @@ namespace GPBoost {
 		int num_data,
 		int num_neighbors,
 		const ColumnBlocksView& chol_ip_cross_cov,
+		const chol_den_mat_t* chol_fact_sigma_ip,
 		const string_t& vecchia_neighbor_selection,
 		std::vector<std::shared_ptr<RECompGP<den_mat_t>>>& re_comps_vecchia_cluster_i,
 		std::vector<std::vector<int>>& neighbors,
@@ -265,25 +178,14 @@ namespace GPBoost {
 		int end_search_at,
 		bool& check_has_duplicates,
 		bool save_distances,
-		bool prediction,
 		bool cond_on_all,
 		const int& num_data_obs,
 		bool GPU_use);
 
 	/*!
-	* \brief Finds the nearest_neighbors among the previous observations
-	* \param dist Distance between all observations
-	* \param num_data Number of observations
-	* \param num_neighbors Maximal number of neighbors
-	* \param[out] nearest_neighbor Vector with indices of nearest neighbors for every observations
-	*/
-	void find_nearest_neighbors_Vecchia(den_mat_t& dist,
-		int num_data,
-		int num_neighbors,
-		std::vector<std::vector<int>>& neighbors);
-
-	/*!
-	* \brief Finds the nearest_neighbors among the previous observations using the fast mean-distance-ordered nn search by Ra and Kim (1993)
+	* \brief Finds the nearest neighbors among the previous observations, on the CPU with a k-d tree for up to 20 coordinates and otherwise
+	*		with the mean-distance-ordered search of Ra and Kim (1993). Among points with equal distances, the ones with smaller indices
+	*		are chosen, so that both searches find the same neighbors
 	* \param coords Coordinates of observations
 	* \param num_data Number of observations
 	* \param num_neighbors Maximal number of neighbors
@@ -313,21 +215,30 @@ namespace GPBoost {
 		bool GPU_use);
 
 	/*!
-	* \brief Nearest neighbors of point i among the points before it (and not after 'end_search_at'), see 'find_nearest_neighbors_Vecchia_fast'
-	* \param bound_factor The candidates are visited in the order of 'coords_sum' until the squared difference to 'coords_sum[i]' times
-	*		'bound_factor' exceeds the largest squared distance among the neighbors, see 'ProjectCoordinatesNeighborSearch'
+	* \brief Nearest neighbors of point i among the points before it (and not after 'end_search_at') with the algorithm of Ra and Kim (1993),
+	*		see 'find_nearest_neighbors_Vecchia_fast'. Ties are broken by the index as in the k-d tree, see 'InsertNeighbor'
+	* \param bound_factor The candidates are visited in the order of 'coords_sum' until the squared difference to 'coords_sum[i]'
+	*		exceeds 'bound_factor' times the largest squared distance among the neighbors, see 'ProjectCoordinatesNeighborSearch'.
+	*		The absolute difference is first reduced by 'projection_error' and the squared distance enlarged by its rounding
+	*		error, such that rounding does not drop a candidate that is as near as the farthest neighbor, e.g., on a grid
+	* \param projection_error Bound of the rounding errors of the differences of 'coords_sum'
+	* \param coords Coordinates ('num_data' x 'dim_coords', row-major)
+	* \param[out] neighbors_i Indices of the neighbors (length 'num_nearest_neighbors'), sorted by increasing squared distance and index
+	* \param[out] nn_square_dist Squared distances of the neighbors (length 'num_nearest_neighbors')
 	*/
 	void find_nearest_neighbors_fast_internal(const int i,
 		const int num_data,
 		const int num_nearest_neighbors,
 		const int end_search_at,
 		const double bound_factor,
-		const den_mat_t& coords,
+		const double projection_error,
+		const double* coords,
+		const int dim_coords,
 		const std::vector<int>& sort_sum,
 		const std::vector<int>& sort_inv_sum,
 		const std::vector<double>& coords_sum,
-		std::vector<int>& neighbors_i,
-		std::vector<double>& nn_square_dist);
+		int* neighbors_i,
+		double* nn_square_dist);
 
 	/*!
 	* \brief Calculate the outer products of the random coefficient covariates of every location and its neighbors
@@ -338,6 +249,21 @@ namespace GPBoost {
 	void CalcZOuterZObsNeighbors(const std::vector<std::shared_ptr<RECompGP<den_mat_t>>>& re_comps_vecchia_cluster_i,
 		const std::vector<std::vector<int>>& nearest_neighbors_cluster_i,
 		std::vector<std::vector<den_mat_t>>& z_outer_z_obs_neighbors_cluster_i);
+
+	/*!
+	* \brief Order the data points of a cluster as specified by 'vecchia_ordering': randomly ("random"), by time, i.e., the first
+	*		coordinate ("time"), or randomly and then by time ("time_random_space"). This is done before any component of the
+	*		cluster is created since all components (e.g., the Vecchia and the inducing point components of the VIF approximation)
+	*		have to use the same order
+	* \param vecchia_ordering Ordering used in the Vecchia approximation
+	* \param gp_coords_data Coordinates (features) for Gaussian process (column-major, all data points)
+	* \param rng Random number generator
+	* \param[in,out] data_indices Indices of the data points of the cluster
+	*/
+	void OrderDataVecchia(const string_t& vecchia_ordering,
+		const double* gp_coords_data,
+		RNG_t& rng,
+		std::vector<int>& data_indices);
 
 	/*!
 	* \brief Initialize individual component models and collect them in a containter when the Vecchia approximation is used
@@ -356,7 +282,8 @@ namespace GPBoost {
 	* \param[out] z_outer_z_obs_neighbors_cluster_i Outer product of covariate vector at observations and neighbors with itself for random coefficients. First index = data point i, second index = GP number j
 	* \param[out] only_one_GP_calculations_on_RE_scale
 	* \param[out] has_duplicates_coords If true, there are duplicates in coords among the neighbors (currently only used for the Vecchia approximation for non-Gaussian likelihoods)
-	* \param vecchia_ordering Ordering used in the Vecchia approximation. "none" = no ordering, "random" = random ordering
+	* \param vecchia_ordering Ordering used in the Vecchia approximation. The data must already be ordered (see 'OrderDataVecchia'). This
+	*		argument is only used to check that a time ordering comes with a space-time covariance function
 	* \param num_neighbors The number of neighbors used in the Vecchia approximation
 	* \param vecchia_neighbor_selection The way how neighbors are selected
 	* \param check_has_duplicates If true, it is checked whether there are duplicate locations
@@ -372,8 +299,7 @@ namespace GPBoost {
 	* \param cov_fct_taper_shape Shape parameter of the Wendland covariance function and Wendland correlation taper function. We follow the notation of Bevilacqua et al. (2019, AOS)
 	* \param apply_tapering If true, tapering is applied to the covariance function (element-wise multiplication with a compactly supported Wendland correlation function)
 	* \param save_distances_isotropic_cov_fct If true, distances among points and neighbors are saved for Vecchia approximations for isotropic covariance functions
-	* \param gp_approx Gaussian process approximation
-	* \param[out] nearest_neighbors_determined True, if nearest neighbors are determined in this function 
+	* \param[out] nearest_neighbors_determined True, if nearest neighbors are determined in this function
 	* \param GPU_use If true, try to leverage GPU
 	* \param grouped_RE_and_vecchia_GP  If true, grouped REs are used together with a Vecchia-approximated GP
 	*/
@@ -408,7 +334,6 @@ namespace GPBoost {
 		double cov_fct_taper_shape,
 		bool apply_tapering,
 		bool save_distances_isotropic_cov_fct,
-		string_t& gp_approx,
 		bool& nearest_neighbors_determined,
 		bool GPU_use,
 		bool grouped_RE_and_vecchia_GP);
@@ -426,6 +351,7 @@ namespace GPBoost {
 	* \param gauss_likelihood If true, the response variables have a Gaussian likelihood, otherwise not
 	* \param gp_approx Gaussian process approximation
 	* \param chol_ip_cross_cov inverse of Cholesky factor of inducing point matrix times cross covariance : Sigma_ip ^ -1 / 2 Sigma_cross_cov
+	* \param chol_fact_sigma_ip Cholesky factor of the inducing point matrix with which 'chol_ip_cross_cov' is calculated, or nullptr
 	* \param[out] dist_obs_neighbors Distances needed for the Vecchia approximation : distances between locations and their neighbors(length = num_data - start_at)
 	* \param[out] dist_between_neighbors Distances needed for the Vecchia approximation : distances between all neighbors(length = num_data - start_at)
 	* \param[out] z_outer_z_obs_neighbors_cluster_i Outer product of covariate vector at observations and neighbors with itself for random coefficients (only changed if there are random coefficient GPs)
@@ -443,6 +369,7 @@ namespace GPBoost {
 		bool gauss_likelihood,
 		string_t& gp_approx,
 		const den_mat_t& chol_ip_cross_cov,
+		const chol_den_mat_t* chol_fact_sigma_ip,
 		std::vector<den_mat_t>& dist_obs_neighbors_cluster_i,
 		std::vector<den_mat_t>& dist_between_neighbors_cluster_i,
 		std::vector<std::vector<den_mat_t>>& z_outer_z_obs_neighbors_cluster_i,

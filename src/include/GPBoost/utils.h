@@ -13,6 +13,7 @@
 #include <cmath>
 #include <limits>
 #include <GPBoost/type_defs.h>
+#include <GPBoost/parallel_sum.h>
 #include <algorithm>    // std::max, std::sort
 #include <numeric>      // std::iota
 #include <unordered_set>
@@ -171,6 +172,23 @@ namespace GPBoost {
 	}
 
 	/*!
+	* \brief Sets the number of threads that OMP uses for the boosting part of the library. As in LightGBM, it is not
+	*		restored afterwards
+	* \param num_threads The parameter 'num_threads' of the boosting. If it is not positive,
+	*		'DefaultNumParallelThreads()' is used, i.e., the number of threads of a 'GPModel' for which no number of
+	*		threads is specified, so that both parts of the GPBoost algorithm use the same number of threads by
+	*		default: alternating numbers of threads are very slow with some OpenMP runtimes (e.g., libgomp)
+	*/
+	inline void SetNumParallelThreadsBoosting(int num_threads) {
+		if (num_threads > 0) {
+			SetNumParallelThreads(num_threads);
+		}
+		else {
+			SetNumParallelThreads(DefaultNumParallelThreads());
+		}
+	}
+
+	/*!
 	* \brief Sets the number of threads used by OMP and Eigen and restores the previously used numbers of threads when
 	*		the object goes out of scope again.
 	*		Both 'omp_set_num_threads()' and 'Eigen::setNbThreads()' change the number of threads of the entire process
@@ -248,6 +266,58 @@ namespace GPBoost {
 
 	/*! \brief Small number by which the diagonal of inducing points matrix in the FITC & full scales approximations is multiplied with (increased) to make inversions numerically stable */
 	const double JITTER_MULT_IP_FITC_FSA = 1. + 1e-6;
+
+	/*! \brief Factor of the jitter of 'JitterMultInducingPoints()' that grows with the dimension and the largest diagonal entry of the inducing point matrix */
+	const double JITTER_IP_ADAPTIVE_FACTOR = 1e2 * std::numeric_limits<double>::epsilon();
+
+	/*!
+	* \brief Factor by which the diagonal of the inducing point covariance matrix Sigma_m is multiplied before its Cholesky
+	*		factorization. The jitter only stabilizes the solves with Sigma_m, the marginal variances are those without jitter.
+	*		For a Gaussian likelihood, the covariances are relative to the nugget effect variance, and the rounding error of the
+	*		low-rank part Sigma_nm Sigma_m^-1 Sigma_mn and of the residual process is of the order of machine epsilon times m times
+	*		the largest diagonal entry of Sigma_m divided by the jitter. For a very large marginal variance relative to the nugget
+	*		effect variance and long ranges, this error can be larger than the nugget effect variance, the likelihood is then
+	*		meaningless, and the optimization can end at degenerate estimates. The jitter is increased so that this bound stays
+	*		below 1e-2 times the nugget effect variance. For usual parameters, the jitter is not changed. The larger jitter makes
+	*		the approximation less accurate for very large ratios of the marginal and the nugget effect variance
+	* \param sigma_ip Inducing point covariance matrix (without jitter)
+	* \param gauss_likelihood True for a Gaussian likelihood (the jitter is constant otherwise)
+	* \return Factor for the diagonal
+	*/
+	inline double JitterMultInducingPoints(const den_mat_t& sigma_ip,
+		bool gauss_likelihood) {
+		if (!gauss_likelihood || sigma_ip.rows() == 0) {
+			return JITTER_MULT_IP_FITC_FSA;
+		}
+		const double jitter = JITTER_IP_ADAPTIVE_FACTOR * (double)sigma_ip.rows() * sigma_ip.diagonal().maxCoeff();
+		return std::max(JITTER_MULT_IP_FITC_FSA, 1. + jitter);
+	}//end JitterMultInducingPoints
+
+	/*!
+	* \brief Derivative of the inducing point covariance matrix with the jitter of 'JitterMultInducingPoints()': the jittered matrix
+	*		has the diagonal (1 + delta) diag(Sigma_m), and delta = JITTER_IP_ADAPTIVE_FACTOR * m * max(diag(Sigma_m)) depends on
+	*		the parameters if it is larger than the constant jitter. The derivative has to include the jitter also if it is constant:
+	*		for an ill-conditioned Sigma_m, the derivatives of quantities such as Sigma_nm Sigma_m^-1 Sigma_mn otherwise differ
+	*		substantially from those of the factorized matrix
+	* \param sigma_ip Inducing point covariance matrix (without jitter)
+	* \param gauss_likelihood True for a Gaussian likelihood (the jitter is constant otherwise)
+	* \param[in,out] sigma_ip_grad On input the derivative of 'sigma_ip' (without jitter), on output the derivative of the jittered matrix
+	*/
+	inline void JitterInducingPointsGrad(const den_mat_t& sigma_ip,
+		bool gauss_likelihood,
+		den_mat_t& sigma_ip_grad) {
+		if (sigma_ip.rows() == 0) {
+			return;
+		}
+		const double jitter_mult = JitterMultInducingPoints(sigma_ip, gauss_likelihood);
+		vec_t diag_grad = jitter_mult * sigma_ip_grad.diagonal();
+		if (jitter_mult > JITTER_MULT_IP_FITC_FSA) {
+			Eigen::Index i_max;
+			sigma_ip.diagonal().maxCoeff(&i_max);
+			diag_grad += (JITTER_IP_ADAPTIVE_FACTOR * (double)sigma_ip.rows() * sigma_ip_grad(i_max, i_max)) * sigma_ip.diagonal();
+		}
+		sigma_ip_grad.diagonal() = diag_grad;
+	}//end JitterInducingPointsGrad
 
 	/*! \brief Termination criterion for low-rank pivoted Cholesky decomposition */
 	const double PIV_CHOL_STOP_TOL = 1e-6;
@@ -431,10 +501,9 @@ namespace GPBoost {
 		std::iota(idx.begin(), idx.end(), 0);
 		std::sort(idx.begin(), idx.end(), [&values](int a, int b) { return values[a] < values[b]; });
 		double sum_w = 0.;
-#pragma omp parallel for schedule(static) reduction(+:sum_w)
-		for (int i = 0; i < num_el; ++i) {
+		ParallelSum(num_el, [&](int i, double& sum_w) {
 			sum_w += weights[i];
-		}
+		}, sum_w);
 		double target = quantile * sum_w, cum_w = 0.;
 		double quant = values[idx[num_el - 1]];// fallback in case of numerical inaccuracies
 		for (int i = 0; i < num_el; ++i) {
@@ -457,10 +526,9 @@ namespace GPBoost {
 		CHECK(vec.size() > 0);
 		int num_el = (int)vec.size();
 		double mean = 0.;
-#pragma omp parallel for schedule(static) reduction(+:mean)
-		for (int i = 0; i < num_el; ++i) {
+		ParallelSum(num_el, [&](int i, double& mean) {
 			mean += vec[i];
-		}
+		}, mean);
 		mean /= num_el;
 		return(mean);
 	};

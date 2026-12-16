@@ -22,11 +22,6 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
   # a few 1e-6 occur under valgrind in particular, which does not reproduce floating point arithmetic
   # bit-wise (it rounds the 80 bit intermediate results of x87 to 64 bit and its libm differs)
   relax_tolerance_strict <- function(tol) if (USE_STRICT_TOLERANCES) tol else 100 * tol
-  # Covariance functions with a general (non-fixed) smoothness need 'std::cyl_bessel_k', which is a C++17
-  # feature that is not provided by every standard library (in particular not by libc++, which is used by
-  # clang on macOS and in the clang sanitizer containers of R-hub / CRAN)
-  SKIP_BESSEL_COV_TESTS <- !gpboost:::has_std_cyl_bessel_k() &&
-    Sys.getenv("GPBOOST_RUN_BESSEL_COV_TESTS") != "true"
 
   DEFAULT_OPTIM_PARAMS <- list(optimizer_cov = "gradient_descent", optimizer_coef = "gradient_descent",
                                use_nesterov_acc = TRUE, lr_cov=0.1, lr_coef = 0.1, maxit = 1000,
@@ -346,20 +341,19 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     # Matern with shape estimated
     params_ARD_est_shape <- OPTIM_PARAMS_BFGS
     params_ARD_est_shape$init_cov_pars <- c(init_cov_pars,1.5)
-    if (!SKIP_BESSEL_COV_TESTS) {
-      capture.output( gp_model <- fitGPModel(gp_coords = coords_ARD, likelihood = likelihood, cov_function = "matern_ard_estimate_shape",
-                                             y = y, X = X, params = params_ARD_est_shape),
-                      file='NUL')
-      cov_pars_est_shape <- c(0.57108958797,  0.08471275821,  0.03304572501,  0.16194229745, 115.08702014148)
-      coef_est_shape <- c(-0.2905450775, 0.2387123371, 0.1944576895, 0.3275844333)
-      nrounds_est_shape <- 28
-      nll_opt_est_shape <- 68.13569857
-      capture.output( expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))[1:4]-cov_pars_est_shape[1:4])),TOLERANCE_STRICT), file='NUL')
-      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))[5]-cov_pars_est_shape[5])),TOLERANCE_MEDIUM)
-      capture.output( expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_est_shape )),TOLERANCE_MEDIUM), file='NUL')
-      expect_equal(gp_model$get_num_optim_iter(), nrounds_est_shape )
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_est_shape), TOLERANCE_STRICT)
-    }
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_ARD, likelihood = likelihood, cov_function = "matern_ard_estimate_shape",
+                                           y = y, X = X, params = params_ARD_est_shape),
+                    file='NUL')
+    # the smoothness is at its upper bound 100
+    cov_pars_est_shape <- c(0.5713981652, 0.08364271602, 0.03400571719, 0.1614687422, 100)
+    coef_est_shape <- c(-0.2984813577, 0.2388894805, 0.1978472432, 0.3276385282)
+    nrounds_est_shape <- 27
+    nll_opt_est_shape <- 68.13525654
+    capture.output( expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))[1:4]-cov_pars_est_shape[1:4])),relax_tolerance_strict(TOLERANCE_STRICT)), file='NUL')
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))[5]-cov_pars_est_shape[5])),TOLERANCE_MEDIUM)
+    capture.output( expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_est_shape )),TOLERANCE_MEDIUM), file='NUL')
+    expect_equal(gp_model$get_num_optim_iter(), nrounds_est_shape )
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_est_shape), TOLERANCE_STRICT)
 
     ##############
     ## With Vecchia approximation
@@ -416,7 +410,9 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
       if(inv_method == "iterative"){
         tolerance_loc <- TOLERANCE_ITERATIVE
       } else{
-        tolerance_loc <- TOLERANCE_STRICT
+        # 1.02e-6 has been measured for the covariance parameters with the CRAN package compiled with
+        #   gcc on Linux
+        tolerance_loc <- relax_tolerance_strict(TOLERANCE_STRICT)
       }
       nsim_var_pred <- 10000
       # Evaluate negative log-likelihood
@@ -491,7 +487,7 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                                         gp_approx = "fitc", num_ind_points = num_ind_points, ind_points_selection = "kmeans++"),
                     file='NUL')
     nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll,y=y)
-    expect_lt(abs(nll-69.8362518046058),TOLERANCE_STRICT)
+    expect_lt(abs(nll-69.8362511449425),TOLERANCE_STRICT)
     # Fit model
     capture.output( gp_model <- fitGPModel(gp_coords = coords_ARD, likelihood = likelihood, cov_function = "matern_ard", cov_fct_shape = 0.5,
                                            gp_approx = "fitc", num_ind_points = num_ind_points, ind_points_selection = "kmeans++",
@@ -793,6 +789,361 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     }# end loop inv_method in c("cholesky", "iterative")
   }) #end t-likelihood
 
+  test_that("t likelihood: initial degrees of freedom from the iid model ", {
+
+    # The initial auxiliary parameters come from an iid model, which attributes the variability of the GP to the
+    #   likelihood. On this smooth field with t3 errors, its degrees of freedom are about 78000. There, the likelihood
+    #   hardly depends on them, and the estimation stopped at about the same value (nll 211.3) instead of
+    #   df = 2.1 (nll 160.7). The initial degrees of freedom from the iid model are therefore at most 10
+    n_t <- 200
+    coords_t <- matrix(sim_rand_unif(n=n_t*2, init_c=0.31), ncol=2)
+    y_t <- sin(6 * coords_t[,1]) + cos(4 * coords_t[,2]) + 0.3 * qt(sim_rand_unif(n=n_t, init_c=0.47), df=3)
+    X_t <- matrix(1, n_t, 1)
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_t, cov_function = "matern", cov_fct_shape = 1.5,
+                                           likelihood = "t", y = y_t, X = X_t, params = list(maxit = 0)), file='NUL')# returns the initial values
+    expect_equal(as.vector(gp_model$get_aux_pars())[2], 10)
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_t, cov_function = "matern", cov_fct_shape = 1.5,
+                                           likelihood = "t", y = y_t, X = X_t), file='NUL')
+    expect_lt(abs(as.vector(gp_model$get_aux_pars())[2] - 2.08), 0.05)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood() - 160.68), 0.05)
+    # Initial degrees of freedom of the user are not limited
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_t, cov_function = "matern", cov_fct_shape = 1.5,
+                                           likelihood = "t", y = y_t, X = X_t,
+                                           params = list(maxit = 0, init_aux_pars = c(0.5, 1000))), file='NUL')
+    expect_equal(as.vector(gp_model$get_aux_pars())[2], 1000)
+    # Initial values given with 'set_optim_params()' are kept by a later 'fit()' without them. They were
+    #   discarded, and the auxiliary parameters were then taken from the iid model
+    gp_model <- GPModel(gp_coords = coords_t, cov_function = "matern", cov_fct_shape = 1.5, likelihood = "t")
+    gp_model$set_optim_params(params = list(init_aux_pars = c(0.5, 1000)))
+    capture.output( fit(gp_model, y = y_t, X = X_t, params = list(maxit = 0)), file='NUL')
+    expect_equal(as.vector(gp_model$get_aux_pars()), c(0.5, 1000))
+    expect_equal(as.vector(gp_model$get_optim_params()$init_aux_pars), c(0.5, 1000))
+    # A likelihood evaluation sets the auxiliary parameters, but they do not become initial values
+    gp_model <- GPModel(gp_coords = coords_t, cov_function = "matern", cov_fct_shape = 1.5, likelihood = "t")
+    nll <- gp_model$neg_log_likelihood(cov_pars = c(1, 0.2), y = y_t, aux_pars = c(0.5, 1000))
+    expect_equal(as.vector(gp_model$get_aux_pars()), c(0.5, 1000))
+    expect_null(gp_model$get_optim_params()$init_aux_pars)
+    capture.output( fit(gp_model, y = y_t, X = X_t, params = list(maxit = 0)), file='NUL')
+    expect_equal(as.vector(gp_model$get_aux_pars())[2], 10)
+    # A fit after a likelihood evaluation starts from the same auxiliary parameters as without the evaluation. It
+    #   started from those of the evaluation, also when initial values were given
+    gp_model <- GPModel(gp_coords = coords_t, cov_function = "matern", cov_fct_shape = 1.5, likelihood = "t")
+    gp_model$set_optim_params(params = list(init_aux_pars = c(0.5, 10)))
+    nll <- gp_model$neg_log_likelihood(cov_pars = c(1, 0.2), y = y_t, aux_pars = c(2, 4))
+    expect_equal(as.vector(gp_model$get_aux_pars()), c(2, 4))
+    capture.output( fit(gp_model, y = y_t, X = X_t, params = list(maxit = 0)), file='NUL')
+    expect_equal(as.vector(gp_model$get_aux_pars()), c(0.5, 10))
+    aux_pars_fit <- list()
+    for (evaluate in c(FALSE, TRUE)) {
+      gp_model <- GPModel(gp_coords = coords_t, cov_function = "matern", cov_fct_shape = 1.5, likelihood = "t")
+      if (evaluate) nll <- gp_model$neg_log_likelihood(cov_pars = c(1, 0.2), y = y_t, aux_pars = c(2, 4))
+      capture.output( fit(gp_model, y = y_t, X = X_t, params = list(maxit = 0, init_coef_aux_pars_from_iid_model = FALSE)), file='NUL')
+      aux_pars_fit[[length(aux_pars_fit) + 1]] <- as.vector(gp_model$get_aux_pars())
+    }
+    expect_equal(aux_pars_fit[[2]], aux_pars_fit[[1]])
+    # Initial values only apply to the likelihood for which they were given
+    gp_model <- GPModel(gp_coords = coords_t, cov_function = "matern", cov_fct_shape = 1.5, likelihood = "t")
+    gp_model$set_optim_params(params = list(init_aux_pars = c(0.5, 1000)))
+    gp_model$set_likelihood("t")
+    expect_equal(as.vector(gp_model$get_aux_pars()), c(0.5, 1000))
+    expect_equal(as.vector(gp_model$get_optim_params()$init_aux_pars), c(0.5, 1000))
+    gp_model$set_likelihood("gamma")
+    expect_null(gp_model$get_optim_params()$init_aux_pars)
+  })
+
+  test_that("t_fisher_laplace_combined likelihood with the Vecchia approximation and iterative methods ", {
+
+    # The observed Hessian, which is used for the log-determinant, has negative values for large residuals. The
+    #   iterative methods stopped with an error in this case, also with the 'vadu' and 'incomplete_cholesky'
+    #   preconditioners, which only require Sigma^-1 + W to be positive definite. The preconditioners that are based
+    #   on W^-1 and posterior samples still require a nonnegative Hessian
+    n_t <- 200
+    coords_t <- matrix(sim_rand_unif(n=n_t*2, init_c=0.31), ncol=2)
+    y_t <- sin(6 * coords_t[,1]) + cos(4 * coords_t[,2]) + 0.3 * qt(sim_rand_unif(n=n_t, init_c=0.47), df=3)
+    X_t <- matrix(1, n_t, 1)
+    coords_pred_t <- matrix(sim_rand_unif(n=20, init_c=0.77), ncol=2)
+    cov_pars_eval <- c(1, 0.2)
+    aux_pars_eval <- c(0.1, 2)# a small scale: the observed Hessian is negative for many observations
+    new_model <- function(matrix_inversion_method, params = list()) {
+      gp_model <- GPModel(gp_coords = coords_t, cov_function = "matern", cov_fct_shape = 1.5, likelihood = "t_fisher_laplace_combined",
+                          gp_approx = "vecchia", num_neighbors = 20, vecchia_ordering = "none", matrix_inversion_method = matrix_inversion_method)
+      if (length(params) > 0) gp_model$set_optim_params(params = params)
+      gp_model
+    }
+    # Likelihood evaluation: the standard deviation of the stochastic estimate is about 0.7 ('vadu') and 0.1
+    #   ('incomplete_cholesky') for 1000 random vectors
+    gp_model_chol <- new_model("cholesky")
+    nll_chol <- gp_model_chol$neg_log_likelihood(cov_pars = cov_pars_eval, y = y_t, aux_pars = aux_pars_eval)
+    for (cg_preconditioner_type in c("vadu", "incomplete_cholesky")) {
+      gp_model_it <- new_model("iterative", list(cg_preconditioner_type = cg_preconditioner_type, num_rand_vec_trace = 1000))
+      nll_it <- gp_model_it$neg_log_likelihood(cov_pars = cov_pars_eval, y = y_t, aux_pars = aux_pars_eval)
+      expect_lt(abs(nll_it - nll_chol), 2)
+    }
+    # Estimation
+    capture.output( fit(gp_model_chol, y = y_t, X = X_t), file='NUL')
+    gp_model_it <- new_model("iterative")
+    capture.output( fit(gp_model_it, y = y_t, X = X_t), file='NUL')
+    expect_lt(sum(abs(as.vector(gp_model_it$get_cov_pars()) - as.vector(gp_model_chol$get_cov_pars()))), 0.1)
+    expect_lt(sum(abs(as.vector(gp_model_it$get_aux_pars()) - as.vector(gp_model_chol$get_aux_pars()))), 0.02)
+    expect_lt(abs(as.vector(gp_model_it$get_coef()) - as.vector(gp_model_chol$get_coef())), 0.02)
+    nll_chol_at_it_estimates <- new_model("cholesky")$neg_log_likelihood(cov_pars = as.vector(gp_model_it$get_cov_pars()),
+                                                                        y = y_t - as.vector(X_t %*% gp_model_it$get_coef()),
+                                                                        aux_pars = as.vector(gp_model_it$get_aux_pars()))
+    expect_lt(nll_chol_at_it_estimates - gp_model_chol$get_current_neg_log_likelihood(), 0.05)
+    # The observed Hessian of the negative log-likelihood at the mode of the estimated model has negative values
+    #   (50 of 200)
+    mode_chol <- as.vector(gp_model_chol$predict_training_data_random_effects(predict_var = FALSE))
+    resid_chol <- y_t - as.vector(X_t %*% gp_model_chol$get_coef()) - mode_chol
+    scale_chol <- gp_model_chol$get_aux_pars()[1]
+    df_chol <- gp_model_chol$get_aux_pars()[2]
+    neg_hess_chol <- (df_chol + 1) * (df_chol * scale_chol^2 - resid_chol^2) / (df_chol * scale_chol^2 + resid_chol^2)^2
+    expect_gt(sum(neg_hess_chol < 0), 20)
+    # Prediction: the predictive variances are estimated by simulation as the difference of two sample variances
+    gp_model_chol <- new_model("cholesky", list(init_aux_pars = aux_pars_eval))
+    pred_chol <- predict(gp_model_chol, y = y_t, gp_coords_pred = coords_pred_t, cov_pars = cov_pars_eval,
+                         predict_var = TRUE, predict_response = FALSE)
+    for (cg_preconditioner_type in c("vadu", "incomplete_cholesky")) {
+      gp_model_it <- new_model("iterative", list(cg_preconditioner_type = cg_preconditioner_type, init_aux_pars = aux_pars_eval))
+      gp_model_it$set_prediction_data(nsim_var_pred = 5000)
+      pred_it <- predict(gp_model_it, y = y_t, gp_coords_pred = coords_pred_t, cov_pars = cov_pars_eval,
+                         predict_var = TRUE, predict_response = FALSE)
+      expect_lt(max(abs(pred_it$mu - pred_chol$mu)), 0.01)
+      expect_lt(max(abs(pred_it$var / pred_chol$var - 1)), 0.06)
+      expect_error(predict(gp_model_it, y = y_t, gp_coords_pred = coords_pred_t, cov_pars = cov_pars_eval,
+                           sample_posterior = TRUE, num_post_samples = 10), "Posterior samples cannot be generated")
+    }
+    # With a single simulation, the estimates of the predictive variances (differences of two sample variances) are
+    #   negative for many prediction points: they are set to zero, and the estimated predictive covariance matrix is
+    #   projected onto the positive semidefinite matrices
+    coords_pred_many <- matrix(sim_rand_unif(n=200, init_c=0.77), ncol=2)
+    gp_model_it <- new_model("iterative", list(init_aux_pars = aux_pars_eval))
+    gp_model_it$set_prediction_data(nsim_var_pred = 1)
+    out <- capture.output( pred_it <- predict(gp_model_it, y = y_t, gp_coords_pred = coords_pred_many, cov_pars = cov_pars_eval,
+                                              predict_var = TRUE, predict_response = FALSE) )
+    expect_true(any(grepl("have been set to zero", out)))
+    expect_true(all(pred_it$var > 0))
+    out <- capture.output( pred_it <- predict(gp_model_it, y = y_t, gp_coords_pred = coords_pred_many[1:50, ], cov_pars = cov_pars_eval,
+                                              predict_cov_mat = TRUE, predict_response = FALSE) )
+    expect_true(any(grepl("projected onto the positive semidefinite matrices", out)))
+    expect_gt(min(eigen(pred_it$cov, symmetric = TRUE, only.values = TRUE)$values), 0)
+    # The 'pivoted_cholesky' preconditioner is based on W^-1 and requires W to be positive: this also shows that W has
+    #   negative values at the mode
+    gp_model_it <- new_model("iterative", list(cg_preconditioner_type = "pivoted_cholesky"))
+    expect_error(gp_model_it$neg_log_likelihood(cov_pars = cov_pars_eval, y = y_t, aux_pars = aux_pars_eval),
+                 "requires W to be positive")
+    # Sigma^-1 + W can have a positive diagonal without being positive definite: here, it has the eigenvalues -0.07 and
+    #   4.92 (two locations with two observations each). The iterative methods returned predictive variances of almost
+    #   zero (negative estimates were set to zero), while the Cholesky factorization fails
+    coords_saddle <- matrix(rep(c(0, 0.01), each = 2), ncol = 1)
+    y_saddle <- rep(c(-3, 3), 2)
+    for (matrix_inversion_method in c("cholesky", "iterative")) {
+      gp_model <- GPModel(gp_coords = coords_saddle, cov_function = "exponential", likelihood = "t_fisher_laplace_combined",
+                          gp_approx = "vecchia", num_neighbors = 1, vecchia_ordering = "none",
+                          matrix_inversion_method = matrix_inversion_method)
+      gp_model$set_optim_params(params = list(init_aux_pars = c(1, 3)))
+      expected_message <- if (matrix_inversion_method == "iterative") "direction of non-positive curvature" else "not positive definite"
+      expect_error(predict(gp_model, y = y_saddle, gp_coords_pred = coords_saddle[c(1, 3), , drop = FALSE], cov_pars = c(2, 0.1),
+                           predict_var = TRUE, predict_response = FALSE), expected_message)
+      expect_error(predict(gp_model, y = y_saddle, gp_coords_pred = coords_saddle[c(1, 3), , drop = FALSE], cov_pars = c(2, 0.1),
+                           predict_response = FALSE), expected_message)
+    }
+  })
+
+  test_that("t_fisher_laplace_combined likelihood with the VIF approximation and iterative methods ", {
+
+    # The observed Hessian, which is used for the log-determinant, has negative values for large residuals. The
+    #   iterative methods stopped with an error in this case, also with the 'vifdu' and 'none' preconditioners, which
+    #   only require Sigma^-1 + W to be positive definite
+    n_t <- 200
+    coords_t <- matrix(sim_rand_unif(n=n_t*2, init_c=0.31), ncol=2)
+    y_t <- sin(6 * coords_t[,1]) + cos(4 * coords_t[,2]) + 0.3 * qt(sim_rand_unif(n=n_t, init_c=0.47), df=3)
+    X_t <- matrix(1, n_t, 1)
+    coords_pred_t <- matrix(sim_rand_unif(n=20, init_c=0.77), ncol=2)
+    cov_pars_eval <- c(1, 0.2)
+    aux_pars_eval <- c(0.1, 2)# a small scale: the observed Hessian is negative for many observations
+    new_model <- function(matrix_inversion_method, params = list()) {
+      gp_model <- GPModel(gp_coords = coords_t, cov_function = "matern", cov_fct_shape = 1.5, likelihood = "t_fisher_laplace_combined",
+                          gp_approx = "full_scale_vecchia", num_neighbors = 20, num_ind_points = 20, vecchia_ordering = "none",
+                          matrix_inversion_method = matrix_inversion_method)
+      if (length(params) > 0) gp_model$set_optim_params(params = params)
+      gp_model
+    }
+    # Likelihood evaluation and prediction: the standard deviation of the stochastic estimate of the likelihood is
+    #   about 0.4 for 1000 random vectors
+    gp_model_chol <- new_model("cholesky", list(init_aux_pars = aux_pars_eval))
+    nll_chol <- gp_model_chol$neg_log_likelihood(cov_pars = cov_pars_eval, y = y_t, aux_pars = aux_pars_eval)
+    pred_chol <- predict(gp_model_chol, y = y_t, gp_coords_pred = coords_pred_t, cov_pars = cov_pars_eval,
+                         predict_var = TRUE, predict_response = FALSE)
+    for (cg_preconditioner_type in c("vifdu", "none")) {
+      gp_model_it <- new_model("iterative", list(cg_preconditioner_type = cg_preconditioner_type, num_rand_vec_trace = 1000,
+                                                 init_aux_pars = aux_pars_eval))
+      nll_it <- gp_model_it$neg_log_likelihood(cov_pars = cov_pars_eval, y = y_t, aux_pars = aux_pars_eval)
+      expect_lt(abs(nll_it - nll_chol), 2)
+      gp_model_it$set_prediction_data(nsim_var_pred = 5000)
+      pred_it <- predict(gp_model_it, y = y_t, gp_coords_pred = coords_pred_t, cov_pars = cov_pars_eval,
+                         predict_var = TRUE, predict_response = FALSE)
+      expect_lt(max(abs(pred_it$mu - pred_chol$mu)), 0.01)
+      expect_lt(max(abs(pred_it$var / pred_chol$var - 1)), 0.06)
+      expect_error(predict(gp_model_it, y = y_t, gp_coords_pred = coords_pred_t, cov_pars = cov_pars_eval,
+                           sample_posterior = TRUE, num_post_samples = 10), "Posterior samples cannot be generated")
+    }
+    # With a single simulation, the estimates of the predictive variances (differences of two sample variances) are
+    #   negative for many prediction points: they are set to zero, and the estimated predictive covariance matrix is
+    #   projected onto the positive semidefinite matrices
+    coords_pred_many <- matrix(sim_rand_unif(n=200, init_c=0.77), ncol=2)
+    gp_model_it <- new_model("iterative", list(init_aux_pars = aux_pars_eval, cg_preconditioner_type = "vifdu"))
+    gp_model_it$set_prediction_data(nsim_var_pred = 1)
+    out <- capture.output( pred_it <- predict(gp_model_it, y = y_t, gp_coords_pred = coords_pred_many, cov_pars = cov_pars_eval,
+                                              predict_var = TRUE, predict_response = FALSE) )
+    expect_true(any(grepl("have been set to zero", out)))
+    expect_true(all(pred_it$var > 0))
+    out <- capture.output( pred_it <- predict(gp_model_it, y = y_t, gp_coords_pred = coords_pred_many[1:50, ], cov_pars = cov_pars_eval,
+                                              predict_cov_mat = TRUE, predict_response = FALSE) )
+    expect_true(any(grepl("projected onto the positive semidefinite matrices", out)))
+    expect_gt(min(eigen(pred_it$cov, symmetric = TRUE, only.values = TRUE)$values), 0)
+    # Estimation: the estimates with the 'vifdu' preconditioner differed from the Cholesky estimates (difference of the
+    #   negative log-likelihoods of 0.26, also for many random vectors), since the derivative of the inducing point
+    #   matrix did not contain its jitter, see the next test
+    gp_model_chol <- new_model("cholesky")
+    capture.output( fit(gp_model_chol, y = y_t, X = X_t), file='NUL')
+    gp_model_it <- new_model("iterative", list(cg_preconditioner_type = "vifdu"))
+    capture.output( fit(gp_model_it, y = y_t, X = X_t), file='NUL')
+    nll_chol_at_it_estimates <- new_model("cholesky")$neg_log_likelihood(cov_pars = as.vector(gp_model_it$get_cov_pars()),
+                                                                        y = y_t - as.vector(X_t %*% gp_model_it$get_coef()),
+                                                                        aux_pars = as.vector(gp_model_it$get_aux_pars()))
+    expect_lt(nll_chol_at_it_estimates - gp_model_chol$get_current_neg_log_likelihood(), 0.05)
+    # The 'fitc' preconditioner is based on W^-1 and requires W to be positive: this also shows that W has negative
+    #   values at the mode
+    gp_model_it <- new_model("iterative", list(cg_preconditioner_type = "fitc", fitc_piv_chol_preconditioner_rank = 20))
+    expect_error(gp_model_it$neg_log_likelihood(cov_pars = cov_pars_eval, y = y_t, aux_pars = aux_pars_eval),
+                 "requires W to be positive")
+  })
+
+  test_that("Gradient of the VIF approximation for a non-Gaussian likelihood with an ill-conditioned inducing point matrix ", {
+
+    # The inducing point matrix is factorized with a jitter on its diagonal, but its derivative did not contain this
+    #   jitter for non-Gaussian likelihoods. For an ill-conditioned inducing point matrix, this changed the derivative
+    #   with respect to the marginal variance (-18.20 instead of -18.02 here), and the control variates of the 'vifdu'
+    #   preconditioner were biased
+    n_t <- 200
+    coords_t <- matrix(sim_rand_unif(n=n_t*2, init_c=0.31), ncol=2)
+    y_t <- sin(6 * coords_t[,1]) + cos(4 * coords_t[,2]) + 0.3 * qt(sim_rand_unif(n=n_t, init_c=0.47), df=3)
+    y_t <- y_t - mean(y_t)
+    cov_pars_eval <- c(1.29, 1)# a long range: the inducing point matrix is ill-conditioned
+    aux_pars_eval <- c(0.29, 2.08)
+    new_model <- function(params = list()) {
+      gp_model <- GPModel(gp_coords = coords_t, cov_function = "matern", cov_fct_shape = 1.5, likelihood = "t",
+                          gp_approx = "full_scale_vecchia", num_neighbors = 20, num_ind_points = 20, vecchia_ordering = "none",
+                          matrix_inversion_method = "cholesky")
+      if (length(params) > 0) gp_model$set_optim_params(params = params)
+      gp_model
+    }
+    # The gradient is obtained from one gradient descent step with a small learning rate
+    lr <- 1e-6
+    gp_model <- new_model(list(optimizer_cov = "gradient_descent", maxit = 1, lr_cov = lr, use_nesterov_acc = FALSE,
+                               init_cov_pars = cov_pars_eval, init_aux_pars = aux_pars_eval))
+    capture.output( fit(gp_model, y = y_t), file='NUL')
+    grad_log_sigma2 <- (log(cov_pars_eval[1]) - log(gp_model$get_cov_pars()[1])) / lr
+    nll <- function(sigma2) new_model()$neg_log_likelihood(cov_pars = c(sigma2, cov_pars_eval[2]), y = y_t, aux_pars = aux_pars_eval)
+    h <- 1e-3
+    grad_log_sigma2_fd <- (nll(cov_pars_eval[1] * exp(h)) - nll(cov_pars_eval[1] * exp(-h))) / (2 * h)
+    expect_lt(abs(grad_log_sigma2 - grad_log_sigma2_fd), 0.02)
+  })
+
+  test_that("t_fisher_laplace_combined likelihood with crossed grouped random effects and iterative methods ", {
+
+    n_g <- 500
+    group_g <- cbind(floor(sim_rand_unif(n=n_g, init_c=0.12) * 50), floor(sim_rand_unif(n=n_g, init_c=0.57) * 20))
+    b1_g <- qnorm(sim_rand_unif(n=50, init_c=0.23))
+    b2_g <- qnorm(sim_rand_unif(n=20, init_c=0.83))
+    y_g <- b1_g[group_g[,1] + 1] + 0.7 * b2_g[group_g[,2] + 1] + 0.3 * qt(sim_rand_unif(n=n_g, init_c=0.41), df=3)
+    X_g <- matrix(1, n_g, 1)
+    group_pred_g <- cbind(c(0:4, 100:104), c(0:4, 0:4))
+    cov_pars_eval <- c(1, 0.5)
+    new_model <- function(matrix_inversion_method, aux_pars, cg_preconditioner_type = NULL) {
+      gp_model <- GPModel(group_data = group_g, likelihood = "t_fisher_laplace_combined",
+                          matrix_inversion_method = matrix_inversion_method)
+      gp_model$set_optim_params(params = c(list(init_aux_pars = aux_pars),
+                                           if (!is.null(cg_preconditioner_type)) list(cg_preconditioner_type = cg_preconditioner_type)))
+      gp_model
+    }
+    # With iterative methods for grouped random effects, the observed Hessian was calculated after the mode finding
+    #   only together with the marginal likelihood. Predictions, which find the mode without calculating the marginal
+    #   likelihood, therefore used the Fisher information of the mode finding instead of the observed Hessian
+    aux_pars_eval <- c(1, 10)# the observed Hessian is positive for all observations and differs from the Fisher information
+    gp_model_chol <- new_model("cholesky", aux_pars_eval)
+    gp_model_it <- new_model("iterative", aux_pars_eval)
+    nll_chol <- gp_model_chol$neg_log_likelihood(cov_pars = cov_pars_eval, y = y_g, aux_pars = aux_pars_eval)
+    nll_it <- gp_model_it$neg_log_likelihood(cov_pars = cov_pars_eval, y = y_g, aux_pars = aux_pars_eval)
+    expect_lt(abs(nll_it - nll_chol), 0.5)
+    gp_model_it$set_prediction_data(nsim_var_pred = 5000)
+    pred_chol <- predict(gp_model_chol, y = y_g, group_data_pred = group_pred_g, cov_pars = cov_pars_eval,
+                         predict_var = TRUE, predict_response = FALSE)
+    pred_it <- predict(gp_model_it, y = y_g, group_data_pred = group_pred_g, cov_pars = cov_pars_eval,
+                       predict_var = TRUE, predict_response = FALSE)
+    expect_lt(max(abs(pred_it$mu - pred_chol$mu)), 0.01)
+    expect_lt(max(abs(pred_it$var / pred_chol$var - 1)), 0.02)
+    # With a small scale and few degrees of freedom, the observed Hessian has negative values. The iterative methods
+    #   for grouped random effects stopped with an error in this case, although they only require Sigma^-1 + Z^T W Z
+    #   to be positive definite. The predictive covariances are estimated as the difference of two sample covariances
+    aux_pars_eval <- c(0.2, 3)
+    gp_model_chol <- new_model("cholesky", aux_pars_eval)
+    nll_chol <- gp_model_chol$neg_log_likelihood(cov_pars = cov_pars_eval, y = y_g, aux_pars = aux_pars_eval)
+    mode_chol <- predict(gp_model_chol, y = y_g, group_data_pred = group_g, cov_pars = cov_pars_eval,
+                         predict_response = FALSE)$mu
+    resid_chol <- y_g - mode_chol
+    neg_hess_chol <- (aux_pars_eval[2] + 1) * (aux_pars_eval[2] * aux_pars_eval[1]^2 - resid_chol^2) /
+      (aux_pars_eval[2] * aux_pars_eval[1]^2 + resid_chol^2)^2
+    expect_gt(sum(neg_hess_chol < 0), 100)# 136 of 500
+    pred_chol <- predict(gp_model_chol, y = y_g, group_data_pred = group_pred_g, cov_pars = cov_pars_eval,
+                         predict_var = TRUE, predict_response = FALSE)
+    pred_cov_chol <- predict(gp_model_chol, y = y_g, group_data_pred = group_pred_g, cov_pars = cov_pars_eval,
+                             predict_cov_mat = TRUE, predict_response = FALSE)
+    # the stochastic estimate of the likelihood is less accurate for 'diagonal' and 'none' (differences up to 0.9)
+    for (cg_preconditioner_type in c("ssor", "incomplete_cholesky", "diagonal", "none")) {
+      gp_model_it <- new_model("iterative", aux_pars_eval, cg_preconditioner_type)
+      nll_it <- gp_model_it$neg_log_likelihood(cov_pars = cov_pars_eval, y = y_g, aux_pars = aux_pars_eval)
+      expect_lt(abs(nll_it - nll_chol), 2)
+      gp_model_it$set_prediction_data(nsim_var_pred = 5000)
+      pred_it <- predict(gp_model_it, y = y_g, group_data_pred = group_pred_g, cov_pars = cov_pars_eval,
+                         predict_var = TRUE, predict_response = FALSE)
+      expect_lt(max(abs(pred_it$mu - pred_chol$mu)), 0.01)
+      expect_lt(max(abs(pred_it$var / pred_chol$var - 1)), 0.03)
+      pred_cov_it <- predict(gp_model_it, y = y_g, group_data_pred = group_pred_g, cov_pars = cov_pars_eval,
+                             predict_cov_mat = TRUE, predict_response = FALSE)
+      expect_lt(max(abs(pred_cov_it$cov - pred_cov_chol$cov)), 0.01)
+    }
+    # With a single simulation, the estimated predictive covariance matrix (a difference of two sample covariance
+    #   matrices) is projected onto the positive semidefinite matrices
+    group_pred_many <- cbind(c(0:49, 0:49), rep(0:19, 5))
+    gp_model_it <- new_model("iterative", aux_pars_eval)
+    gp_model_it$set_prediction_data(nsim_var_pred = 1)
+    out <- capture.output( pred_cov_it <- predict(gp_model_it, y = y_g, group_data_pred = group_pred_many, cov_pars = cov_pars_eval,
+                                                  predict_cov_mat = TRUE, predict_response = FALSE) )
+    expect_true(any(grepl("projected onto the positive semidefinite matrices", out)))
+    expect_gt(min(eigen(as.matrix(pred_cov_it$cov), symmetric = TRUE, only.values = TRUE)$values), -1e-10)
+    # Estimation: the observed Hessian has negative values at the estimates (77 of 500)
+    gp_model_chol <- GPModel(group_data = group_g, likelihood = "t_fisher_laplace_combined", matrix_inversion_method = "cholesky")
+    capture.output( fit(gp_model_chol, y = y_g, X = X_g), file='NUL')
+    gp_model_it <- GPModel(group_data = group_g, likelihood = "t_fisher_laplace_combined", matrix_inversion_method = "iterative")
+    capture.output( fit(gp_model_it, y = y_g, X = X_g), file='NUL')
+    expect_lt(sum(abs(as.vector(gp_model_it$get_cov_pars()) - as.vector(gp_model_chol$get_cov_pars()))), 0.02)
+    expect_lt(sum(abs(as.vector(gp_model_it$get_aux_pars()) - as.vector(gp_model_chol$get_aux_pars()))), 0.03)
+    expect_lt(abs(gp_model_it$get_current_neg_log_likelihood() - gp_model_chol$get_current_neg_log_likelihood()), 0.5)
+    # Sigma^-1 + Z^T W Z can have a positive diagonal without being positive definite: two cells of a crossed design
+    #   are outliers with negative W, and they are coupled through the random effects. The iterative methods returned
+    #   predictive variances, while the Cholesky factorization fails
+    group_saddle <- cbind(c(1, 1, 2, 2), c(1, 2, 1, 2))
+    for (matrix_inversion_method in c("cholesky", "iterative")) {
+      gp_model <- GPModel(group_data = group_saddle, likelihood = "t_fisher_laplace_combined",
+                          matrix_inversion_method = matrix_inversion_method)
+      gp_model$set_optim_params(params = list(init_aux_pars = c(1, 3)))
+      expected_message <- if (matrix_inversion_method == "iterative") "direction of non-positive curvature" else "not positive definite"
+      expect_error(predict(gp_model, y = c(0, 4, 4, 0), group_data_pred = group_saddle[1:2, ], cov_pars = c(10, 10),
+                           predict_var = TRUE, predict_response = FALSE), expected_message)
+    }
+  })
+
   test_that("gaussian_heteroscedastic_fixed_and_random likelihood", {
     params = OPTIM_PARAMS_BFGS
     init_cov_pars = c(1,mean(dist(coords))/3,0.1,mean(dist(coords))/3)
@@ -1044,12 +1395,45 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                                              predict_var = TRUE, predict_response = FALSE), file = 'NUL')
           expect_lt(sum(abs(pred_pv$mu - exact_1_pv$mu)), tol_mu_pv)
           expect_lt(sum(abs(as.vector(pred_pv$var) - exact_1_pv$var)), tol_pv)
+          expect_lt(sum(abs(pred_pv$mu_scale - exact_2_pv$mu)), tol_mu_pv)
+          expect_lt(sum(abs(pred_pv$var_scale - exact_2_pv$var)), tol_pv)
+          capture.output( pred_mean_pv <- predict(gp_model_pv, y = y_pv, gp_coords_pred = coord_test_pv,
+                                                  predict_var = FALSE, predict_response = FALSE), file = 'NUL')
+          expect_lt(sum(abs(pred_mean_pv$mu - exact_1_pv$mu)), tol_mu_pv)
+          expect_lt(sum(abs(pred_mean_pv$mu_scale - exact_2_pv$mu)), tol_mu_pv)
+          expect_true(is.na(pred_mean_pv$var_scale))
           capture.output( pred_resp_pv <- predict(gp_model_pv, y = y_pv, gp_coords_pred = coord_test_pv,
                                                   predict_var = TRUE, predict_response = TRUE), file = 'NUL')
           expect_lt(sum(abs(as.vector(pred_resp_pv$var) - var_resp_exact_pv)), tol_pv)
+          expect_true(is.na(pred_resp_pv$mu_scale))
+          expect_true(is.na(pred_resp_pv$var_scale))
         }
       }
     }
+  })
+
+  test_that("Latent predictions of both Gaussian processes of gaussian_heteroscedastic_fixed_and_random for a new cluster ", {
+    n_nc <- 100
+    coords_nc <- cbind(sim_rand_unif(n = n_nc, init_c = 0.21), sim_rand_unif(n = n_nc, init_c = 0.43))
+    y_nc <- qnorm(sim_rand_unif(n = n_nc, init_c = 0.65))
+    cov_pars_nc <- c(1, 0.2, 0.5, 0.3)
+    gp_model_nc <- GPModel(gp_coords = coords_nc, cov_function = "exponential", gp_approx = "vecchia", num_neighbors = 20,
+                           cluster_ids = rep(1:2, each = n_nc / 2), likelihood = "gaussian_heteroscedastic_fixed_and_random")
+    coords_pred_nc <- rbind(coords_nc[1:2, ], cbind(c(0.3, 0.4), c(0.6, 0.7)))
+    offset_pred_nc <- c(0.1, 0.2, 0.3, 0.4, -1, -0.5, 0, 0.5)
+    capture.output( pred_nc <- predict(gp_model_nc, y = y_nc, cov_pars = cov_pars_nc, gp_coords_pred = coords_pred_nc,
+                                       cluster_ids_pred = c(1, 2, 3, 3), offset = rep(0, 2 * n_nc), offset_pred = offset_pred_nc,
+                                       predict_var = TRUE, predict_response = FALSE), file = 'NUL')
+    # the third cluster has no training data, i.e. the prior of the two Gaussian processes
+    expect_lt(sum(abs(pred_nc$mu[3:4] - offset_pred_nc[3:4])), TOLERANCE_STRICT)
+    expect_lt(sum(abs(pred_nc$var[3:4] - cov_pars_nc[1])), TOLERANCE_STRICT)
+    expect_lt(sum(abs(pred_nc$mu_scale[3:4] - offset_pred_nc[7:8])), TOLERANCE_STRICT)
+    expect_lt(sum(abs(pred_nc$var_scale[3:4] - cov_pars_nc[3])), TOLERANCE_STRICT)
+    expect_true(all(pred_nc$var_scale[1:2] < cov_pars_nc[3]))
+    capture.output( pred_resp_nc <- predict(gp_model_nc, y = y_nc, cov_pars = cov_pars_nc, gp_coords_pred = coords_pred_nc,
+                                            cluster_ids_pred = c(1, 2, 3, 3), offset = rep(0, 2 * n_nc), offset_pred = offset_pred_nc,
+                                            predict_var = TRUE, predict_response = TRUE), file = 'NUL')
+    expect_lt(sum(abs(pred_resp_nc$var - (pred_nc$var + exp(pred_nc$mu_scale + pred_nc$var_scale / 2)))), TOLERANCE_STRICT)
   })
 
   test_that("gaussian_heteroscedastic_fixed_and_random likelihood with duplicate locations: gradient wrt the coefficients ", {
@@ -1213,7 +1597,9 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     # Without initial values of the user, they are obtained from a homoscedastic GP model: the GP of the mean
     #   gets its parameters, the GP of the log-error variance its range and a variance of 0.01, the coefficients
     #   of the mean are its coefficients, and the intercept of the log-error variance is the logarithm of its
-    #   error variance
+    #   error variance, but at least of 1% of its total variance. On this almost noise-free field, the error
+    #   variance of the homoscedastic model is smaller than that. From the logarithm of such an error variance,
+    #   the estimation often stopped at a collapsed GP of the log-error variance at a clearly worse optimum
     likelihood <- "gaussian_heteroscedastic_fixed_and_random"
     n_seq <- 500
     data_seq <- sim_seq_hetero_field(n_seq = n_seq, init_c_coords = 0.63)
@@ -1230,7 +1616,8 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                                            vecchia_ordering = "none", y = y_seq, X = X_seq,
                                            params = list(maxit = 0)), file='NUL')# returns the initial values
     expect_lt(max(abs(as.vector(gp_model$get_cov_pars()) / c(cov_pars_hom[2:3], 0.01, cov_pars_hom[3]) - 1)), TOLERANCE_STRICT_LOWER)
-    expect_lt(max(abs(as.vector(gp_model$get_coef()) - c(coef_hom, log(cov_pars_hom[1]), 0))), TOLERANCE_STRICT_LOWER)
+    expect_lt(cov_pars_hom[1], 0.01 * sum(cov_pars_hom[1:2]))
+    expect_lt(max(abs(as.vector(gp_model$get_coef()) - c(coef_hom, log(0.01 * sum(cov_pars_hom[1:2])), 0))), TOLERANCE_STRICT_LOWER)
     # Initial covariance parameters of the user are kept
     init_cov_pars_user <- c(1, 0.1, 0.2, 0.1)
     capture.output( gp_model <- fitGPModel(gp_coords = data_seq$coords, cov_function = "matern", cov_fct_shape = 1.5,
@@ -1311,12 +1698,14 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                                            vecchia_ordering = "none", y = data_seq$y, X = X_seq), file='NUL')
     nll_default <- gp_model$get_current_neg_log_likelihood()
     expect_lt(nll_default, gp_model_hom$get_current_neg_log_likelihood() + 1)
-    # Cholesky factorizations are used by default for this likelihood
+    # Cholesky factorizations are used by default for this likelihood. With libgomp and more than two threads, the
+    #   order of the OpenMP reductions varies between runs, and two identical fits differed by a relative 9e-6 on
+    #   Linux CI; iterative methods give a relative difference of 3e-2
     capture.output( gp_model <- fitGPModel(gp_coords = data_seq$coords, cov_function = "matern", cov_fct_shape = 1.5,
                                            likelihood = likelihood, gp_approx = "vecchia", num_neighbors = 10,
                                            vecchia_ordering = "none", matrix_inversion_method = "cholesky",
                                            y = data_seq$y, X = X_seq), file='NUL')
-    expect_equal(nll_default, gp_model$get_current_neg_log_likelihood())
+    expect_equal(nll_default, gp_model$get_current_neg_log_likelihood(), tolerance = 1e-4)
   })
 
   test_that("Initial coefficients from an iid model for gaussian_heteroscedastic_fixed_and_random ", {
@@ -1451,6 +1840,37 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expected_var_het <- c(0.69153035, 1.04948914, 2.06871225)
     expect_lt(sum(abs(pred_het$mu - expected_mu_het)), TOLERANCE_MEDIUM)
     expect_lt(sum(abs(pred_het$var - expected_var_het)), TOLERANCE_MEDIUM)
+    expect_true(is.na(pred_het$mu_scale))
+    # Latent predictions of both parameters: the log-error variance is deterministic given the coefficients, and
+    #   the response variance is the variance of the mean plus the error variance
+    pred_het_latent <- predict(gp_model_het, y = y_het, group_data_pred = group_test_het, X_pred = X_test_het,
+                               predict_var = TRUE, predict_response = FALSE)
+    expect_lt(sum(abs(pred_het_latent$mu - expected_mu_het)), TOLERANCE_MEDIUM)
+    expect_lt(sum(abs(pred_het_latent$mu_scale - as.vector(X_test_het %*% coef_het[3:4]))), TOLERANCE_STRICT)
+    expect_equal(pred_het_latent$var_scale, rep(0, 3))
+    expect_lt(sum(abs(pred_het_latent$var + exp(pred_het_latent$mu_scale) - pred_het$var)), TOLERANCE_STRICT)
+    pred_het_latent_cov <- predict(gp_model_het, y = y_het, group_data_pred = group_test_het, X_pred = X_test_het,
+                                   predict_cov_mat = TRUE, predict_response = FALSE)
+    expect_lt(sum(abs(diag(pred_het_latent_cov$cov) - pred_het_latent$var)), TOLERANCE_STRICT)
+    expect_lt(sum(abs(pred_het_latent_cov$mu_scale - pred_het_latent$mu_scale)), TOLERANCE_STRICT)
+    expect_true(is.na(pred_het_latent_cov$var_scale))
+    # A cluster without training data has the prior of the random effects
+    gp_model_het_cl <- GPModel(group_data = group_het, cluster_ids = rep(1:2, each = n_het / 2),
+                               likelihood = "gaussian_heteroscedastic")
+    offset_pred_cl <- c(0.1, 0.2, 0.3, -0.5, 0, 0.5)
+    pred_het_cl <- predict(gp_model_het_cl, y = y_het, cov_pars = cov_pars_given_het, offset = fixed_effects_given_het,
+                           group_data_pred = c(1, 3, 11), cluster_ids_pred = c(1, 3, 3), offset_pred = offset_pred_cl,
+                           predict_var = TRUE, predict_response = FALSE)
+    expect_lt(sum(abs(pred_het_cl$mu[2:3] - offset_pred_cl[2:3])), TOLERANCE_STRICT)
+    expect_lt(sum(abs(pred_het_cl$var[2:3] - cov_pars_given_het)), TOLERANCE_STRICT)
+    expect_lt(sum(abs(pred_het_cl$mu_scale - offset_pred_cl[4:6])), TOLERANCE_STRICT)
+    expect_equal(pred_het_cl$var_scale, rep(0, 3))
+    pred_het_cl_cov <- predict(gp_model_het_cl, y = y_het, cov_pars = cov_pars_given_het, offset = fixed_effects_given_het,
+                               group_data_pred = c(1, 3, 11), cluster_ids_pred = c(1, 3, 3), offset_pred = offset_pred_cl,
+                               predict_cov_mat = TRUE, predict_response = FALSE)
+    expect_lt(sum(abs(diag(pred_het_cl_cov$cov) - pred_het_cl$var)), TOLERANCE_STRICT)
+    expect_equal(pred_het_cl_cov$cov[1, 2:3], c(0, 0))
+    expect_lt(sum(abs(pred_het_cl_cov$mu_scale - offset_pred_cl[4:6])), TOLERANCE_STRICT)
     X_zero_het <- matrix(0, nrow = n_het, ncol = ncol(X_het))
     re_pred_train_het <- predict_training_data_random_effects(gp_model_het)
     expected_re_pred_train_het <- c(0.41793918, 0.11415140, -0.09157617, -0.06884991, 0.53482262,
@@ -1494,6 +1914,27 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expected_response_var_boost <- c(1.43766912, 1.43641997, 1.58325054)
     expect_lt(sum(abs(pred_het_boost$response_mean - expected_response_mean_boost)), TOLERANCE_MEDIUM)
     expect_lt(sum(abs(pred_het_boost$response_var - expected_response_var_boost)), TOLERANCE_MEDIUM)
+    # Latent predictions of both parameters: the second tree ensemble predicts the log-error variance
+    pred_het_boost_latent <- predict(bst_het, data = X_het[1:3, 2, drop = FALSE], group_data_pred = group_test_het,
+                                     predict_var = TRUE, pred_latent = TRUE)
+    trees_het <- predict(bst_het, data = X_het[1:3, 2, drop = FALSE], pred_latent = TRUE, ignore_gp_model = TRUE)
+    expect_lt(sum(abs(pred_het_boost_latent$fixed_effect - trees_het[c(1, 3, 5)])), TOLERANCE_STRICT)
+    expect_lt(sum(abs(pred_het_boost_latent$fixed_effect_scale - trees_het[c(2, 4, 6)])), TOLERANCE_STRICT)
+    expect_equal(pred_het_boost_latent$random_effect_mean_scale, rep(0, 3))
+    expect_equal(pred_het_boost_latent$random_effect_cov_scale, rep(0, 3))
+    expect_lt(sum(abs(pred_het_boost_latent$fixed_effect + pred_het_boost_latent$random_effect_mean -
+                        pred_het_boost$response_mean)), TOLERANCE_STRICT)
+    expect_lt(sum(abs(pred_het_boost_latent$random_effect_cov + exp(pred_het_boost_latent$fixed_effect_scale) -
+                        pred_het_boost$response_var)), TOLERANCE_STRICT)
+    offset_pred_boost <- c(0.1, 0.2, 0.3, -0.2, 0, 0.4)
+    pred_het_boost_offset <- predict(bst_het, data = X_het[1:3, 2, drop = FALSE], group_data_pred = group_test_het,
+                                     offset_pred = offset_pred_boost, pred_latent = TRUE)
+    expect_lt(sum(abs(pred_het_boost_offset$fixed_effect - pred_het_boost_latent$fixed_effect - offset_pred_boost[1:3])),
+              TOLERANCE_STRICT)
+    expect_lt(sum(abs(pred_het_boost_offset$fixed_effect_scale - pred_het_boost_latent$fixed_effect_scale -
+                        offset_pred_boost[4:6])), TOLERANCE_STRICT)
+    expect_true(is.na(pred_het_boost_offset$random_effect_cov_scale))
+    expect_true(is.na(pred_het_boost$fixed_effect_scale))
     expect_error(predict_training_data_random_effects(gp_model_het_boost),
                  "predict_training_data_random_effects\\(bst\\)")
     re_pred_train_boost <- predict_training_data_random_effects(bst_het)
@@ -1694,7 +2135,7 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     # The coefficients and covariance parameters of this fit are not compared to hard-wired values: the
     # stochastic trace estimates make the point on the flat ridge that is reached build dependent, see the
     # note below. The negative log-likelihood is a robust statistic on this ridge and is checked instead
-    expect_lt(abs(gp_model_fsva_iter$get_current_neg_log_likelihood() - 163.15168709), TOLERANCE_NON_CONVEX)
+    expect_lt(abs(gp_model_fsva_iter$get_current_neg_log_likelihood() - 163.13367715), TOLERANCE_NON_CONVEX)
     nll_fsva_iter_at_exact_ll <- gp_model_fsva_exact_ll$neg_log_likelihood(
       cov_pars = cov_pars_fsva_iter, y = y_het2, fixed_effects = as.vector(cbind(X_het2 %*% coef_fsva_iter[1:2], X_het2 %*% coef_fsva_iter[3:4])))
     # The exact (cholesky) NLL at the iterative solution should be close to the exact NLL at the cholesky solution,
@@ -1712,7 +2153,7 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     coef_fsva_iter_vifdu <- as.vector(gp_model_fsva_iter_vifdu$get_coef(std_err = FALSE))
     # As for the iterative fit above, only the negative log-likelihood is compared to a hard-wired value,
     # and the solution is additionally checked through the exact (cholesky) negative log-likelihood
-    expect_lt(abs(gp_model_fsva_iter_vifdu$get_current_neg_log_likelihood() - 163.39130273), TOLERANCE_NON_CONVEX)
+    expect_lt(abs(gp_model_fsva_iter_vifdu$get_current_neg_log_likelihood() - 162.97426996), TOLERANCE_NON_CONVEX)
     nll_fsva_vifdu_at_exact_ll <- gp_model_fsva_exact_ll$neg_log_likelihood(
       cov_pars = as.vector(gp_model_fsva_iter_vifdu$get_cov_pars()), y = y_het2,
       fixed_effects = as.vector(cbind(X_het2 %*% coef_fsva_iter_vifdu[1:2], X_het2 %*% coef_fsva_iter_vifdu[3:4])))

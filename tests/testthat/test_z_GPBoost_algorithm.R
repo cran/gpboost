@@ -298,45 +298,7 @@ if(Sys.getenv("NO_GPBOOST_ALGO_TESTS") != "NO_GPBOOST_ALGO_TESTS"){
         expect_equal(opt_params$best_iter, 7)
         expect_lt(abs(opt_params$best_score-0.4622949), TOLERANCE)
         
-        # Parameter tuning with 'tune.pars.bayesian.optimization'
         if(inv_method=="cholesky"){
-          bayes_opt_loaded <- suppressWarnings(
-            try(source("https://raw.githubusercontent.com/fabsig/GPBoost/master/helpers/R_package_tune_pars_bayesian_optimization.R"), silent = TRUE)
-          )
-          if (!inherits(bayes_opt_loaded, "try-error")) {
-            other_params <- list(objective = "regression_l2", max_depth = 6, num_leaves = 2^10)
-            search_space = list("learning_rate" = c(0.1,1))
-            crit = makeMBOInfillCritCB() # other criterion options: makeMBOInfillCritEI()
-            set.seed(4)
-            opt_params <- tune.pars.bayesian.optimization(search_space = search_space, params = other_params, n_iter = 2,
-                                                          data = dtrain, gp_model = gp_model,
-                                                          nfold = 5, nrounds = 1000, early_stopping_rounds = 10,
-                                                          metric = "l2", crit = crit, cv_seed = 4, verbose_eval = 0)
-            expect_lt(abs(opt_params$best_params$learning_rate-0.1074626), TOLERANCE)
-            expect_equal(opt_params$best_iter, 7)
-            expect_lt(abs(opt_params$best_score-0.09471095), TOLERANCE)
-            # Parameter tuning: can catch errors
-            search_space = list("learning_rate" = c(-1,1))
-            crit = makeMBOInfillCritCB() # other criterion options: makeMBOInfillCritEI()
-            set.seed(4)
-            expect_error({
-              opt_params <- tune.pars.bayesian.optimization(search_space = search_space, params = other_params, n_iter = 2,
-                                                            data = dtrain, gp_model = gp_model,
-                                                            nfold = 5, nrounds = 1000, early_stopping_rounds = 10,
-                                                            metric = "l2", crit = crit, cv_seed = 4, verbose_eval = 0)
-            })
-            # Using 'test_neg_log_likelihood' as metric
-            search_space = list("learning_rate" = c(0.1,1))
-            crit = makeMBOInfillCritCB() # other criterion options: makeMBOInfillCritEI()
-            set.seed(4)
-            opt_params <- tune.pars.bayesian.optimization(search_space = search_space, params = other_params, n_iter = 2,
-                                                          data = dtrain, gp_model = gp_model,
-                                                          nfold = 5, nrounds = 1000, early_stopping_rounds = 10,
-                                                          metric = "test_neg_log_likelihood", crit = crit, cv_seed = 4, verbose_eval = 0)
-            expect_lt(abs(opt_params$best_params$learning_rate-0.1726872), TOLERANCE)
-            expect_equal(opt_params$best_iter, 5)
-            expect_lt(abs(opt_params$best_score-0.3935934), TOLERANCE)
-          }
         
           ## Prediction when having only one grouped random effect
           group_1 <- rep(1,ntrain) # grouping variable
@@ -644,6 +606,451 @@ if(Sys.getenv("NO_GPBOOST_ALGO_TESTS") != "NO_GPBOOST_ALGO_TESTS"){
                          verbose = 0,
                          leaves_newton_update = FALSE)
         })
+      }
+    })
+
+    test_that("Early stopping sets the parameters of the gp_model to those of the best iteration", {
+
+      ntrain <- ntest <- 500
+      n <- ntrain + ntest
+      sim_data <- sim_friedman3(n=n, n_irrelevant=5)
+      m <- 50
+      group <- rep(1,ntrain)
+      for(i in 1:m) group[((i-1)*ntrain/m+1):(i*ntrain/m)] <- i
+      group <- c(group, group)
+      b1 <- sqrt(0.5) * qnorm(sim_rand_unif(n=m, init_c=0.542))
+      eta <- sim_data$f / 4 + b1[group]
+      X_train <- sim_data$X[1:ntrain,]
+      X_test <- sim_data$X[1:ntest + ntrain,]
+      group_train <- group[1:ntrain]
+      group_test <- group[1:ntest + ntrain]
+      # These tests compare models of different trainings. LightGBM otherwise chooses row-wise or column-wise histograms
+      #   by timing both, which can change the splits slightly
+      params_bst <- list(learning_rate = 0.05, max_depth = 6, min_data_in_leaf = 5, verbose = 0, force_col_wise = TRUE)
+      for (likelihood in c("gaussian", "gamma")) {
+        params_lik <- params_bst
+        if (likelihood == "gaussian") {
+          y <- eta + 0.5 * qnorm(sim_rand_unif(n=n, init_c=0.756))
+          params_lik$objective <- "regression_l2"
+        } else {
+          y <- qgamma(sim_rand_unif(n=n, init_c=0.756), scale = exp(eta) / 2, shape = 2)
+        }
+        y_train <- y[1:ntrain]
+        y_test <- y[1:ntest + ntrain]
+        dtrain <- gpb.Dataset(data = X_train, label = y_train)
+        valids <- list(test = gpb.Dataset.create.valid(dtrain, data = X_test, label = y_test))
+        gp_model <- GPModel(group_data = group_train, likelihood = likelihood)
+        set_prediction_data(gp_model, group_data_pred = group_test)
+        bst <- gpb.train(data = dtrain, gp_model = gp_model, nrounds = 100, params = params_lik,
+                         valids = valids, early_stopping_rounds = 5, verbose = 0,
+                         use_gp_model_for_validation = TRUE, metric = "test_neg_log_likelihood")
+        expect_lt(bst$best_iter, bst$current_iter())
+        # The same parameters and predictions as when training stops at the best iteration
+        gp_model_best <- GPModel(group_data = group_train, likelihood = likelihood)
+        bst_best <- gpb.train(data = dtrain, gp_model = gp_model_best, nrounds = bst$best_iter,
+                              params = params_lik, verbose = 0)
+        expect_lt(sum(abs(gp_model$get_cov_pars() - gp_model_best$get_cov_pars())), TOLERANCE_STRICT)
+        if (likelihood == "gamma") {
+          expect_lt(sum(abs(gp_model$get_aux_pars() - gp_model_best$get_aux_pars())), TOLERANCE_STRICT)
+        }
+        pred <- predict(bst, data = X_test, group_data_pred = group_test, pred_latent = FALSE, predict_var = TRUE)
+        pred_best <- predict(bst_best, data = X_test, group_data_pred = group_test, pred_latent = FALSE, predict_var = TRUE)
+        expect_lt(sum(abs(pred$response_mean - pred_best$response_mean)), TOLERANCE_STRICT)
+        expect_lt(sum(abs(pred$response_var - pred_best$response_var)), TOLERANCE_STRICT)
+        if (likelihood == "gaussian") {
+          # The validation score of the best iteration is the score of the predictions of the returned model
+          nll <- 0.5 * mean((y_test - pred$response_mean)^2 / pred$response_var + log(pred$response_var * 2 * pi))
+          expect_lt(abs(bst$best_score - nll), TOLERANCE_STRICT)
+        }
+        # The models of the folds of a cross-validation use the best iteration as well
+        folds <- list(seq(1, ntrain, by = 2), seq(2, ntrain, by = 2))
+        cvbst <- gpb.cv(params = params_lik, data = gpb.Dataset(data = X_train, label = y_train),
+                        gp_model = GPModel(group_data = group_train, likelihood = likelihood),
+                        nrounds = 100, folds = folds, early_stopping_rounds = 5,
+                        use_gp_model_for_validation = TRUE, metric = "test_neg_log_likelihood", verbose = 0)
+        expect_lt(cvbst$best_iter, cvbst$boosters[[1]]$booster$current_iter())
+        cvbst_best <- gpb.cv(params = params_lik, data = gpb.Dataset(data = X_train, label = y_train),
+                             gp_model = GPModel(group_data = group_train, likelihood = likelihood),
+                             nrounds = cvbst$best_iter, folds = folds,
+                             use_gp_model_for_validation = TRUE, metric = "test_neg_log_likelihood", verbose = 0)
+        for (k in seq_along(folds)) {
+          fold_bst <- cvbst$boosters[[k]]$booster
+          fold_bst_best <- cvbst_best$boosters[[k]]$booster
+          expect_equal(fold_bst$best_iter, cvbst$best_iter)
+          expect_equal(fold_bst_best$best_iter, -1L)
+          expect_lt(sum(abs(fold_bst$.__enclos_env__$private$gp_model$get_cov_pars() -
+                              fold_bst_best$.__enclos_env__$private$gp_model$get_cov_pars())), TOLERANCE_STRICT)
+          pred <- predict(fold_bst, data = X_train[folds[[k]], ], group_data_pred = group_train[folds[[k]]],
+                          pred_latent = FALSE, predict_var = TRUE)
+          pred_best <- predict(fold_bst_best, data = X_train[folds[[k]], ], group_data_pred = group_train[folds[[k]]],
+                               pred_latent = FALSE, predict_var = TRUE)
+          expect_lt(sum(abs(pred$response_mean - pred_best$response_mean)), TOLERANCE_STRICT)
+          expect_lt(sum(abs(pred$response_var - pred_best$response_var)), TOLERANCE_STRICT)
+        }
+      }
+      # Without early stopping, all iterations are used, also when there are validation data
+      gp_model <- GPModel(group_data = group_train, likelihood = likelihood)
+      set_prediction_data(gp_model, group_data_pred = group_test)
+      bst <- gpb.train(data = dtrain, gp_model = gp_model, nrounds = 20, params = params_lik, verbose = 0,
+                       valids = valids, use_gp_model_for_validation = TRUE, metric = "test_neg_log_likelihood")
+      expect_equal(bst$best_iter, -1L)
+      test_scores <- unlist(bst$record_evals[["test"]][[1]][["eval"]])
+      expect_equal(bst$best_score, test_scores[[20]])
+    })
+
+    test_that("The parameters of the gp_model are those of the iteration whose trees are used", {
+
+      ntrain <- ntest <- 500
+      n <- ntrain + ntest
+      sim_data <- sim_friedman3(n=n, n_irrelevant=5)
+      m <- 50
+      group <- rep(1,ntrain)
+      for(i in 1:m) group[((i-1)*ntrain/m+1):(i*ntrain/m)] <- i
+      group <- c(group, group)
+      b1 <- sqrt(0.5) * qnorm(sim_rand_unif(n=m, init_c=0.542))
+      eta <- sim_data$f / 4 + b1[group]
+      X_train <- sim_data$X[1:ntrain,]
+      X_test <- sim_data$X[1:ntest + ntrain,]
+      group_train <- group[1:ntrain]
+      group_test <- group[1:ntest + ntrain]
+      # These tests compare models of different trainings. LightGBM otherwise chooses row-wise or column-wise histograms
+      #   by timing both, which can change the splits slightly
+      params_bst <- list(learning_rate = 0.05, max_depth = 6, min_data_in_leaf = 5, verbose = 0, force_col_wise = TRUE)
+      folds <- list(seq(1, ntrain, by = 2), seq(2, ntrain, by = 2))
+      for (likelihood in c("gaussian", "gamma")) {
+        params_lik <- params_bst
+        if (likelihood == "gaussian") {
+          y <- eta + 0.5 * qnorm(sim_rand_unif(n=n, init_c=0.756))
+          params_lik$objective <- "regression_l2"
+        } else {
+          y <- qgamma(sim_rand_unif(n=n, init_c=0.756), scale = exp(eta) / 2, shape = 2)
+        }
+        y_train <- y[1:ntrain]
+        y_test <- y[1:ntest + ntrain]
+        dtrain <- gpb.Dataset(data = X_train, label = y_train)
+        valids <- list(test = gpb.Dataset.create.valid(dtrain, data = X_test, label = y_test))
+        gp_model <- GPModel(group_data = group_train, likelihood = likelihood)
+        set_prediction_data(gp_model, group_data_pred = group_test)
+        bst <- gpb.train(data = dtrain, gp_model = gp_model, nrounds = 100, params = params_lik,
+                         valids = valids, early_stopping_rounds = 5, verbose = 0,
+                         use_gp_model_for_validation = TRUE, metric = "test_neg_log_likelihood")
+        num_iter <- bst$current_iter()
+        best_iter <- bst$best_iter
+        best_score <- bst$best_score
+        expect_lt(best_iter, num_iter)
+        cov_pars_best <- gp_model$get_cov_pars()
+        pred_best <- predict(bst, data = X_test, group_data_pred = group_test, pred_latent = FALSE, predict_var = TRUE)
+        expect_same_as_best <- function() {
+          expect_lt(sum(abs(gp_model$get_cov_pars() - cov_pars_best)), TOLERANCE_STRICT)
+          pred <- predict(bst, data = X_test, group_data_pred = group_test, pred_latent = FALSE, predict_var = TRUE)
+          expect_lt(sum(abs(pred$response_mean - pred_best$response_mean)), TOLERANCE_STRICT)
+          expect_lt(sum(abs(pred$response_var - pred_best$response_var)), TOLERANCE_STRICT)
+        }
+        gp_model_all <- GPModel(group_data = group_train, likelihood = likelihood)
+        bst_all <- gpb.train(data = dtrain, gp_model = gp_model_all, nrounds = num_iter, params = params_lik, verbose = 0)
+        pred_all <- predict(bst_all, data = X_test, group_data_pred = group_test, pred_latent = FALSE, predict_var = TRUE)
+        # Predictions with all iterations are those of the model trained for all iterations
+        pred <- predict(bst, data = X_test, group_data_pred = group_test, num_iteration = num_iter,
+                        pred_latent = FALSE, predict_var = TRUE)
+        expect_lt(sum(abs(pred$response_mean - pred_all$response_mean)), TOLERANCE_STRICT)
+        expect_lt(sum(abs(pred$response_var - pred_all$response_var)), TOLERANCE_STRICT)
+        expect_same_as_best()
+        if (likelihood != "gaussian") {
+          # Training data random effects use the best iteration by default
+          re_best <- predict_training_data_random_effects(bst, predict_var = TRUE, num_iteration = best_iter)
+          re <- predict_training_data_random_effects(bst, predict_var = TRUE)
+          expect_lt(sum(abs(as.matrix(re) - as.matrix(re_best))), TOLERANCE_STRICT)
+          re_all <- predict_training_data_random_effects(bst_all, predict_var = TRUE)
+          re <- predict_training_data_random_effects(bst, predict_var = TRUE, num_iteration = num_iter)
+          expect_lt(sum(abs(as.matrix(re) - as.matrix(re_all))), TOLERANCE_STRICT)
+          expect_same_as_best()
+        }
+        # A model saved with all iterations has the parameters of the last iteration
+        bst_loaded <- gpb.load(model_str = bst$save_model_to_string(num_iteration = num_iter))
+        gp_model_loaded <- bst_loaded$.__enclos_env__$private$gp_model
+        expect_lt(sum(abs(gp_model_loaded$get_cov_pars() - gp_model_all$get_cov_pars())), TOLERANCE_STRICT)
+        if (likelihood == "gamma") {
+          expect_lt(sum(abs(gp_model_loaded$get_aux_pars() - gp_model_all$get_aux_pars())), TOLERANCE_STRICT)
+        }
+        pred <- predict(bst_loaded, data = X_test, group_data_pred = group_test, pred_latent = FALSE, predict_var = TRUE)
+        # A loaded model finds the mode for non-Gaussian likelihoods anew, starting from zero, which changes the
+        #   predictions in about the eighth digit (relative deviations of 1e-8 for the gamma likelihood)
+        expect_equal(pred$response_mean, pred_all$response_mean, tolerance = 1e-6)
+        expect_equal(pred$response_var, pred_all$response_var, tolerance = 1e-6)
+        expect_same_as_best()
+        # A model saved with the raw data has the parameters of all iterations, also when it is saved again after loading
+        bst_loaded <- gpb.load(model_str = bst$save_model_to_string(num_iteration = num_iter, save_raw_data = TRUE))
+        bst_loaded <- gpb.load(model_str = bst_loaded$save_model_to_string(save_raw_data = TRUE))
+        for (num_iteration in c(best_iter, num_iter - 1L, num_iter)) {
+          pred <- predict(bst, data = X_test, group_data_pred = group_test, num_iteration = num_iteration,
+                          pred_latent = FALSE, predict_var = TRUE)
+          pred_loaded <- predict(bst_loaded, data = X_test, group_data_pred = group_test, num_iteration = num_iteration,
+                                 pred_latent = FALSE, predict_var = TRUE)
+          expect_equal(pred_loaded$response_mean, pred$response_mean, tolerance = 1e-6)
+          expect_equal(pred_loaded$response_var, pred$response_var, tolerance = 1e-6)
+        }
+        expect_lt(sum(abs(bst_loaded$.__enclos_env__$private$gp_model$get_cov_pars() - gp_model_all$get_cov_pars())),
+                  TOLERANCE_STRICT)
+        # A loaded model saved with fewer iterations has the parameters of the last of them. The covariance parameters
+        #   of the last of all iterations were saved
+        for (save_raw_data in c(TRUE, FALSE)) {
+          bst_prefix <- gpb.load(model_str = bst_loaded$save_model_to_string(num_iteration = best_iter,
+                                                                            save_raw_data = save_raw_data))
+          pred_prefix <- predict(bst_prefix, data = X_test, group_data_pred = group_test, pred_latent = FALSE,
+                                 predict_var = TRUE)
+          expect_equal(pred_prefix$response_mean, pred_best$response_mean, tolerance = 1e-6)
+          expect_equal(pred_prefix$response_var, pred_best$response_var, tolerance = 1e-6)
+        }
+        expect_same_as_best()
+        # The evaluation after training is that of the last iteration, also after predictions with other iterations
+        test_scores <- unlist(bst$record_evals[["test"]][[1]][["eval"]])
+        expect_lt(abs(bst$eval_valid()[[1L]]$value - test_scores[[num_iter]]), TOLERANCE_STRICT)
+        pred <- predict(bst, data = X_test, group_data_pred = group_test, num_iteration = 2L,
+                        pred_latent = FALSE, predict_var = TRUE)
+        expect_lt(abs(bst$eval_valid()[[1L]]$value - test_scores[[num_iter]]), TOLERANCE_STRICT)
+        expect_same_as_best()
+        expect_lt(abs(bst$eval_valid()[[1L]]$value - test_scores[[num_iter]]), TOLERANCE_STRICT)
+        gp_model_no_es <- GPModel(group_data = group_train, likelihood = likelihood)
+        set_prediction_data(gp_model_no_es, group_data_pred = group_test)
+        bst_no_es <- gpb.train(data = dtrain, gp_model = gp_model_no_es, nrounds = 10, params = params_lik,
+                               valids = valids, verbose = 0, use_gp_model_for_validation = TRUE,
+                               metric = "test_neg_log_likelihood")
+        test_scores_no_es <- unlist(bst_no_es$record_evals[["test"]][[1]][["eval"]])
+        for (num_iteration in c(2L, 10L)) {
+          pred <- predict(bst_no_es, data = X_test, group_data_pred = group_test, num_iteration = num_iteration,
+                          pred_latent = FALSE, predict_var = TRUE)
+          expect_lt(abs(bst_no_es$eval_valid()[[1L]]$value - test_scores_no_es[[10L]]), TOLERANCE_STRICT)
+        }
+        # Without 'num_iteration', all trees from 'start_iteration' are used if 'start_iteration' > 0
+        pred <- predict(bst, data = X_test, start_iteration = 2L, ignore_gp_model = TRUE, pred_latent = TRUE)
+        pred_all_trees <- predict(bst, data = X_test, start_iteration = 2L, num_iteration = -1L,
+                                  ignore_gp_model = TRUE, pred_latent = TRUE)
+        expect_equal(pred, pred_all_trees)
+        # Training continues from the last iteration
+        bst$update()
+        gp_model_all1 <- GPModel(group_data = group_train, likelihood = likelihood)
+        bst_all1 <- gpb.train(data = dtrain, gp_model = gp_model_all1, nrounds = num_iter + 1, params = params_lik, verbose = 0)
+        expect_lt(sum(abs(gp_model$get_cov_pars() - gp_model_all1$get_cov_pars())), TOLERANCE_STRICT)
+        pred <- predict(bst, data = X_test, group_data_pred = group_test, num_iteration = num_iter + 1,
+                        pred_latent = FALSE, predict_var = TRUE)
+        pred_all1 <- predict(bst_all1, data = X_test, group_data_pred = group_test, pred_latent = FALSE, predict_var = TRUE)
+        expect_lt(sum(abs(pred$response_mean - pred_all1$response_mean)), TOLERANCE_STRICT)
+        expect_lt(sum(abs(pred$response_var - pred_all1$response_var)), TOLERANCE_STRICT)
+        # Early stopping by a callback in 'callbacks'
+        gp_model_cb <- GPModel(group_data = group_train, likelihood = likelihood)
+        set_prediction_data(gp_model_cb, group_data_pred = group_test)
+        cb_es <- gpboost:::cb.early.stop(stopping_rounds = 5, first_metric_only = TRUE, verbose = FALSE)
+        bst_cb <- gpb.train(data = dtrain, gp_model = gp_model_cb, nrounds = 100, params = params_lik,
+                            valids = valids, callbacks = list(cb_es), verbose = 0,
+                            use_gp_model_for_validation = TRUE, metric = "test_neg_log_likelihood")
+        expect_equal(bst_cb$best_iter, best_iter)
+        expect_equal(bst_cb$best_score, best_score)
+        expect_lt(sum(abs(gp_model_cb$get_cov_pars() - cov_pars_best)), TOLERANCE_STRICT)
+        cvbst <- gpb.cv(params = params_lik, data = gpb.Dataset(data = X_train, label = y_train),
+                        gp_model = GPModel(group_data = group_train, likelihood = likelihood),
+                        nrounds = 100, folds = folds, early_stopping_rounds = 5,
+                        use_gp_model_for_validation = TRUE, metric = "test_neg_log_likelihood", verbose = 0)
+        cb_es <- gpboost:::cb.early.stop(stopping_rounds = 5, first_metric_only = TRUE, verbose = FALSE)
+        cvbst_cb <- gpb.cv(params = params_lik, data = gpb.Dataset(data = X_train, label = y_train),
+                           gp_model = GPModel(group_data = group_train, likelihood = likelihood),
+                           nrounds = 100, folds = folds, callbacks = list(cb_es),
+                           use_gp_model_for_validation = TRUE, metric = "test_neg_log_likelihood", verbose = 0)
+        expect_equal(cvbst_cb$best_iter, cvbst$best_iter)
+        for (k in seq_along(folds)) {
+          fold_bst <- cvbst$boosters[[k]]$booster
+          fold_bst_cb <- cvbst_cb$boosters[[k]]$booster
+          expect_equal(fold_bst_cb$best_iter, cvbst$best_iter)
+          expect_lt(sum(abs(fold_bst_cb$.__enclos_env__$private$gp_model$get_cov_pars() -
+                              fold_bst$.__enclos_env__$private$gp_model$get_cov_pars())), TOLERANCE_STRICT)
+        }
+        # With several metrics, the best iteration is the one of the first metric on the first validation data, also
+        #   when another metric stops the training
+        expect_best_iter_of_first_metric <- function(model, evals) {
+          scores <- unlist(evals[[1L]][["eval"]])
+          expect_equal(model$best_iter, which.min(scores))
+          expect_equal(model$best_score, min(scores))
+        }
+        metrics <- c("test_neg_log_likelihood", "mse")
+        gp_model_2m <- GPModel(group_data = group_train, likelihood = likelihood)
+        set_prediction_data(gp_model_2m, group_data_pred = group_test)
+        bst_2m <- gpb.train(data = dtrain, gp_model = gp_model_2m, nrounds = 100, params = params_lik,
+                            valids = valids, early_stopping_rounds = 5, verbose = 0,
+                            use_gp_model_for_validation = TRUE, metric = metrics)
+        expect_best_iter_of_first_metric(bst_2m, bst_2m$record_evals[["test"]])
+        gp_model_2m <- GPModel(group_data = group_train, likelihood = likelihood)
+        set_prediction_data(gp_model_2m, group_data_pred = group_test)
+        cb_es <- gpboost:::cb.early.stop(stopping_rounds = 5, first_metric_only = FALSE, verbose = FALSE)
+        bst_2m_cb <- gpb.train(data = dtrain, gp_model = gp_model_2m, nrounds = 100, params = params_lik,
+                               valids = valids, callbacks = list(cb_es), verbose = 0,
+                               use_gp_model_for_validation = TRUE, metric = metrics)
+        expect_equal(bst_2m_cb$best_iter, bst_2m$best_iter)
+        expect_equal(bst_2m_cb$best_score, bst_2m$best_score)
+        cvbst_2m <- gpb.cv(params = params_lik, data = gpb.Dataset(data = X_train, label = y_train),
+                           gp_model = GPModel(group_data = group_train, likelihood = likelihood),
+                           nrounds = 100, folds = folds, early_stopping_rounds = 5,
+                           use_gp_model_for_validation = TRUE, metric = metrics, verbose = 0)
+        expect_best_iter_of_first_metric(cvbst_2m, cvbst_2m$record_evals[["valid"]])
+      }
+    })
+
+    test_that("Iterations without a split do not change the parameters of the gp_model", {
+
+      # The iterations stop when no split has a gain of at least 'min_gain_to_split'. 'Boosting()' estimates the
+      #   parameters in these iterations as well, also before the tree with Nesterov acceleration. In the settings
+      #   below, no later iteration finds a split again (with Nesterov acceleration, this happens for the gamma
+      #   likelihood, as the momentum changes the scores)
+      n <- 500
+      m <- 50
+      group <- rep(1:m, each = n / m)
+      x <- matrix(sim_rand_unif(n = n, init_c = 0.4211), ncol = 1)
+      b <- sqrt(0.5) * qnorm(sim_rand_unif(n = m, init_c = 0.542))
+      eta <- 2 * (x[, 1] > 0.5) + b[group]
+      settings <- list(list(likelihood = "gaussian", nesterov = TRUE, min_gain = 100),
+                       list(likelihood = "gamma", nesterov = FALSE, min_gain = 1))
+      for (setting in settings) {
+        if (setting$likelihood == "gaussian") {
+          y <- eta + 0.5 * qnorm(sim_rand_unif(n = n, init_c = 0.756))
+        } else {
+          y <- qgamma(sim_rand_unif(n = n, init_c = 0.756), scale = exp(eta) / 2, shape = 2)
+        }
+        params <- list(learning_rate = 0.5, max_depth = 1, min_data_in_leaf = 20, min_gain_to_split = setting$min_gain,
+                       use_nesterov_acc = setting$nesterov, verbose = 0, force_col_wise = TRUE)
+        if (setting$likelihood == "gaussian") {
+          params$objective <- "regression_l2"
+        }
+        gp_model <- GPModel(group_data = group, likelihood = setting$likelihood)
+        bst <- gpb.train(data = gpb.Dataset(data = x, label = y), gp_model = gp_model, nrounds = 30,
+                         params = params, verbose = 0)
+        num_iter <- bst$current_iter()
+        expect_lt(num_iter, 30)
+        gp_model_iter <- GPModel(group_data = group, likelihood = setting$likelihood)
+        bst_iter <- gpb.train(data = gpb.Dataset(data = x, label = y), gp_model = gp_model_iter, nrounds = num_iter,
+                              params = params, verbose = 0)
+        expect_equal(bst_iter$current_iter(), num_iter)
+        expect_lt(sum(abs(gp_model$get_cov_pars() - gp_model_iter$get_cov_pars())), TOLERANCE_STRICT)
+        if (setting$likelihood == "gamma") {
+          expect_lt(sum(abs(gp_model$get_aux_pars() - gp_model_iter$get_aux_pars())), TOLERANCE_STRICT)
+        }
+      }
+    })
+
+    test_that("The gp_model of the current iteration is restored after a rollback, a first iteration without a split, and a likelihood evaluation", {
+
+      n <- 500
+      m <- 50
+      group <- rep(1:m, each = n / m)
+      x <- matrix(sim_rand_unif(n = 2 * n, init_c = 0.4211), ncol = 2)
+      b <- sqrt(0.5) * qnorm(sim_rand_unif(n = m, init_c = 0.542))
+      eta <- sin(3 * x[, 1]) + b[group]
+      tr <- seq(1, n, by = 2)
+      va <- seq(2, n, by = 2)
+      for (likelihood in c("gaussian", "gamma")) {
+        params <- list(learning_rate = 0.2, max_depth = 2, min_data_in_leaf = 5, verbose = 0, force_col_wise = TRUE)
+        if (likelihood == "gaussian") {
+          y <- eta + 0.5 * qnorm(sim_rand_unif(n = n, init_c = 0.756))
+          params$objective <- "regression_l2"
+        } else {
+          y <- qgamma(sim_rand_unif(n = n, init_c = 0.756), scale = exp(eta) / 2, shape = 2)
+        }
+        train_booster <- function(params) {
+          dtrain <- gpb.Dataset(data = x[tr, ], label = y[tr])
+          valids <- list(test = gpb.Dataset.create.valid(dtrain, data = x[va, ], label = y[va]))
+          gp_model <- GPModel(group_data = group[tr], likelihood = likelihood)
+          set_prediction_data(gp_model, group_data_pred = group[va])
+          gpb.train(data = dtrain, gp_model = gp_model, nrounds = 5, params = params, valids = valids, verbose = 0,
+                    use_gp_model_for_validation = TRUE, metric = "test_neg_log_likelihood")
+        }
+        # Training after a rollback is the same with and without a prediction and an evaluation before the next iteration
+        bst <- train_booster(params)
+        bst_ref <- train_booster(params)
+        bst$rollback_one_iter()
+        bst_ref$rollback_one_iter()
+        predict(bst, data = x[va, ], group_data_pred = group[va], pred_latent = FALSE)
+        bst$eval_valid()
+        bst$update()
+        bst_ref$update()
+        pred <- predict(bst, data = x[va, ], group_data_pred = group[va], pred_latent = FALSE)
+        pred_ref <- predict(bst_ref, data = x[va, ], group_data_pred = group[va], pred_latent = FALSE)
+        expect_lt(sum(abs(pred$response_mean - pred_ref$response_mean)), TOLERANCE_STRICT)
+        # A prediction does not change the evaluation if the first iteration has no split and its constant trees are kept
+        params_no_split <- params
+        params_no_split$min_gain_to_split <- 1e12
+        bst <- train_booster(params_no_split)
+        expect_equal(bst$current_iter(), 1L)
+        eval_before <- bst$eval_valid()[[1L]]$value
+        predict(bst, data = x[va, ], group_data_pred = group[va], pred_latent = FALSE, predict_var = TRUE)
+        expect_lt(abs(bst$eval_valid()[[1L]]$value - eval_before), TOLERANCE_STRICT)
+        # An evaluation of the likelihood for other response data does not change the response data of the boosting
+        if (likelihood == "gamma") {
+          bst <- train_booster(params)
+          eval_before <- bst$eval_valid()[[1L]]$value
+          gp_model <- bst$.__enclos_env__$private$gp_model
+          fixed_effects <- predict(bst, data = x[tr, ], ignore_gp_model = TRUE, pred_latent = TRUE)
+          gp_model$neg_log_likelihood(cov_pars = gp_model$get_cov_pars(), y = 3 * y[tr], fixed_effects = fixed_effects)
+          expect_lt(abs(bst$eval_valid()[[1L]]$value - eval_before), TOLERANCE_STRICT)
+        }
+      }
+    })
+
+    test_that("The GPBoost algorithm with maxit = 0 is the same as without training the covariance parameters", {
+      # With maxit = 0, the estimation in a boosting iteration neither factorizes the covariance matrix nor calculates
+      #   the mode, and the training stopped with an error. Further, the initial intercept and the step length were
+      #   not estimated
+      n <- 300
+      m <- 30
+      group <- rep(1:m, each = n / m)
+      x <- matrix(sim_rand_unif(n = 2 * n, init_c = 0.3172), ncol = 2)
+      b <- 0.5 * qnorm(sim_rand_unif(n = m, init_c = 0.6481))
+      eta <- 2 * x[, 1] - 1 + b[group]
+      x_pred <- matrix(c(0.1, 0.5, 0.9, 0.4, 0.2, 0.7), ncol = 2)
+      for (likelihood in c("gaussian", "bernoulli_logit")) {
+        if (likelihood == "gaussian") {
+          y <- eta + 0.3 * qnorm(sim_rand_unif(n = n, init_c = 0.2753))
+          init_cov_pars <- c(0.1, 0.3)
+        } else {
+          y <- as.numeric(sim_rand_unif(n = n, init_c = 0.2753) < plogis(eta))
+          init_cov_pars <- 0.3
+        }
+        for (line_search_step_length in c(FALSE, TRUE)) {
+          pred <- list()
+          for (variant in c("maxit_0_trained", "maxit_0", "default_maxit")) {
+            gp_model <- GPModel(group_data = group, likelihood = likelihood)
+            params <- list(init_cov_pars = init_cov_pars)
+            if (variant != "default_maxit") {
+              params$maxit <- 0
+            }
+            gp_model$set_optim_params(params = params)
+            bst <- gpboost(data = x, label = y, gp_model = gp_model, nrounds = 10, learning_rate = 0.1, max_depth = 3,
+                           min_data_in_leaf = 10, line_search_step_length = line_search_step_length, verbose = 0,
+                           train_gp_model_cov_pars = (variant == "maxit_0_trained"))
+            pred[[variant]] <- predict(bst, data = x_pred, group_data_pred = c(1, 2, 3), pred_latent = TRUE)
+          }
+          for (variant in c("maxit_0_trained", "maxit_0")) {
+            expect_lt(sum(abs(pred[[variant]]$fixed_effect - pred$default_maxit$fixed_effect)), TOLERANCE_STRICT)
+            expect_lt(sum(abs(pred[[variant]]$random_effect_mean - pred$default_maxit$random_effect_mean)), TOLERANCE_STRICT)
+          }
+        }
+      }
+    })
+
+    test_that("The GPBoost algorithm does not change fixed parameters of the Gneiting covariance functions on a bound", {
+      # Without training the covariance parameters, alpha = 1 and beta = 0 (and gamma = 1) were moved into the interior of
+      #   their ranges as initial values of an estimation
+      n <- 120
+      coords <- cbind(floor(8 * sim_rand_unif(n = n, init_c = 0.4127)), 16 * sim_rand_unif(n = n, init_c = 0.7391))
+      x <- matrix(sim_rand_unif(n = 2 * n, init_c = 0.2368), ncol = 2)
+      y <- as.numeric(sim_rand_unif(n = n, init_c = 0.5914) < plogis(2 * x[, 1] - 1))
+      cov_pars_all <- list(space_time_gneiting = c(1, 0.7, 2, 1, 1.5, 0, 0.5),
+                           space_time_gneiting_powered_exponential = c(1, 0.7, 2, 1, 1, 0, 0.5))
+      for (cov_function in names(cov_pars_all)) {
+        cov_pars <- cov_pars_all[[cov_function]]
+        for (maxit in c(0, 20)) {
+          gp_model <- GPModel(gp_coords = coords, cov_function = cov_function, likelihood = "bernoulli_logit")
+          gp_model$set_optim_params(params = list(maxit = maxit, init_cov_pars = cov_pars))
+          capture.output( bst <- gpboost(data = x, label = y, gp_model = gp_model, nrounds = 3, learning_rate = 0.15,
+                                         min_data_in_leaf = 8, verbose = 0, train_gp_model_cov_pars = FALSE), file = 'NUL')
+          expect_equal(as.vector(gp_model$get_cov_pars()), cov_pars)
+        }
       }
     })
 

@@ -25,7 +25,7 @@
 #' \strong{Continuous response: y in (-inf, inf)}
 #' \itemize{
 #' \item{ "gaussian": Gaussian likelihood }
-#' \item{ "t": t-distribution (e.g., for robust regression). The default approximation is Fisher-Laplace, i.e., the Fisher information is used instead of the observed Hessian in the Laplace approximation of the marginal likelihood. }
+#' \item{ "t": t-distribution (e.g., for robust regression). The default approximation is Fisher-Laplace, i.e., the Fisher information is used instead of the observed Hessian in the Laplace approximation of the marginal likelihood. For small data sets or data with little noise, this approximation can favor fits that interpolate the data, with df below 2 and a scale close to zero. The likelihood "t_fisher_laplace_combined" uses the Fisher information for finding the mode and the observed Hessian for the log-determinant (the usual Laplace approximation) and does not have this tendency. Some iterative methods do not allow a negative Hessian. In this case, use \code{matrix_inversion_method = "cholesky"}. }
 #' \item{ "t_fix_df": t-distribution with the degrees-of-freedom (df) held fixed and not estimated
 #' \itemize{ \item{ The degrees-of-freedom (df) can be set via the \code{likelihood_additional_param} parameter. The default is df = 2 }}
 #' }
@@ -37,13 +37,9 @@
 #' \itemize{ \item{ experimental: the log-likelihood is not differentiable at the kinks where 'y_i' equals the location parameter, and the
 #' quasi-Newton mode finding can therefore stall at a point that is not the exact posterior mode. Appending "_ssn_alm", for example
 #' "quantile_regression_ssn_alm", enables an exact check of the (non-smooth) optimality conditions after the mode finding and, if the check
-#' fails, a refinement of the mode with a semismooth Newton method applied to the subproblems of an augmented Lagrangian method.
-#' This makes the approximate marginal likelihood a well-defined function of the parameters, i.e., independent of the path taken by the
-#' optimizer and of the number of threads, at the price of additional linear solves during mode finding. This matters for standard errors
-#' and for likelihood-based model comparison, but it does not necessarily improve predictive accuracy; increasing
-#' \code{max_num_restarts_lbfgs} can be a cheaper way of avoiding poor optima.
-#' Appending "_admm_ssn_alm" instead warm starts the refinement with an ADMM phase, which typically halves its cost when
-#' \code{matrix_inversion_method = "cholesky"} and is not recommended for iterative methods }}
+#' fails, a refinement of the mode with a semismooth Newton method applied to the subproblems of an augmented Lagrangian method (SSN-ALM).
+#' Appending "_admm_ssn_alm" additionally runs an alternating direction method of multipliers (ADMM) phase before the SSN-ALM, which
+#' typically halves its cost when \code{matrix_inversion_method = "cholesky"} and is not recommended for iterative methods }}
 #' }
 #' \item{ "gaussian_heteroscedastic": Gaussian likelihood where the mean is related to fixed and random effects and
 #' the log-error variance is related to fixed effects only (linear predictor or GPBoost algorithm). The estimated coefficients of the
@@ -73,8 +69,8 @@
 #'
 #' \strong{Non-negative continuous / semicontinuous response: y in [0, inf) with point mass at 0}
 #' \itemize{
-#' \item{ "tweedie": Compound Poisson--Gamma Tweedie likelihood with a log link, variance phi * mu^p, and 1.01 < p < 1.99. The dispersion phi and power p are estimated }
-#' \item{ "tweedie_fixed_p": The same Tweedie likelihood with p fixed through \code{likelihood_additional_param}; only phi is estimated. The fixed power must satisfy 1.01 < p < 1.99 }
+#' \item{ "tweedie": Compound Poisson--Gamma Tweedie likelihood with a log link, variance phi * mu^p, and 1.001 < p < 1.999. The dispersion phi and power p are estimated }
+#' \item{ "tweedie_fixed_p": The same Tweedie likelihood with p fixed through \code{likelihood_additional_param}; only phi is estimated. The fixed power must satisfy 1.001 < p < 1.999 }
 #' \item{ "tweedie_joint", "tweedie_joint_fixed_p": The same Tweedie model, but the observed number of events (e.g., claims) N, given in the first
 #' column of \code{additional_likelihood_data}, is used jointly with the aggregate response y. The likelihood is the joint density of (y, N) of the
 #' compound Poisson--Gamma representation, N ~ Poisson(mu^(2-p) / (phi * (2-p))) and y | N = n ~ Gamma(n * (2-p) / (p-1), scale = phi * (p-1) * mu^(p-1)),
@@ -193,7 +189,7 @@
 #' \itemize{
 #' \item{ df = 2 for likelihood = "t_fix_df" }
 #' \item{ No default is used for likelihood = "asymmetric_laplace"; a quantile strictly between 0 and 1 is required }
-#' \item{ No default is used for the Tweedie likelihoods with a fixed power ("tweedie_fixed_p" and the other "_fixed_p" variants); a power strictly between 1.01 and 1.99 is required }
+#' \item{ No default is used for the Tweedie likelihoods with a fixed power ("tweedie_fixed_p" and the other "_fixed_p" variants); a power strictly between 1.001 and 1.999 is required }
 #' }
 #' @param group_data A \code{vector} or \code{matrix} whose columns are categorical grouping variables. 
 #' The elements being group levels defining grouped random effects.
@@ -219,16 +215,26 @@
 #' @param cov_function A \code{string} specifying the covariance function for the Gaussian process. 
 #' Available options:
 #' \itemize{
-#' \item{ "matern": Matern covariance function with the smoothness specified by 
-#' the \code{cov_fct_shape} parameter (using the parametrization of Rasmussen and Williams, 2006) }
-#' \item{ "matern_estimate_shape": same as "matern" but the smoothness parameter is also estimated }
-#' \item{ "matern_space_time": Spatio-temporal Matern covariance function with different range parameters for space and time. 
+#' \item{ "matern": Matern covariance function with the smoothness specified by
+#' the \code{cov_fct_shape} parameter (using the parametrization of Rasmussen and Williams, 2006).
+#' For a half-integer smoothness (0.5, 1.5, 2.5, 3.5, ...), the covariance is calculated in closed form. Other values
+#' require Bessel functions, which are slower to evaluate.
+#' This also holds for "matern_space_time" and "matern_ard" }
+#' \item{ "matern_estimate_shape": same as "matern" but the smoothness parameter is also estimated.
+#' The estimated smoothness is at most 100, for which the covariance is practically the Gaussian one (this also holds for the other covariance functions with an estimated smoothness) }
+#' \item{ "matern_space_time": Spatio-temporal Matern covariance function with different range parameters for space and time.
 #' Note that the first column in \code{gp_coords} must correspond to the time dimension }
+#' \item{ "matern_space_time_estimate_shape": same as "matern_space_time" but the smoothness parameter is also estimated }
 #' \item{ "space_time_gneiting": Spatio-temporal covariance function given in Eq. (16) of Gneiting (2002). 
 #' Note that the first column in \code{gp_coords} must correspond to the time dimension. 
 #' This covariance has seven parameters (in the following order: sigma2, a, c, alpha, nu, beta, delta) which are all estimated by default. 
 #' You can disable the estimation of some of these parameter using the 'estimate_cov_par_index' argument of the \code{params} argument in either 
 #' the \code{fit} function of a \code{gp_model} object or the \code{set_optim_params} function prior to estimation. }
+#' \item{ "space_time_gneiting_powered_exponential": same as "space_time_gneiting", but with the powered exponential spatial
+#' correlation exp(-x^(2 * gamma)), 0 < gamma <= 1, in place of the Matern correlation: C(h, u) = sigma2 / psi(u)^(delta + beta * d / 2) *
+#' exp(-x^(2 * gamma)) with x = c * |h| / psi(u)^(beta / 2), psi(u) = a * |u|^(2 * alpha) + 1, and the spatial dimension d. gamma = 1/2
+#' gives "space_time_gneiting" with nu = 1/2, and gamma = 1 a Gaussian spatial correlation. The seven parameters are, in this order,
+#' sigma2, a, c, alpha, gamma, beta, delta. }
 #' \item{ "matern_ard": anisotropic Matern covariance function with Automatic Relevance Determination (ARD), 
 #' i.e., with a different range parameter for every coordinate of \code{gp_coords} }
 #' \item{ "matern_ard_estimate_shape": same as "matern_ard" but the smoothness parameter is also estimated }
@@ -269,7 +275,9 @@
 #' whether marginal mean models are fitted independently for low and high fidelity. If \code{TRUE}
 #' (the default), linear covariates supplied to \code{fit()} are internally expanded into separate
 #' low- and high-fidelity coefficient blocks, and the fidelity indicator is automatically added as
-#' a feature when the model is used in the GPBoost algorithm. Ignored for other covariance functions.
+#' a feature to the training and validation \code{gpb.Dataset}s when the model is used in the GPBoost
+#' algorithm; these \code{gpb.Dataset}s can then not be used with models without a fidelity-specific mean.
+#' Ignored for other covariance functions.
 #' @param cov_fct_shape A \code{numeric} specifying the shape parameter of the covariance function 
 #' (e.g., smoothness parameter for Matern and Wendland covariance)  
 #' This parameter is irrelevant for some covariance functions such as the exponential or Gaussian
@@ -299,13 +307,21 @@
 #' \itemize{
 #' \item{"none": No approximation }
 #' \item{"vecchia": Vecchia approximation; see Sigrist (2022, JMLR) for more details.
-#' For "matern_space_time" and the anisotropic ARD covariance functions ("matern_ard", "gaussian_ard",
-#' "matern_ard_estimate_shape"), neighbors are selected by absolute correlation, i.e., using distances in
-#' coordinates scaled by the range parameters, and they are redetermined during parameter estimation.
-#' For "space_time_gneiting" and "ar1_mf_<base>", neighbors are also selected by absolute correlation by default.
-#' Use gp_approx = "vecchia_euclidean" for Euclidean-distance selection. }
+#' For "matern_space_time", "matern_space_time_estimate_shape", "matern_ard", "gaussian_ard", "matern_ard_estimate_shape",
+#' "space_time_gneiting", "space_time_gneiting_powered_exponential", and "ar1_mf_<base>", neighbors are the points with the
+#' largest absolute correlations and are redetermined during parameter estimation. For "space_time_gneiting",
+#' "space_time_gneiting_powered_exponential", and "ar1_mf_<base>", gp_approx = "vecchia_euclidean" selects the nearest neighbors in
+#' Euclidean distance instead. }
 #' \item{"full_scale_vecchia": Vecchia-inducing points full-scale (VIF) approximation; 
-#' see Gyger, Furrer, and Sigrist (2026, JMLR) for more details }
+#' see Gyger, Furrer, and Sigrist (2026, JMLR) for more details. gp_approx = "vif" is an alias.
+#' By default, the neighbors of the Vecchia part are the nearest points in Euclidean distance, except for "matern_space_time",
+#' "matern_space_time_estimate_shape", "matern_ard", "gaussian_ard", and "matern_ard_estimate_shape", for which they are the
+#' points with the largest absolute correlations and are redetermined during parameter estimation.
+#' gp_approx = "vif_correlation_based" selects the points with the largest absolute correlations of the residual process,
+#' i.e., of the Gaussian process minus its predictive process approximation given the inducing points, for all covariance
+#' functions. These neighbors are also redetermined during parameter estimation. gp_approx = "vif_correlation_based" can be
+#' more accurate. For large data, however, its neighbor searches can take much longer, since their time can grow
+#' quadratically with the number of data points, depending on the covariance parameters and the inducing points. }
 #' \item{"tapering": The covariance function is multiplied by 
 #' a compactly supported Wendland correlation function }
 #' \item{"fitc": Fully Independent Training Conditional approximation aka 
@@ -335,8 +351,10 @@
 #' num_parallel_threads = 1 disables the OpenMP parallelization of the model and can substantially
 #' increase the runtime. A single thread should be chosen deliberately, e.g., to distribute the
 #' resources among concurrent model fits or for a specific test; it is not required for correctness
-#' or reproducibility
-#' @param GPU_use A \code{boolean}. If TRUE, GPU acceleration will be used if supported 
+#' or reproducibility. In the GPBoost algorithm, a number of threads that is specified only for the
+#' GPModel or only for the tree-boosting (parameter num_threads) is used for both of them
+#' @param GPU_use A \code{boolean}. If TRUE, GPU acceleration will be used if supported, see
+#' \code{\link{gpb.cuda.available}}
 #' @param cov_fct_taper_range A \code{numeric} specifying the range parameter 
 #' of the Wendland covariance function and Wendland correlation taper function. 
 #' We follow the notation of Bevilacqua et al. (2019, AOS)
@@ -395,7 +413,7 @@
 #' }
 #' }
 #' @param seed An \code{integer} specifying the seed used for model creation 
-#' (e.g., random ordering in Vecchia approximation)
+#' (e.g., random ordering in Vecchia approximation) and for posterior and prior samples
 #' @param vecchia_pred_type A \code{string} specifying the type of Vecchia approximation used for making predictions.
 #' Default value if vecchia_pred_type = NULL: "order_obs_first_cond_obs_only". 
 #' Available options:
@@ -447,13 +465,10 @@
 #' The elements of 'cluster_ids' can be integer, double, or character.
 #' @param weights A \code{vector} with sample weights. For a Gaussian likelihood, the error variance ("nugget") for
 #' observation \code{i} is divided by \code{weights[i]}. For non-Gaussian likelihoods, the conditional
-#' log-likelihood contribution of observation \code{i} is multiplied by \code{weights[i]}. Consequently,
-#' weights affect the estimation of both random and fixed effects. Note that a Gaussian likelihood is
-#' calculated via the Laplace approximation when \code{gp_approx = "vecchia_latent"}, when
+#' log-likelihood contribution of observation \code{i} is multiplied by \code{weights[i]}. Note that a Gaussian
+#' likelihood is calculated via the Laplace approximation when \code{gp_approx = "vecchia_latent"}, when
 #' \code{likelihood = "gaussian_latent"}, and when grouped random effects are combined with a
-#' Vecchia-approximated Gaussian process. In these cases, the weights act as for a non-Gaussian likelihood,
-#' i.e., the Gaussian log-likelihood contribution of observation \code{i} is multiplied by
-#' \code{weights[i]} instead of the error variance being divided by it.
+#' Vecchia-approximated Gaussian process. In these cases, the weights act as for a non-Gaussian likelihood.
 #' @param additional_likelihood_data A \code{vector} or \code{matrix} with observation-level data that some
 #' likelihoods require in addition to the response variable \code{y} (one row per data point). Currently, this is only
 #' used by the joint Tweedie likelihoods ("tweedie_joint" and its variants), for which its first column contains
@@ -488,7 +503,7 @@
 #'                (e.g., shape parameter of a gamma or negative_binomial likelihood) }
 #'                \item{init_coef_aux_pars_from_iid_model: \code{boolean} (default = TRUE).
 #'                If TRUE, regression coefficients and auxiliary parameters are initialized from an iid model (only for models with a linear regression term).
-#'                This option is ignored if init_coef is provided. If init_aux_pars is provided but init_coef is not, only regression coefficients are initialized from an iid model. For likelihood = "gaussian_heteroscedastic_fixed_and_random", if init_cov_pars is not provided, the initial covariance parameters are obtained from a homoscedastic Gaussian process model, and the regression coefficients are then initialized from this model instead: the coefficients of the mean from its coefficients and the intercept of the log-error variance from the logarithm of its error variance. }
+#'                This option is ignored if init_coef is provided. If init_aux_pars is provided but init_coef is not, only regression coefficients are initialized from an iid model. }
 #'                \item{estimate_cov_par_index: \code{vector} with \code{integer} (default = -1). 
 #'                This allows for disabling the estimation of some (or all) covariance parameters. 
 #'                If 'estimate_cov_par_index' = -1, all covariance parameters are estimated. 
@@ -1036,19 +1051,8 @@ gpb.GPModel <- R6::R6Class(
         }
         private$cov_par_names <- c(private$cov_par_names, new_name)
         private$re_comp_names <- c(private$re_comp_names, new_name)
-        # Convert to correct format for passing to C
-        group_data <- as.vector(group_data)
-        group_data_unique <- unique(group_data)
-        group_data_unique_c_str <- lapply(group_data_unique, gpb.c_str)
-        group_data_c_str <- unlist(group_data_unique_c_str[match(group_data, group_data_unique)])
-        # Version 2: slower than above (not used)
-        # group_data_c_str <- unlist(lapply(group_data,gpb.c_str))
-        # group_data_c_str <- c()# Version 3: much slower
-        # for (i in 1:length(group_data)) {
-        #   group_data_c_str <- c(group_data_c_str,gpb.c_str(group_data[i]))
-        # }
-        faux <- function(x) length(unique(x))
-        private$nb_groups <- apply(private$group_data,2,faux)
+        group_data_c_str <- private$group_data_to_c_str(group_data)
+        private$nb_groups <- private$num_groups(group_data)
         # Set data for grouped random coefficients
         if (!is.null(group_rand_coef_data)) {
           if (is.numeric(group_rand_coef_data)) {
@@ -1181,8 +1185,12 @@ gpb.GPModel <- R6::R6Class(
           dim_spatial <- private$dim_coords - 1L
           if (base_cov_function == "space_time_gneiting") {
             base_names <- c("sigma2", "a", "c", "alpha", "nu", "beta", "delta")
+          } else if (base_cov_function == "space_time_gneiting_powered_exponential") {
+            base_names <- c("sigma2", "a", "c", "alpha", "gamma", "beta", "delta")
           } else if (base_cov_function == "matern_space_time" || base_cov_function == "exponential_space_time") {
             base_names <- c("GP_var", "GP_range_time", "GP_range_space")
+          } else if (base_cov_function == "matern_space_time_estimate_shape") {
+            base_names <- c("GP_var", "GP_range_time", "GP_range_space", "GP_smoothness")
           } else if (base_cov_function == "matern_estimate_shape") {
             base_names <- c("GP_var", "GP_range", "GP_smoothness")
           } else if (base_cov_function == "matern_ard" || base_cov_function == "gaussian_ard" ||
@@ -1206,8 +1214,12 @@ gpb.GPModel <- R6::R6Class(
                                      "rho")
         } else if (private$cov_function == "space_time_gneiting") {
           private$cov_par_names <- c(private$cov_par_names,"sigma2", "a", "c", "alpha", "nu", "beta", "delta")
+        } else if (private$cov_function == "space_time_gneiting_powered_exponential") {
+          private$cov_par_names <- c(private$cov_par_names,"sigma2", "a", "c", "alpha", "gamma", "beta", "delta")
         } else if (private$cov_function == "matern_space_time" | private$cov_function == "exponential_space_time") {
           private$cov_par_names <- c(private$cov_par_names,"GP_var", "GP_range_time", "GP_range_space")
+        } else if (private$cov_function == "matern_space_time_estimate_shape") {
+          private$cov_par_names <- c(private$cov_par_names,"GP_var", "GP_range_time", "GP_range_space", "GP_smoothness")
         } else if (private$cov_function == "matern_ard" | private$cov_function == "gaussian_ard" |
                    private$cov_function == "exponential_ard") {
           private$cov_par_names <- c(private$cov_par_names,"GP_var", paste0("GP_range_",1:private$dim_coords))
@@ -1245,8 +1257,8 @@ gpb.GPModel <- R6::R6Class(
           if (dim(gp_rand_coef_data)[1] != private$num_data) {
             stop("GPModel: Number of data points in ", sQuote("gp_rand_coef_data"), " does not match number of data points")
           }
-          if (private$cov_function == "space_time_gneiting") {
-            stop("random coefficients are currently not supported for 'space_time_gneiting' ")
+          if (private$cov_function %in% c("space_time_gneiting", "space_time_gneiting_powered_exponential")) {
+            stop("random coefficients are currently not supported for '", private$cov_function, "' ")
           }
           private$num_gp_rand_coef <- as.integer(dim(gp_rand_coef_data)[2])
           private$gp_rand_coef_data <- gp_rand_coef_data
@@ -1255,6 +1267,8 @@ gpb.GPModel <- R6::R6Class(
           #   coefficient followed by the same suffixes as the ones of the corresponding intercept GP
           if (private$cov_function == "matern_space_time" | private$cov_function == "exponential_space_time") {
             par_name_suffixes <- c("_var", "_range_time", "_range_space")
+          } else if (private$cov_function == "matern_space_time_estimate_shape") {
+            par_name_suffixes <- c("_var", "_range_time", "_range_space", "_smoothness")
           } else if (private$cov_function == "matern_ard" | private$cov_function == "gaussian_ard" | 
                      private$cov_function == "exponential_ard") {
             par_name_suffixes <- c("_var", paste0("_range_",1:private$dim_coords))
@@ -1294,73 +1308,22 @@ gpb.GPModel <- R6::R6Class(
       
       # Set IDs for independent processes (cluster_ids)
       if (!is.null(cluster_ids)) {
-        if (is.vector(cluster_ids)) {
-          if (length(cluster_ids) != private$num_data) {
-            stop("GPModel: Length of ", sQuote("cluster_ids"), " does not match number of data points")
+        private$cluster_ids <- cluster_ids
+        cluster_ids_int <- private$convert_cluster_ids(cluster_ids, private$num_data)
+        cluster_ids <- cluster_ids_int$cluster_ids
+        private$cluster_ids_map_to_int <- cluster_ids_int$map_to_int
           }
-          private$cluster_ids = cluster_ids
-          # Convert cluster_ids to int and save conversion map
-          if (storage.mode(cluster_ids) != "integer") {
-            create_map <- TRUE
-            if (storage.mode(cluster_ids) == "double") {
-              if (all(cluster_ids == floor(cluster_ids))) {
-                create_map <- FALSE
-                cluster_ids <- as.integer(cluster_ids)
-              }
-            }
-            if (create_map) {
-              private$cluster_ids_map_to_int <- structure(1:length(unique(cluster_ids)),names=c(unique(cluster_ids)))
-              cluster_ids = private$cluster_ids_map_to_int[cluster_ids] 
-            }
-          }
-        } else {
-          stop("GPModel: Can only use ", sQuote("vector"), " as ", sQuote("cluster_ids"))
-        }
-        cluster_ids <- as.vector(cluster_ids)
-      } # End set IDs for independent processes (cluster_ids)
       # Set up weights
       if (!is.null(weights)) {
-        if (is.vector(weights)) {
-          if (length(weights) != private$num_data) {
-            stop("GPModel: Length of ", sQuote("weights"), " does not match number of data points")
-          }
-          if (storage.mode(weights) != "double") {
-            storage.mode(weights) <- "double"
-          }
-          private$weights = weights
-          private$has_weights = TRUE
-        } else {
-          stop("GPModel: Can only use ", sQuote("vector"), " as ", sQuote("weights"))
-        }
+        private$weights <- private$convert_weights(weights, private$num_data)
+        private$has_weights <- TRUE
       }
       # Set up additional likelihood data (stored column-major as a matrix with one row per data point)
       num_additional_likelihood_data <- 0L
       if (!is.null(additional_likelihood_data)) {
-        if (is.data.frame(additional_likelihood_data)) {
-          additional_likelihood_data <- as.matrix(additional_likelihood_data)
-        }
-        # a list is also a vector in R, but it cannot be converted to a numeric matrix
-        if (is.list(additional_likelihood_data)) {
-          stop("GPModel: Can only use ", sQuote("vector"), " or ", sQuote("matrix"), " as ", sQuote("additional_likelihood_data"),
-               ", but a ", sQuote("list"), " was provided")
-        }
-        if (!is.numeric(additional_likelihood_data) && !is.logical(additional_likelihood_data)) {
-          stop("GPModel: ", sQuote("additional_likelihood_data"), " must be numeric")
-        }
-        if (is.vector(additional_likelihood_data)) {
-          additional_likelihood_data <- matrix(additional_likelihood_data, ncol = 1)
-        }
-        if (!is.matrix(additional_likelihood_data)) {
-          stop("GPModel: Can only use ", sQuote("vector"), " or ", sQuote("matrix"), " as ", sQuote("additional_likelihood_data"))
-        }
-        if (dim(additional_likelihood_data)[1] != private$num_data) {
-          stop("GPModel: Number of rows of ", sQuote("additional_likelihood_data"), " does not match number of data points")
-        }
-        if (storage.mode(additional_likelihood_data) != "double") {
-          storage.mode(additional_likelihood_data) <- "double"
-        }
-        private$additional_likelihood_data <- additional_likelihood_data
-        num_additional_likelihood_data <- as.integer(dim(additional_likelihood_data)[2])
+        private$additional_likelihood_data <- private$convert_additional_likelihood_data(additional_likelihood_data,
+                                                                                         private$num_data)
+        num_additional_likelihood_data <- as.integer(dim(private$additional_likelihood_data)[2])
       }
       private$likelihood_learning_rate <- as.numeric(likelihood_learning_rate)
       private$determine_num_cov_pars(likelihood)
@@ -1458,6 +1421,16 @@ gpb.GPModel <- R6::R6Class(
         } else {
           self$fit(y = private$y_loaded_from_file, params = params, offset = model_list[["offset"]])
         }
+        # The call to 'fit' above has reset this, see the end of 'fit'
+        private$model_has_been_loaded_from_saved_file <- TRUE
+        # Later fits use the saved maximal number of iterations and not the 0 of the call to 'fit' above
+        self$set_optim_params(params = list(maxit = model_list[["params"]][["maxit"]]))
+        # The parameters have not been estimated with the saved data if it has been replaced with
+        #   'set_conditioning_data'. The call to 'fit' above has reset this
+        if (isTRUE(model_list[["conditioning_data_has_been_set"]])) {
+          .Call(GPB_SetConditioningDataHasBeenSet_R, private$handle)
+          private$conditioning_data_has_been_set <- TRUE
+        }
       }
     }, # End initialize
     
@@ -1494,8 +1467,9 @@ gpb.GPModel <- R6::R6Class(
       if (length(y) != private$num_data) {
         stop("fit.GPModel: Number of data points in ", sQuote("y"), " does not match number of data points of initialized model")
       }# end handling of y
+      # The offset of this fit replaces that of a previous fit
+      private$has_offset <- !is.null(offset)
       if (!is.null(offset)) {
-        private$has_offset <- TRUE
         self$check_format_offset_data(offset)
         if (storage.mode(offset) != "double") {
           storage.mode(offset) <- "double"
@@ -1561,6 +1535,10 @@ gpb.GPModel <- R6::R6Class(
       if (self$get_num_optim_iter() > 0) {
         private$model_fitted <- TRUE
       }
+      private$conditioning_data_has_been_set <- FALSE
+      # The predictions and the log-likelihood of a model that has been loaded from a file are now those of this fit
+      #   and no longer those of the saved model
+      private$model_has_been_loaded_from_saved_file <- FALSE
       return(invisible(self))
     },
     
@@ -1572,8 +1550,8 @@ gpb.GPModel <- R6::R6Class(
       if (gpb.is.null.handle(private$handle)) {
         stop("GPModel: Gaussian process model has not been initialized")
       }
-      if ((private$num_cov_pars == 1L && self$get_likelihood_name() =="gaussian") ||
-          (private$num_cov_pars == 0L && self$get_likelihood_name() !="gaussian")) {
+      if ((private$num_cov_pars == 1L && (self$get_likelihood_name() == "gaussian" & private$gp_approx != "vecchia_latent")) ||
+          (private$num_cov_pars == 0L && (self$get_likelihood_name() != "gaussian" | private$gp_approx == "vecchia_latent"))) {
         stop("GPModel.neg_log_likelihood: No random effects (grouped, spatial, etc.) have been defined")
       }
       if (is.vector(cov_pars)) {
@@ -1621,7 +1599,16 @@ gpb.GPModel <- R6::R6Class(
         }
       }# end fixed_effects
       if (!is.null(aux_pars)) {
-        self$set_optim_params(params = list(init_aux_pars = aux_pars))
+        if (!is.vector(aux_pars)) {
+          stop("GPModel.neg_log_likelihood: Can only use ", sQuote("vector"), " as ", sQuote("aux_pars"))
+        }
+        if (storage.mode(aux_pars) != "double") {
+          storage.mode(aux_pars) <- "double"
+        }
+        aux_pars <- as.vector(aux_pars)
+        if (length(aux_pars) != self$get_num_aux_pars()) {
+          stop("GPModel.neg_log_likelihood: Number of parameters in ", sQuote("aux_pars"), " is not correct")
+        }
       }
       # Allocate a fresh writable output buffer. Using the numeric literal `0.`
       # can share the same R scalar across calls; the C API mutates this buffer
@@ -1633,6 +1620,7 @@ gpb.GPModel <- R6::R6Class(
         , y
         , cov_pars
         , fixed_effects
+        , aux_pars
         , negll
       )
       return(negll)
@@ -1882,10 +1870,7 @@ gpb.GPModel <- R6::R6Class(
           stop("set_prediction_data: Number of grouped random effects in ", sQuote("group_data_pred"), " is not correct")
         }
         num_data_pred <- as.integer(dim(group_data_pred)[1])
-        group_data_pred <- as.vector(group_data_pred)
-        group_data_pred_unique <- unique(group_data_pred)
-        group_data_pred_unique_c_str <- lapply(group_data_pred_unique,gpb.c_str)
-        group_data_pred_c_str <- unlist(group_data_pred_unique_c_str[match(group_data_pred,group_data_pred_unique)])
+        group_data_pred_c_str <- private$group_data_to_c_str(group_data_pred)
         # Set data for grouped random coefficients
         if (!is.null(group_rand_coef_data_pred)) {
           if (is.numeric(group_rand_coef_data_pred)) {
@@ -1983,40 +1968,19 @@ gpb.GPModel <- R6::R6Class(
         X_pred <- as.vector(matrix(X_pred))
       } # End set data linear fixed-effects
       # Set cluster_ids_pred for independent processes
+      cluster_ids_pred_int <- NULL
       if (!is.null(cluster_ids_pred)) {
-        if (is.vector(cluster_ids_pred)) {
-          if (is.null(private$cluster_ids_map_to_int) & storage.mode(cluster_ids_pred) != "integer") {
-            error_message <- TRUE
-            if (storage.mode(cluster_ids_pred) == "double") {
-              if (all(cluster_ids_pred == floor(cluster_ids_pred))) {
-                error_message <- FALSE
-                cluster_ids_pred <- as.integer(cluster_ids_pred)
-              }
-            }
-            if (error_message) {
-              stop("set_prediction_data: cluster_ids_pred needs to be of type int as the data provided in cluster_ids when initializing the model was also int (or cluster_ids was not provided)")
-            }
-          }
-          if (!is.null(private$cluster_ids_map_to_int)) {
-            cluster_ids_pred_map_to_int <- structure(1:length(unique(cluster_ids_pred)),names=c(unique(cluster_ids_pred)))
-            for (key in names(cluster_ids_pred_map_to_int)) {
-              if (key %in% names(private$cluster_ids_map_to_int)) {
-                cluster_ids_pred_map_to_int[key] = private$cluster_ids_map_to_int[key]
-              } else {
-                cluster_ids_pred_map_to_int[key] = cluster_ids_pred_map_to_int[key] + length(private$cluster_ids_map_to_int)
-              }
-            }
-            cluster_ids_pred <- cluster_ids_pred_map_to_int[cluster_ids_pred]
-          }
-        } else {
-          stop("set_prediction_data: Can only use ", sQuote("vector"), " as ", sQuote("cluster_ids_pred"))
+        cluster_ids_pred_int <- private$convert_cluster_ids_pred(cluster_ids_pred, private$cluster_ids_map_to_int,
+                                                                 num_data_pred, "set_prediction_data")
+      }
+      # Without data, the data for predictions that has been set before is kept. Data for another number of points
+      #   replaces all of it, also the parts that are not given (as in C++)
+      if (num_data_pred > 0) {
+        if (is.null(private$num_data_pred) || num_data_pred != private$num_data_pred) {
+          private$cluster_ids_pred <- NULL
         }
-        if (length(cluster_ids_pred) != num_data_pred) {
-          stop("set_prediction_data: Length of ", sQuote("cluster_ids_pred"), " does not match number of predicted data points")
-        }
-        cluster_ids_pred <- as.vector(cluster_ids_pred)
-      } # End set cluster_ids_pred for independent processes
-      private$num_data_pred <- num_data_pred
+        private$num_data_pred <- num_data_pred
+      }
       if (!is.null(vecchia_pred_type)) {
         private$vecchia_pred_type <- vecchia_pred_type
       }
@@ -2051,7 +2015,7 @@ gpb.GPModel <- R6::R6Class(
         GPB_SetPredictionData_R
         , private$handle
         , num_data_pred
-        , cluster_ids_pred
+        , cluster_ids_pred_int
         , group_data_pred_c_str
         , group_rand_coef_data_pred
         , gp_coords_pred
@@ -2066,6 +2030,9 @@ gpb.GPModel <- R6::R6Class(
         , private$cg_rel_tol_pred
         , private$cg_abs_tol_pred
       )
+      if (!is.null(cluster_ids_pred)) {
+        private$cluster_ids_pred <- cluster_ids_pred
+      }
       return(invisible(self))
     },
     
@@ -2112,11 +2079,7 @@ gpb.GPModel <- R6::R6Class(
           y <- private$y_loaded_from_file
         }
         if (is.null(cov_pars)) {
-          if (is.matrix(private$cov_pars_loaded_from_file)) {
-            cov_pars <- private$cov_pars_loaded_from_file[1,]
-          } else {
-            cov_pars <- private$cov_pars_loaded_from_file
-          }
+          cov_pars <- private$loaded_cov_pars()
         }
       }
       if(predict_cov_mat && predict_var){
@@ -2205,10 +2168,7 @@ gpb.GPModel <- R6::R6Class(
               stop("predict.GPModel: Number of grouped random effects in ", sQuote("group_data_pred"), " does not correspond to the number of random effects in the training data")
             }
             num_data_pred <- as.integer(dim(group_data_pred)[1])
-            group_data_pred <- as.vector(group_data_pred)
-            group_data_pred_unique <- unique(group_data_pred)
-            group_data_pred_unique_c_str <- lapply(group_data_pred_unique,gpb.c_str)
-            group_data_pred_c_str <- unlist(group_data_pred_unique_c_str[match(group_data_pred,group_data_pred_unique)])
+            group_data_pred_c_str <- private$group_data_to_c_str(group_data_pred)
           }
         } # End set data for grouped random coefficients
         # Set data for grouped random coefficients
@@ -2307,39 +2267,9 @@ gpb.GPModel <- R6::R6Class(
         }
         # Set cluster_ids_pred for independent processes
         if (!is.null(cluster_ids_pred)) {
-          if (is.vector(cluster_ids_pred)) {
-            if (is.null(private$cluster_ids_map_to_int) & storage.mode(cluster_ids_pred) != "integer") {
-              error_message <- TRUE
-              if (storage.mode(cluster_ids_pred) == "double") {
-                if (all(cluster_ids_pred == floor(cluster_ids_pred))) {
-                  error_message <- FALSE
-                  cluster_ids_pred <- as.integer(cluster_ids_pred)
-                }
-              }
-              if (error_message) {
-                stop("predict.GPModel: cluster_ids_pred needs to be of type int as the data provided in cluster_ids when initializing the model was also int (or cluster_ids was not provided)")
-              }
-            }
-            if (!is.null(private$cluster_ids_map_to_int)) {
-              cluster_ids_pred_map_to_int <- structure(1:length(unique(cluster_ids_pred)),names=c(unique(cluster_ids_pred)))
-              for (key in names(cluster_ids_pred_map_to_int)) {
-                if (key %in% names(private$cluster_ids_map_to_int)) {
-                  cluster_ids_pred_map_to_int[key] = private$cluster_ids_map_to_int[key]
-                } else {
-                  cluster_ids_pred_map_to_int[key] = cluster_ids_pred_map_to_int[key] + length(private$cluster_ids_map_to_int)
-                }
-              }
-              cluster_ids_pred <- cluster_ids_pred_map_to_int[cluster_ids_pred]
-            }
-          } else {
-            stop("predict.GPModel: Can only use ", sQuote("vector"), " as ", sQuote("cluster_ids_pred"))
-          }
-          if (length(cluster_ids_pred) != num_data_pred) {
-            stop("predict.GPModel: Length of ", sQuote("cluster_ids_pred"), 
-                 " does not match number of predicted data points")
-          }
-          cluster_ids_pred <- as.vector(cluster_ids_pred)
-        } # End set cluster_ids_pred for independent processes
+          cluster_ids_pred <- private$convert_cluster_ids_pred(cluster_ids_pred, private$cluster_ids_map_to_int,
+                                                               num_data_pred, "predict.GPModel")
+        }
       } else { # use_saved_data
         cluster_ids_pred <- NULL
         group_data_pred_c_str <- NULL
@@ -2395,13 +2325,41 @@ gpb.GPModel <- R6::R6Class(
                " used for the tree ensemble.")
         }
       }# end offset_pred
-      # Pre-allocate empty vector
+      if (sample_posterior) {
+        num_post_samples <- gpb.check.num.samples(num_post_samples, "num_post_samples")
+      }
+      if (sample_prior) {
+        num_prior_samples <- gpb.check.num.samples(num_prior_samples, "num_prior_samples")
+      }
+      # The numbers of simulated vectors are checked before the memory for the output is allocated
+      .Call(
+        GPB_CheckNumSimulatedVectorsPred_R
+        , private$handle
+        , num_data_pred
+        , predict_cov_mat
+        , predict_var
+        , predict_response
+        , sample_posterior
+        , as.integer(num_post_samples)
+        , cluster_ids_pred
+        , use_saved_data
+      )
+      # Number of location parameter blocks with predictive means and variances on the output
+      num_blocks <- 1L
+      if (!predict_response) {
+        num_blocks <- private$num_sets_fe
+      }
+      # Pre-allocate empty vector. Its length and the positions in it are calculated with doubles, since they can
+      # exceed the largest integer
+      num_data_pred <- as.double(num_data_pred)
+      num_post_samples <- as.double(num_post_samples)
+      num_prior_samples <- as.double(num_prior_samples)
       size_allocate <- 0
       if (!sample_prior) {
-        size_allocate <- size_allocate + num_data_pred
+        size_allocate <- size_allocate + num_data_pred * num_blocks
       }
       if (predict_var) {
-        size_allocate <- size_allocate + num_data_pred
+        size_allocate <- size_allocate + num_data_pred * num_blocks
       } else if (predict_cov_mat) {
         size_allocate <- size_allocate + num_data_pred * num_data_pred
       }
@@ -2436,22 +2394,32 @@ gpb.GPModel <- R6::R6Class(
         , offset_pred
         , preds
       )
-      # Process C++ output
+      # Process C++ output: the means of all blocks, followed by the covariance matrix of the first
+      #   block or the variances of all blocks, and the samples
       pred_mean <- NA
       pred_cov_mat <- NA
       pred_var <- NA
       posterior_samples <- NA
       prior_samples <- NA
+      num_extra_blocks <- length(private$extra_fe_block_suffixes)
+      pred_mean_extra <- rep(list(NA), num_extra_blocks)
+      pred_var_extra <- rep(list(NA), num_extra_blocks)
       idx_start_post_sample <- 0
       if (!sample_prior) {
         pred_mean <- preds[1:num_data_pred]
-        idx_start_post_sample <- idx_start_post_sample + num_data_pred
+        for (k in seq_len(num_blocks - 1L)) {
+          pred_mean_extra[[k]] <- preds[1:num_data_pred + num_data_pred * k]
+        }
+        idx_start_post_sample <- idx_start_post_sample + num_data_pred * num_blocks
       }
       if (predict_var) {
-        pred_var <- preds[1:num_data_pred + num_data_pred]
-        idx_start_post_sample <- idx_start_post_sample + num_data_pred
+        pred_var <- preds[1:num_data_pred + idx_start_post_sample]
+        for (k in seq_len(num_blocks - 1L)) {
+          pred_var_extra[[k]] <- preds[1:num_data_pred + idx_start_post_sample + num_data_pred * k]
+        }
+        idx_start_post_sample <- idx_start_post_sample + num_data_pred * num_blocks
       } else if (predict_cov_mat) {
-        pred_cov_mat <- matrix(preds[1:(num_data_pred^2) + num_data_pred],ncol=num_data_pred)
+        pred_cov_mat <- matrix(preds[1:(num_data_pred^2) + idx_start_post_sample],ncol=num_data_pred)
         idx_start_post_sample <- idx_start_post_sample + num_data_pred^2
       }
       if (sample_posterior) {
@@ -2461,7 +2429,12 @@ gpb.GPModel <- R6::R6Class(
       if (sample_prior) {
         prior_samples <- matrix(preds[1:(private$num_data*num_prior_samples) + idx_start_post_sample], ncol=num_prior_samples)
       }
-      return(list(mu=pred_mean,cov=pred_cov_mat,var=pred_var,posterior_samples=posterior_samples,prior_samples=prior_samples))
+      result <- list(mu=pred_mean,cov=pred_cov_mat,var=pred_var,posterior_samples=posterior_samples,prior_samples=prior_samples)
+      for (k in seq_len(num_extra_blocks)) {
+        result[[paste0("mu", private$extra_fe_block_suffixes[k])]] <- pred_mean_extra[[k]]
+        result[[paste0("var", private$extra_fe_block_suffixes[k])]] <- pred_var_extra[[k]]
+      }
+      return(result)
     },
     
     predict_training_data_random_effects = function(predict_var = FALSE,
@@ -2531,6 +2504,28 @@ gpb.GPModel <- R6::R6Class(
       return(re_preds)
     },
     
+    set_conditioning_data = function(y,
+                                     group_data = NULL,
+                                     group_rand_coef_data = NULL,
+                                     gp_coords = NULL,
+                                     gp_rand_coef_data = NULL,
+                                     cluster_ids = NULL,
+                                     X = NULL,
+                                     offset = NULL,
+                                     weights = NULL,
+                                     additional_likelihood_data = NULL) {
+      if (isTRUE(private$used_in_gpboost_algorithm)) {
+        stop("set_conditioning_data.GPModel: This GPModel is used in a GPBoost model. ",
+             "Call ", sQuote("set_conditioning_data"), " on the ", sQuote("gpb.Booster"),
+             " object instead, since the fixed effects of the tree ensemble are needed")
+      }
+      private$replace_conditioning_data(y = y, group_data = group_data, group_rand_coef_data = group_rand_coef_data,
+                                        gp_coords = gp_coords, gp_rand_coef_data = gp_rand_coef_data,
+                                        cluster_ids = cluster_ids, X = X, offset = offset, weights = weights,
+                                        additional_likelihood_data = additional_likelihood_data)
+      return(invisible(self))
+    },
+
     get_group_data = function() {##TODO: get all this data from C++ and don't double save this here in R
       if(isTRUE(private$free_raw_data)){
         stop("GPModel: cannot return ", sQuote("group_data"), ",
@@ -2611,7 +2606,7 @@ gpb.GPModel <- R6::R6Class(
       return(covariate_data)
     },
     
-    check_format_offset_data = function(offset) {
+    check_format_offset_data = function(offset, num_data = private$num_data) {
       if (!is.vector(offset)) {
         if (is.matrix(offset)) {
           if (dim(offset)[2] != 1) {
@@ -2622,9 +2617,9 @@ gpb.GPModel <- R6::R6Class(
         }
       }
       offset <- as.vector(offset)
-      if (length(offset) != (private$num_data *  private$num_sets_fe)) {
+      if (length(offset) != (num_data *  private$num_sets_fe)) {
         stop("GPModel: Length of ", sQuote("offset"), " is incorrect. Expected ",
-             private$num_data * private$num_sets_fe, " (= ", private$num_data,
+             num_data * private$num_sets_fe, " (= ", num_data,
              " training data point(s) * ", private$num_sets_fe,
              " fixed-effect set(s)), but got ", length(offset), ".")
       }
@@ -2729,9 +2724,10 @@ gpb.GPModel <- R6::R6Class(
 
     # For quantile regression ('asymmetric_laplace'), no standard errors are calculated: the (approximate)
     #   marginal likelihood is a pseudo-likelihood which is not smooth, and standard errors obtained from its
-    #   (approximated) Hessian are not valid
+    #   (approximated) Hessian are not valid. Standard errors also depend on the data used for estimating the
+    #   parameters, which is not in the model anymore after 'set_conditioning_data'
     can_calculate_standard_errors_coef = function() {
-      return(self$get_likelihood_name() != "asymmetric_laplace")
+      return(self$get_likelihood_name() != "asymmetric_laplace" && !private$conditioning_data_has_been_set)
     },
 
     set_used_in_gpboost_algorithm = function() {
@@ -2809,8 +2805,12 @@ gpb.GPModel <- R6::R6Class(
       model_list[["params"]] <- self$get_optim_params()
       model_list[["likelihood"]] <- self$get_likelihood_name()
       model_list[["likelihood_additional_param"]] <- private$likelihood_additional_param
-      model_list[["cov_pars"]] <- self$get_cov_pars()
-      model_list[["params"]][["init_cov_pars"]] <- self$get_cov_pars()
+      if (private$model_has_been_loaded_from_saved_file) {
+        model_list[["cov_pars"]] <- private$loaded_cov_pars()
+      } else {
+        model_list[["cov_pars"]] <- self$get_cov_pars()
+      }
+      model_list[["params"]][["init_cov_pars"]] <- model_list[["cov_pars"]]
       # Response data
       if (include_response_data) {
         model_list[["y"]] <- self$get_response_data()
@@ -2867,6 +2867,7 @@ gpb.GPModel <- R6::R6Class(
       if (private$model_fitted) {
         model_list[["current_neg_log_likelihood"]] <- self$get_current_neg_log_likelihood()
       }
+      model_list[["conditioning_data_has_been_set"]] <- private$conditioning_data_has_been_set
       # Make sure that data is saved in correct format by RJSONIO::toJSON
       MAYBE_CONVERT_TO_VECTOR <- c("cov_pars", "group_data", "group_rand_coef_data",
                                    "gp_coords", "gp_rand_coef_data",
@@ -3092,6 +3093,8 @@ gpb.GPModel <- R6::R6Class(
     seed = 0L,
     cluster_ids = NULL,
     cluster_ids_map_to_int = NULL,
+    # Labels given as 'cluster_ids_pred' to 'set_prediction_data', encoded anew when the conditioning data is replaced
+    cluster_ids_pred = NULL,
     free_raw_data = FALSE,
     cov_par_names = NULL,
     re_comp_names = NULL,
@@ -3103,7 +3106,290 @@ gpb.GPModel <- R6::R6Class(
     cov_pars_loaded_from_file = NULL,
     X_loaded_from_file = NULL,
     model_fitted = FALSE,
+    # TRUE if the data has been replaced with 'set_conditioning_data' since the parameters have been estimated
+    conditioning_data_has_been_set = FALSE,
     current_neg_log_likelihood_loaded_from_file = NULL,
+
+    # Group labels (column-major) as one string per label, the format for C++
+    group_data_to_c_str = function(group_data) {
+      group_data <- as.vector(group_data)
+      group_data_unique <- unique(group_data)
+      group_data_unique_c_str <- lapply(group_data_unique, gpb.c_str)
+      return(unlist(group_data_unique_c_str[match(group_data, group_data_unique)]))
+    },
+
+    num_groups = function(group_data) {
+      return(apply(group_data, 2, function(x) length(unique(x))))
+    },
+
+    # Cluster IDs as integers for C++. Labels that are not integers are mapped to 1, 2, ..., and the map is
+    #   returned for converting the cluster IDs of predictions
+    convert_cluster_ids = function(cluster_ids, num_data) {
+      if (!is.vector(cluster_ids)) {
+        stop("GPModel: Can only use ", sQuote("vector"), " as ", sQuote("cluster_ids"))
+      }
+      if (length(cluster_ids) != num_data) {
+        stop("GPModel: Length of ", sQuote("cluster_ids"), " does not match number of data points")
+      }
+      map_to_int <- NULL
+      if (storage.mode(cluster_ids) != "integer") {
+        create_map <- TRUE
+        if (storage.mode(cluster_ids) == "double") {
+          if (all(cluster_ids == floor(cluster_ids))) {
+            create_map <- FALSE
+            cluster_ids <- as.integer(cluster_ids)
+          }
+        }
+        if (create_map) {
+          map_to_int <- structure(1:length(unique(cluster_ids)), names = c(unique(cluster_ids)))
+          cluster_ids <- map_to_int[cluster_ids]
+        }
+      }
+      return(list(cluster_ids = as.vector(cluster_ids), map_to_int = map_to_int))
+    },
+
+    # Covariance parameters with which a model that has been loaded from a file makes predictions. A booster sets them
+    #   to those of the iteration whose trees are used
+    loaded_cov_pars = function() {
+      # Older versions could save the standard errors in a second row
+      if (is.matrix(private$cov_pars_loaded_from_file)) {
+        return(private$cov_pars_loaded_from_file[1, ])
+      }
+      return(private$cov_pars_loaded_from_file)
+    },
+
+    # Cluster IDs of predictions as integers for C++, encoded with the map of the cluster IDs of the data returned by
+    #   'convert_cluster_ids'. Labels that are not in the map are mapped to integers that the data does not use
+    convert_cluster_ids_pred = function(cluster_ids_pred, map_to_int, num_data_pred, context) {
+      if (!is.vector(cluster_ids_pred)) {
+        stop(context, ": Can only use ", sQuote("vector"), " as ", sQuote("cluster_ids_pred"))
+      }
+      if (is.null(map_to_int)) {
+        if (storage.mode(cluster_ids_pred) != "integer") {
+          if (storage.mode(cluster_ids_pred) == "double" && all(cluster_ids_pred == floor(cluster_ids_pred))) {
+            cluster_ids_pred <- as.integer(cluster_ids_pred)
+          } else {
+            stop(context, ": cluster_ids_pred needs to be of type int as the data provided in cluster_ids when initializing the model was also int (or cluster_ids was not provided)")
+          }
+        }
+      } else {
+        cluster_ids_pred_unique <- unique(cluster_ids_pred)
+        cluster_ids_pred_map_to_int <- structure(1:length(cluster_ids_pred_unique), names = c(cluster_ids_pred_unique))
+        for (key in names(cluster_ids_pred_map_to_int)) {
+          if (key %in% names(map_to_int)) {
+            cluster_ids_pred_map_to_int[key] <- map_to_int[key]
+          } else {
+            cluster_ids_pred_map_to_int[key] <- cluster_ids_pred_map_to_int[key] + length(map_to_int)
+          }
+        }
+        cluster_ids_pred <- cluster_ids_pred_map_to_int[cluster_ids_pred]
+      }
+      if (length(cluster_ids_pred) != num_data_pred) {
+        stop(context, ": Length of ", sQuote("cluster_ids_pred"), " does not match number of predicted data points")
+      }
+      return(as.vector(cluster_ids_pred))
+    },
+
+    convert_weights = function(weights, num_data) {
+      if (!is.vector(weights)) {
+        stop("GPModel: Can only use ", sQuote("vector"), " as ", sQuote("weights"))
+      }
+      if (length(weights) != num_data) {
+        stop("GPModel: Length of ", sQuote("weights"), " does not match number of data points")
+      }
+      if (storage.mode(weights) != "double") {
+        storage.mode(weights) <- "double"
+      }
+      return(weights)
+    },
+
+    # Additional likelihood data as a matrix with one row per data point
+    convert_additional_likelihood_data = function(additional_likelihood_data, num_data) {
+      if (is.data.frame(additional_likelihood_data)) {
+        additional_likelihood_data <- as.matrix(additional_likelihood_data)
+      }
+      # a list is also a vector in R, but it cannot be converted to a numeric matrix
+      if (is.list(additional_likelihood_data)) {
+        stop("GPModel: Can only use ", sQuote("vector"), " or ", sQuote("matrix"), " as ", sQuote("additional_likelihood_data"),
+             ", but a ", sQuote("list"), " was provided")
+      }
+      if (!is.numeric(additional_likelihood_data) && !is.logical(additional_likelihood_data)) {
+        stop("GPModel: ", sQuote("additional_likelihood_data"), " must be numeric")
+      }
+      if (is.vector(additional_likelihood_data)) {
+        additional_likelihood_data <- matrix(additional_likelihood_data, ncol = 1)
+      }
+      if (!is.matrix(additional_likelihood_data)) {
+        stop("GPModel: Can only use ", sQuote("vector"), " or ", sQuote("matrix"), " as ", sQuote("additional_likelihood_data"))
+      }
+      if (dim(additional_likelihood_data)[1] != num_data) {
+        stop("GPModel: Number of rows of ", sQuote("additional_likelihood_data"), " does not match number of data points")
+      }
+      if (storage.mode(additional_likelihood_data) != "double") {
+        storage.mode(additional_likelihood_data) <- "double"
+      }
+      return(additional_likelihood_data)
+    },
+
+    # Numeric data matrix of 'set_conditioning_data' with 'num_data' rows and 'num_cols' columns
+    conditioning_data_matrix = function(data, name, num_data, num_cols) {
+      if (is.null(data)) {
+        stop("set_conditioning_data: ", sQuote(name), " is missing")
+      }
+      if (is.data.frame(data) || is.numeric(data)) {
+        data <- as.matrix(data)
+      }
+      if (!is.matrix(data)) {
+        stop("set_conditioning_data: Can only use ", sQuote("matrix"), " as ", sQuote(name))
+      }
+      if (dim(data)[1] != num_data) {
+        stop("set_conditioning_data: Number of rows of ", sQuote(name), " does not match the length of ", sQuote("y"))
+      }
+      if (dim(data)[2] != num_cols) {
+        stop("set_conditioning_data: Number of columns of ", sQuote(name), " is not correct")
+      }
+      if (storage.mode(data) != "double") {
+        storage.mode(data) <- "double"
+      }
+      return(data)
+    },
+
+    # Replace the data on which predictions are conditioned, see 'set_conditioning_data'. Also used by a
+    #   'gpb.Booster' with this model
+    replace_conditioning_data = function(y, group_data, group_rand_coef_data, gp_coords, gp_rand_coef_data,
+                                         cluster_ids, X, offset, weights, additional_likelihood_data) {
+      if (gpb.is.null.handle(private$handle)) {
+        stop("set_conditioning_data: Gaussian process model has not been initialized")
+      }
+      if (!(is.vector(y) || (is.matrix(y) && dim(y)[2] == 1))) {
+        stop("set_conditioning_data: Can only use ", sQuote("vector"), " as ", sQuote("y"))
+      }
+      y <- as.vector(y)
+      if (storage.mode(y) != "double") {
+        storage.mode(y) <- "double"
+      }
+      num_data <- length(y)
+      if (private$iid_model) {
+        group_data <- rep(-999, num_data)
+      }
+      group_data_c_str <- NULL
+      if (private$num_group_re > 0) {
+        if (is.null(group_data)) {
+          stop("set_conditioning_data: ", sQuote("group_data"), " is missing")
+        }
+        group_data <- as.matrix(group_data)
+        if (dim(group_data)[1] != num_data) {
+          stop("set_conditioning_data: Number of rows of ", sQuote("group_data"), " does not match the length of ", sQuote("y"))
+        }
+        if (dim(group_data)[2] != private$num_group_re) {
+          stop("set_conditioning_data: Number of grouped random effects in ", sQuote("group_data"), " is not correct")
+        }
+        group_data_c_str <- private$group_data_to_c_str(group_data)
+      }
+      group_rand_coef_data_c <- NULL
+      if (private$num_group_rand_coef > 0) {
+        group_rand_coef_data <- private$conditioning_data_matrix(group_rand_coef_data, "group_rand_coef_data",
+                                                                 num_data, private$num_group_rand_coef)
+        group_rand_coef_data_c <- as.vector(group_rand_coef_data)
+      }
+      gp_coords_c <- NULL
+      if (private$num_gp > 0) {
+        gp_coords <- private$conditioning_data_matrix(gp_coords, "gp_coords", num_data, private$dim_coords)
+        gp_coords_c <- as.vector(gp_coords)
+      }
+      gp_rand_coef_data_c <- NULL
+      if (private$num_gp_rand_coef > 0) {
+        gp_rand_coef_data <- private$conditioning_data_matrix(gp_rand_coef_data, "gp_rand_coef_data",
+                                                              num_data, private$num_gp_rand_coef)
+        gp_rand_coef_data_c <- as.vector(gp_rand_coef_data)
+      }
+      X_c <- NULL
+      if (private$has_covariates) {
+        X <- private$conditioning_data_matrix(X, "X", num_data, private$num_covariates_original)
+        if (private$fidelity_specific_mean) {
+          X <- private$expand_fidelity_specific_covariates(X, gp_coords[, private$dim_coords], "set_conditioning_data")
+        }
+        X_c <- as.vector(X)
+      } else if (!is.null(X)) {
+        stop("set_conditioning_data: Covariate data provided in ", sQuote("X"), " but model has no linear predictor")
+      }
+      cluster_ids_int <- list(cluster_ids = NULL, map_to_int = NULL)
+      if (!is.null(cluster_ids)) {
+        cluster_ids_int <- private$convert_cluster_ids(cluster_ids, num_data)
+      }
+      # The map of the labels of the cluster IDs to integers can change, and the cluster IDs of the data for predictions
+      #   are thus encoded anew
+      cluster_ids_pred_int <- NULL
+      if (!is.null(private$cluster_ids_pred)) {
+        cluster_ids_pred_int <- private$convert_cluster_ids_pred(
+          private$cluster_ids_pred, cluster_ids_int$map_to_int, length(private$cluster_ids_pred), "set_conditioning_data")
+      }
+      if (!is.null(offset)) {
+        self$check_format_offset_data(offset, num_data = num_data)
+        offset <- as.vector(offset)
+        if (storage.mode(offset) != "double") {
+          storage.mode(offset) <- "double"
+        }
+      }
+      if (!is.null(weights)) {
+        weights <- private$convert_weights(weights, num_data)
+      }
+      num_additional_likelihood_data <- 0L
+      if (!is.null(additional_likelihood_data)) {
+        additional_likelihood_data <- private$convert_additional_likelihood_data(additional_likelihood_data, num_data)
+        num_additional_likelihood_data <- as.integer(dim(additional_likelihood_data)[2])
+      }
+      .Call(
+        GPB_SetConditioningData_R
+        , private$handle
+        , num_data
+        , cluster_ids_int$cluster_ids
+        , group_data_c_str
+        , group_rand_coef_data_c
+        , gp_coords_c
+        , gp_rand_coef_data_c
+        , weights
+        , num_additional_likelihood_data
+        , additional_likelihood_data
+        , y
+        , X_c
+        , offset
+      )
+      if (!is.null(cluster_ids_pred_int)) {
+        # Only the cluster IDs are replaced: NULL and -1 leave the other data and the settings unchanged
+        .Call(
+          GPB_SetPredictionData_R
+          , private$handle
+          , length(cluster_ids_pred_int)
+          , cluster_ids_pred_int
+          , NULL, NULL, NULL, NULL, NULL, NULL
+          , -1L, -1, -1L, -1L, NULL, -1, -1
+        )
+      }
+      private$num_data <- num_data
+      private$cluster_ids_map_to_int <- cluster_ids_int$map_to_int
+      if (private$num_group_re > 0) {
+        private$nb_groups <- private$num_groups(group_data)
+      }
+      if (!isTRUE(private$free_raw_data)) {
+        private$group_data <- group_data
+        private$group_rand_coef_data <- group_rand_coef_data
+        private$gp_coords <- gp_coords
+        private$gp_rand_coef_data <- gp_rand_coef_data
+        private$cluster_ids <- cluster_ids
+        private$weights <- weights
+        private$additional_likelihood_data <- additional_likelihood_data
+      }
+      private$has_offset <- !is.null(offset)
+      if (private$model_has_been_loaded_from_saved_file) {
+        private$y_loaded_from_file <- y
+      }
+      # Statistics of the estimation such as the log-likelihood refer to the data used for estimating the parameters
+      private$model_fitted <- FALSE
+      private$conditioning_data_has_been_set <- TRUE
+      return(invisible(NULL))
+    },
+
     expand_fidelity_specific_covariates = function(X, fidelity, context) {
       fidelity <- as.vector(fidelity)
       if (length(fidelity) != nrow(X)) {
@@ -3181,7 +3467,7 @@ gpb.GPModel <- R6::R6Class(
       if (startsWith(private$cov_function, "ar1_mf_")) {
         base_cov_function <- substring(private$cov_function, nchar("ar1_mf_") + 1L)
         dim_spatial <- private$dim_coords - 1L
-        if (base_cov_function == "space_time_gneiting") {
+        if (base_cov_function %in% c("space_time_gneiting", "space_time_gneiting_powered_exponential")) {
           num_par_base <- 7L
         } else if (base_cov_function == "matern_space_time" | base_cov_function == "exponential_space_time" |
                    base_cov_function == "matern_estimate_shape") {
@@ -3191,13 +3477,15 @@ gpb.GPModel <- R6::R6Class(
           num_par_base <- 1L + dim_spatial
         } else if (base_cov_function == "matern_ard_estimate_shape") {
           num_par_base <- 2L + dim_spatial
+        } else if (base_cov_function == "matern_space_time_estimate_shape") {
+          num_par_base <- 4L
         } else if (base_cov_function == "linear") {
           num_par_base <- 1L
         } else {
           num_par_base <- 2L
         }
         num_par_per_GP <- 2L * num_par_base + 1L
-      } else if (private$cov_function == "space_time_gneiting") {
+      } else if (private$cov_function %in% c("space_time_gneiting", "space_time_gneiting_powered_exponential")) {
         num_par_per_GP <- 7L
       } else if (private$cov_function == "matern_space_time" | private$cov_function == "exponential_space_time" | 
                  private$cov_function == "matern_estimate_shape") {
@@ -3207,6 +3495,8 @@ gpb.GPModel <- R6::R6Class(
         num_par_per_GP <- 1L + private$dim_coords
       } else if (private$cov_function == "matern_ard_estimate_shape") {
         num_par_per_GP <- 2L + private$dim_coords
+      } else if (private$cov_function == "matern_space_time_estimate_shape") {
+        num_par_per_GP <- 4L
       } else if (private$cov_function == "wendland" | private$cov_function == "linear" | 
                  private$cov_function == "linear_no_woodbury") {
         num_par_per_GP <- 1L
@@ -3781,15 +4071,27 @@ summary.GPModel <- function(object, std_err = TRUE, ...){
 #' @param vecchia_pred_type A \code{string} specifying the type of Vecchia approximation used for making predictions.
 #' This is discontinued here. Use the function 'set_prediction_data' to specify this
 #'
-#' @return Predictions from a \code{GPModel}. A list with three entries is returned:
+#' @return Predictions from a \code{GPModel}. A list with the following entries is returned:
 #' \itemize{
-#' \item{ "mu" (first entry): predictive (=posterior) mean. For (generalized) linear mixed
-#' effects models, i.e., models with a linear regression term, this consists of the sum of 
-#' fixed effects and random effects predictions }
-#' \item{ "cov" (second entry): predictive (=posterior) covariance matrix. 
-#' This is NULL if 'predict_cov_mat=FALSE'  }
-#' \item{ "var" (third entry) : predictive (=posterior) variances. 
-#' This is NULL if 'predict_var=FALSE'  }
+#' \item{ "mu": predictive (=posterior) mean. For (generalized) linear mixed
+#' effects models, i.e., models with a linear regression term, this consists of the sum of
+#' fixed effects and random effects predictions. This is NA if 'sample_prior=TRUE' }
+#' \item{ "cov": predictive (=posterior) covariance matrix.
+#' This is NA if 'predict_cov_mat=FALSE'  }
+#' \item{ "var": predictive (=posterior) variances.
+#' This is NA if 'predict_var=FALSE'  }
+#' \item{ "posterior_samples": a matrix with samples from the posterior in its columns.
+#' This is NA if 'sample_posterior=FALSE'  }
+#' \item{ "prior_samples": a matrix with samples from the prior at the training data locations in its columns.
+#' This is NA if 'sample_prior=FALSE'  }
+#' \item{ "mu_scale", "var_scale" (and analogously with the suffixes "_zero", "_shape", and "_dispersion"): only for likelihoods
+#' with several parameters that are modeled with a predictor, e.g., the log-error variance for "gaussian_heteroscedastic".
+#' The suffixes are those of the names of the corresponding regression coefficients. If 'predict_response=FALSE',
+#' these are the predictive means and variances of the latent predictors of these additional parameters,
+#' and "mu", "cov", "var", and "posterior_samples" refer to the first parameter (e.g., the mean). Otherwise, they are NA.
+#' "var_scale" etc. are NA if 'predict_var=FALSE'. The variances are zero for parameters with fixed effects only
+#' (all of these likelihoods except "gaussian_heteroscedastic_fixed_and_random"), as "var" also does not include
+#' the uncertainty in the fixed effects }
 #' }
 #'
 #' @examples
@@ -4127,7 +4429,8 @@ set_prediction_data.GPModel <- function(gp_model
 #' @param cov_pars A \code{vector} with \code{numeric} elements. 
 #' Covariance parameters of Gaussian process and  random effects
 #' @param aux_pars A \code{vector} with \code{numeric} elements. 
-#' Additional parameters for non-Gaussian likelihoods (e.g., shape parameter of a gamma or negative_binomial likelihood)
+#' Additional parameters for non-Gaussian likelihoods (e.g., shape parameter of a gamma or negative_binomial likelihood).
+#' They are the current values of the model afterwards (e.g., for predictions), but not initial values for a later estimation
 #' @inheritParams GPModel_shared_params
 #' @param fixed_effects A \code{numeric} \code{vector} with fixed effects, e.g., containing a linear predictor. 
 #' The length of this vector needs to equal the number of training data points times the number of fixed-effect sets.
@@ -4161,7 +4464,8 @@ neg_log_likelihood <- function(gp_model
 #' @param cov_pars A \code{vector} with \code{numeric} elements. 
 #' Covariance parameters of Gaussian process and  random effects
 #' @param aux_pars A \code{vector} with \code{numeric} elements. 
-#' Additional parameters for non-Gaussian likelihoods (e.g., shape parameter of a gamma or negative_binomial likelihood)
+#' Additional parameters for non-Gaussian likelihoods (e.g., shape parameter of a gamma or negative_binomial likelihood).
+#' They are the current values of the model afterwards (e.g., for predictions), but not initial values for a later estimation
 #' @inheritParams GPModel_shared_params
 #' @param fixed_effects A \code{numeric} \code{vector} with fixed effects, e.g., containing a linear predictor. 
 #' The length of this vector needs to equal the number of training data points times the number of fixed-effect sets.
@@ -4284,6 +4588,128 @@ predict_training_data_random_effects.gpb.Booster <- function(gp_model,
 
   return(gp_model$predict_training_data_random_effects(predict_var = predict_var,
                                                        ...))
+}
+
+#' Set the data on which predictions are conditioned
+#'
+#' Replace the data on which the predictive distribution of the random effects and Gaussian processes
+#' is conditioned without re-estimating any parameter: the covariance parameters, the linear regression
+#' coefficients, the auxiliary parameters of the likelihood, and, for a \code{gpb.Booster}, the tree ensemble
+#' keep their values. This can be used, e.g., for one-step-ahead predictions with a model whose parameters
+#' have been estimated once.
+#'
+#' All data on which predictions are conditioned is replaced. For an expanding window, all observations up to
+#' the current time point are thus given, and for a rolling window, the observations in the window. The random
+#' effects are set up for the new data as when a model is created, e.g., the neighbors of a Vecchia
+#' approximation and the inducing points are determined anew. The settings of \code{set_optim_params} and
+#' \code{set_prediction_data} are kept, including data for predictions set with \code{set_prediction_data}.
+#' Predictions are thus calculated as for a new model that is created with the new data and the same arguments
+#' and to which the estimated parameters are given.
+#'
+#' Afterwards, standard errors and statistics of the estimation such as the log-likelihood are not available
+#' anymore, since they refer to the data used for estimating the parameters, and a \code{gpb.Booster} cannot be
+#' trained or evaluated anymore. For a \code{GPModel} that is used in a \code{gpb.Booster}, the conditioning data
+#' has to be set through the \code{gpb.Booster}.
+#'
+#' @param gp_model A \code{GPModel} or a \code{gpb.Booster} with a \code{GPModel}
+#' @param ... Additional arguments passed to methods.
+#'
+#' @return The \code{GPModel} or \code{gpb.Booster} with the new conditioning data (invisibly)
+#'
+#' @examples
+#' \donttest{
+#' data(GPBoost_data, package = "gpboost")
+#' # Estimate the parameters with the first 400 observations
+#' gp_model <- fitGPModel(gp_coords = coords[1:400, ], cov_function = "exponential",
+#'                        likelihood = "gaussian", y = y[1:400])
+#' # Condition the predictions on all 500 observations without re-estimating the parameters
+#' set_conditioning_data(gp_model, y = y, gp_coords = coords)
+#' pred <- predict(gp_model, gp_coords_pred = coords_test, predict_var = TRUE)
+#' }
+#' @author Fabio Sigrist
+#' @export
+#'
+set_conditioning_data <- function(gp_model, ...) UseMethod("set_conditioning_data")
+
+#' @param y A \code{vector} with the response variable data on which predictions are conditioned
+#' @param group_data A \code{vector} or \code{matrix} whose columns are the grouping variables for grouped
+#' random effects of the new data (same format as for \code{GPModel})
+#' @param group_rand_coef_data A \code{vector} or \code{matrix} with covariate data for grouped random coefficients
+#' @param gp_coords A \code{matrix} with coordinates (= inputs / features) for the Gaussian process
+#' @param gp_rand_coef_data A \code{vector} or \code{matrix} with covariate data for Gaussian process random coefficients
+#' @param cluster_ids A \code{vector} with elements indicating independent realizations of random effects / Gaussian processes
+#' @param X A \code{matrix} with covariate data for the linear predictor (required if and only if the model has one)
+#' @param offset A \code{numeric} \code{vector} with additional fixed effects (required if the parameters have been
+#' estimated with an offset). Its length is the number of data points times the number of fixed-effect sets
+#' @param weights A \code{vector} with sample weights (required if and only if the model has weights)
+#' @param additional_likelihood_data A \code{vector} or \code{matrix} with additional likelihood data
+#' (required if and only if the model has been created with it)
+#' @method set_conditioning_data GPModel
+#' @rdname set_conditioning_data
+#' @export
+#'
+set_conditioning_data.GPModel <- function(gp_model,
+                                          y,
+                                          group_data = NULL,
+                                          group_rand_coef_data = NULL,
+                                          gp_coords = NULL,
+                                          gp_rand_coef_data = NULL,
+                                          cluster_ids = NULL,
+                                          X = NULL,
+                                          offset = NULL,
+                                          weights = NULL,
+                                          additional_likelihood_data = NULL,
+                                          ...) {
+
+  if (!gpb.check.r6.class(gp_model, "GPModel")) {
+    stop("set_conditioning_data.GPModel: gp_model needs to be a ", sQuote("GPModel"))
+  }
+
+  invisible(gp_model$set_conditioning_data(y = y,
+                                           group_data = group_data,
+                                           group_rand_coef_data = group_rand_coef_data,
+                                           gp_coords = gp_coords,
+                                           gp_rand_coef_data = gp_rand_coef_data,
+                                           cluster_ids = cluster_ids,
+                                           X = X,
+                                           offset = offset,
+                                           weights = weights,
+                                           additional_likelihood_data = additional_likelihood_data))
+}
+
+#' @param data A \code{matrix} with the features of the tree ensemble for the data on which predictions are conditioned
+#' @param label A \code{vector} with the response variable data on which predictions are conditioned
+#' @method set_conditioning_data gpb.Booster
+#' @rdname set_conditioning_data
+#' @export
+#'
+set_conditioning_data.gpb.Booster <- function(gp_model,
+                                              data,
+                                              label,
+                                              group_data = NULL,
+                                              group_rand_coef_data = NULL,
+                                              gp_coords = NULL,
+                                              gp_rand_coef_data = NULL,
+                                              cluster_ids = NULL,
+                                              offset = NULL,
+                                              weights = NULL,
+                                              additional_likelihood_data = NULL,
+                                              ...) {
+
+  if (!gpb.check.r6.class(gp_model, "gpb.Booster")) {
+    stop("set_conditioning_data.gpb.Booster: gp_model needs to be a ", sQuote("gpb.Booster"))
+  }
+
+  invisible(gp_model$set_conditioning_data(data = data,
+                                           label = label,
+                                           group_data = group_data,
+                                           group_rand_coef_data = group_rand_coef_data,
+                                           gp_coords = gp_coords,
+                                           gp_rand_coef_data = gp_rand_coef_data,
+                                           cluster_ids = cluster_ids,
+                                           offset = offset,
+                                           weights = weights,
+                                           additional_likelihood_data = additional_likelihood_data))
 }
 
 #' Get (estimated) covariance parameters

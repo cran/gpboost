@@ -22,11 +22,6 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
   # a few 1e-6 occur under valgrind in particular, which does not reproduce floating point arithmetic
   # bit-wise (it rounds the 80 bit intermediate results of x87 to 64 bit and its libm differs)
   relax_tolerance_strict <- function(tol) if (USE_STRICT_TOLERANCES) tol else 100 * tol
-  # Covariance functions with a general (non-fixed) smoothness need 'std::cyl_bessel_k', which is a C++17
-  # feature that is not provided by every standard library (in particular not by libc++, which is used by
-  # clang on macOS and in the clang sanitizer containers of R-hub / CRAN)
-  SKIP_BESSEL_COV_TESTS <- !gpboost:::has_std_cyl_bessel_k() &&
-    Sys.getenv("GPBOOST_RUN_BESSEL_COV_TESTS") != "true"
 
   DEFAULT_OPTIM_PARAMS <- list(optimizer_cov = "gradient_descent", optimizer_coef = "gradient_descent",
                                use_nesterov_acc = TRUE, lr_cov=0.1, lr_coef = 0.1, maxit = 1000,
@@ -128,11 +123,17 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
           tolerance_loc_1 <- 2
           tolerance_loc_2 <- 0.05
           tolerance_loc_3 <- 6
+          # The nugget variance is small (0.014), and the intercept is weakly identified since the linear
+          # kernel of the uncentred coordinates contains the constant direction. With the default CG
+          # tolerance of 1e-2, the estimates and predictions then depend on the last bits of the data:
+          # perturbations of y of the order of the machine precision change the coefficients by up to 0.16
+          params_loc <- c(params, list(cg_delta_conv = 1e-6))
         } else {
           tolerance_loc_1 <- TOLERANCE_STRICT
           tolerance_loc_2 <- TOLERANCE_STRICT
           tolerance_loc_3 <- TOLERANCE_STRICT
           tolerance_loc_4 <- 0.002
+          params_loc <- params
         }
 
         # Evaluate negative log-likelihood
@@ -144,7 +145,7 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
         expect_lt(abs(nll-nll_exp),tolerance_loc_1)
         # Estimation
         capture.output( gp_model <- fitGPModel(gp_coords = coords_lin, likelihood = likelihood,  cov_function = cov_function,
-                                               matrix_inversion_method = matrix_inversion_method, X=X, y = y, params = params) , file='NUL')
+                                               matrix_inversion_method = matrix_inversion_method, X=X, y = y, params = params_loc) , file='NUL')
         cov_pars_exp <- c(0.01428942126, 0.92806146725)
         coef_exp <- c(0.08076221412, 1.97947766605)
         nll_opt_exp <- 81.26251299
@@ -241,7 +242,9 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
           capture.output( gp_model <- fitGPModel(gp_coords = coords_lin, likelihood = likelihood,  cov_function = cov_function,
                                                  matrix_inversion_method = matrix_inversion_method, X=X, y = y, params = params,
                                                  gp_approx = gp_approx, num_ind_points = num_ind_points, ind_points_selection = ind_points_selection) , file='NUL')
-          expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_exp)),0.02)
+          # The FITC estimates are (0.0129, 0.863). With a gradient that did not contain the derivative of the jitter of the
+          #   inducing point matrix, the optimization stopped at (0.0119, 0.913), where the gradient wrt the log-parameters is (-1.43, 1.43)
+          expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_exp)),0.08)
           expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = FALSE))-coef_exp)),0.05)
           expect_lt(sum(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_exp)),2.5)
           capture.output( pred <- predict(gp_model, y=y, gp_coords_pred = coord_test, X_pred = X_test,
@@ -266,7 +269,9 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                                                  num_ind_points = num_ind_points, ind_points_selection = ind_points_selection) , file='NUL')
           expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_exp)),relax_tolerance(tolerance_loc_4, cov_pars_exp))
           expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = FALSE))-coef_exp)),tolerance_loc_4)
-          expect_lt(sum(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_exp)),tolerance_loc_4)
+          # The negative log-likelihood of VIF with n - 1 inducing points differs from the exact one by about 2e-3,
+          #   and by how much depends on the order of summation in the dense calculations (1.8e-3 to 2.1e-3)
+          expect_lt(sum(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_exp)),1.5*tolerance_loc_4)
           capture.output( pred <- predict(gp_model, y=y, gp_coords_pred = coord_test, X_pred = X_test,
                                           predict_var=TRUE, predict_response = FALSE) , file='NUL')
           expect_lt(sum(abs(pred$mu-expected_mu)),tolerance_loc_4)
@@ -1035,7 +1040,9 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     capture.output( gp_model <- fitGPModel(gp_coords = coords, likelihood = likelihood,  cov_function = cov_function,
                                            matrix_inversion_method = matrix_inversion_method, X=X, y = y, params = params,
                                            gp_approx = gp_approx, num_ind_points = num_ind_points, ind_points_selection = ind_points_selection) , file='NUL')
-    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_exp)),tol_fitc2)
+    # The marginal variance is almost zero at the optimum, and the range parameters are thus not identified. The
+    #   approximation can end at other range parameters with the same likelihood, so that only the variances are compared
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))[1:2]-cov_pars_exp[1:2])),TOLERANCE_MEDIUM)
     expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = FALSE))-coef_exp)),tol_fitc2)
     expect_lt(sum(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_exp)),1)
     capture.output( pred <- predict(gp_model, y=y, gp_coords_pred = coord_test, X_pred = X_test,
@@ -1078,7 +1085,9 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                                            matrix_inversion_method = matrix_inversion_method, X=X, y = y, params = params,
                                            gp_approx = gp_approx, num_neighbors = num_neighbors,
                                            num_ind_points = num_ind_points, ind_points_selection = ind_points_selection) , file='NUL')
-    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_exp)),tol_vif)
+    # The marginal variance is almost zero at the optimum, and the range parameters are thus not identified. The
+    #   approximation can end at other range parameters with the same likelihood, so that only the variances are compared
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))[1:2]-cov_pars_exp[1:2])),TOLERANCE_MEDIUM)
     expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = FALSE))-coef_exp)),tol_vif)
     expect_lt(sum(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_exp)),tol_vif)
     capture.output( pred <- predict(gp_model, y=y, gp_coords_pred = coord_test, X_pred = X_test,
@@ -1285,13 +1294,16 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     #   at a distance of 0.065 from the optimum. Where the optimizer stops on this ridge can therefore vary with small numerical
     #   differences. For FITC with clang and libc++, a run deviated by 0.065 (covariance parameters), 0.011 (coefficients),
     #   and 0.016 (negative log-likelihood), but by less than 3e-3 for the predictions, while other runs of the same build
-    #   did not deviate. For VIF, the optimizer also stops at slightly different points (the negative log-likelihoods at the
-    #   optimum differed by at most 1.2e-6)
+    #   did not deviate. For VIF, the optimizer also stops at slightly different points: the negative log-likelihoods at the
+    #   optimum differed by at most 1.2e-6, the estimates by up to 2.5e-4 between the OpenBLAS kernels for different CPU types
+    #   and by 3.1e-3 on a CI runner. On this ridge, the convergence tolerance (a relative change of the negative log-likelihood
+    #   of 1e-6, i.e., about 5e-5) allows stopping points up to a distance of about 6e-3 from the optimum
     ind_points_selection <- "random"
     num_ind_points <- n - 1
     for (gp_approx in c("fitc", "vif")) {
       tol_approx <- if (gp_approx == "fitc") 3e-3 else 1e-3
-      tol_estimates <- if (gp_approx == "fitc") 0.1 else 1e-3
+      tol_estimates <- if (gp_approx == "fitc") 0.1 else 1e-2
+      tol_nll_opt <- if (gp_approx == "fitc") 0.1 else 1e-3
       tol_nll_eval <- if (gp_approx == "fitc") 0.1 else 1e-4
       capture.output( gp_model <- GPModel(gp_coords = coords, likelihood = likelihood, cov_function = cov_function, cov_fct_order = cov_fct_order,
                                           gp_approx = gp_approx, num_ind_points = num_ind_points, ind_points_selection = ind_points_selection,
@@ -1303,7 +1315,7 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                                              ind_points_selection = ind_points_selection, num_neighbors = n - 1, vecchia_ordering = "none") , file='NUL')
       expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_exp)),tol_estimates)
       expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = FALSE))-coef_exp)),tol_estimates)
-      expect_lt(sum(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_exp)),tol_estimates)
+      expect_lt(sum(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_exp)),tol_nll_opt)
       capture.output( pred <- predict(gp_model, y=y, gp_coords_pred = coord_test, X_pred = X_test,
                                       predict_var=TRUE, predict_response = FALSE) , file='NUL')
       expect_lt(sum(abs(pred$mu-expected_mu)),tol_approx)
@@ -1325,7 +1337,7 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     gp_model$set_optim_params(params=OPTIM_PARAMS_BFGS)
     capture.output( cvbst <- gpb.cv(params = params_cv, data = dtrain, gp_model = gp_model, nrounds = 20, early_stopping_rounds = 5,
                                     folds = folds, verbose = 0, eval = "l2") , file='NUL')
-    expect_lt(abs(cvbst$best_score-0.1503614213),TOLERANCE_MEDIUM)
+    expect_lt(abs(cvbst$best_score-0.1503614213),relax_tolerance(TOLERANCE_MEDIUM, 0.1503614213))
     expect_equal(cvbst$best_iter, 14)
 
     ## GP random coefficients: all components use the same order
@@ -1597,7 +1609,9 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     capture.output( gp_model_fitc <- fitGPModel(gp_coords = time_0, cov_function = "hurst", cov_fct_order = 2, likelihood = "poisson", y = y_pois_0,
                                                 matrix_inversion_method = "cholesky", gp_approx = "fitc", num_ind_points = n - 1,
                                                 ind_points_selection = "random") , file='NUL')
-    expect_lt(sum(abs(gp_model_fitc$get_cov_pars()-gp_model$get_cov_pars())),TOLERANCE_MEDIUM)
+    # The covariance parameters are compared relatively: the likelihood is flat in the variance (about 17), and the two
+    #   fits stop at variances that differ by about 1e-3 with negative log-likelihoods that differ by about 1e-6
+    expect_lt(sum(abs(gp_model_fitc$get_cov_pars()-gp_model$get_cov_pars()) / gp_model$get_cov_pars()),TOLERANCE_MEDIUM)
     expect_lt(abs(gp_model_fitc$get_current_neg_log_likelihood()-gp_model$get_current_neg_log_likelihood()),TOLERANCE_MEDIUM)
 
     # Methods that use centroids ('kmeans++', 'cover_tree', 'space_time_kmeans++') can place an inducing point at the origin also if no

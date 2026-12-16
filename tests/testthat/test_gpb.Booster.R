@@ -164,6 +164,22 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     
   })
   
+  test_that("gpb.load() gives an error for a model string with an invalid tree", {
+    # The trees are parsed in a parallel loop, from which the error has to propagate
+    set.seed(708L)
+    X <- matrix(rnorm(200L), ncol = 1L)
+    bst <- gpb.train(
+      data = gpb.Dataset(X, label = rnorm(200L))
+      , params = list(objective = "regression", num_leaves = 2L, verbose = -1L)
+      , nrounds = 1L
+      , verbose = 0
+    )
+    model_string <- sub("threshold=[^\n]*", "threshold=abc", bst$save_model_to_string())
+    expect_error({
+      capture.output(gpb.load(model_str = model_string), file = "NUL")
+    }, regexp = "Failed to parse double: abc")
+  })
+  
   test_that("Loading a Booster from a text file works", {
     set.seed(708L)
     data(agaricus.train, package = "gpboost")
@@ -270,6 +286,29 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_identical(pred, pred2)
   })
   
+  test_that("Infinite thresholds are kept when a Booster is saved and loaded", {
+    # A split of all non-missing values from the missing ones has the threshold inf. The negative values make
+    # this split different from the one of the missing values and the lowest bin
+    set.seed(1L)
+    n <- 1000L
+    x <- rnorm(n)
+    is_missing <- runif(n) < 0.3
+    x[is_missing] <- NA
+    y <- ifelse(is_missing, 0, 1) + 0.1 * rnorm(n)
+    X <- matrix(x, ncol = 1L)
+    bst <- gpb.train(
+      data = gpb.Dataset(X, label = y)
+      , params = list(objective = "regression", num_leaves = 2L, verbose = -1L)
+      , nrounds = 10L
+      , verbose = 0
+    )
+    pred <- predict(bst, X)
+    model_string <- bst$save_model_to_string()
+    expect_true(grepl("threshold=inf", model_string, fixed = TRUE))
+    bst2 <- gpb.load(model_str = model_string)
+    expect_identical(predict(bst2, X), pred)
+  })
+  
   test_that("If a string and a file are both passed to gpb.load() the file is used model_str is totally ignored", {
     set.seed(708L)
     data(agaricus.train, package = "gpboost")
@@ -326,7 +365,25 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_true(is.na(bst$best_score))
     expect_true(all(bst$predict(agaricus.train$data) == 0.5))
   })
-  
+
+  test_that("Values returned by current_iter() and dim() are not changed by later calls", {
+    data(agaricus.train, package = "gpboost")
+    dtrain <- gpb.Dataset(agaricus.train$data, label = agaricus.train$label)
+    dsmall <- gpb.Dataset(agaricus.train$data[1:100, 1:10], label = agaricus.train$label[1:100])
+    dsmall$construct()
+    params <- list(objective = "binary", num_leaves = 4L, verbose = -1L)
+    bst_2 <- gpb.train(params = params, data = dtrain, nrounds = 2L, verbose = 0)
+    bst_5 <- gpb.train(params = params, data = dtrain, nrounds = 5L, verbose = 0)
+    num_iter_2 <- bst_2$current_iter()
+    num_iter_5 <- bst_5$current_iter()
+    expect_equal(num_iter_2, 2L)
+    expect_equal(num_iter_5, 5L)
+    dim_train <- dim(dtrain)
+    dim_small <- dim(dsmall)
+    expect_equal(dim_train, dim(agaricus.train$data))
+    expect_equal(dim_small, c(100L, 10L))
+  })
+
   test_that("Creating a Booster from a Dataset with an existing predictor should work", {
     set.seed(708L)
     data(agaricus.train, package = "gpboost")
@@ -554,13 +611,16 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
       )
       expect_true(gpboost:::gpb.is.Booster(bst))
       
+      # In the third node of the first tree, 'stalk-root=rooted' and 'stalk-surface-below-ring=scaly' split the
+      # training data in the same way. Their gains are equal in exact arithmetic, and the rounding, which differs
+      # between compilers, decides which of them is chosen
       .feat_importance_from_string <- function(model_string) {
         file_lines <- strsplit(model_string, "\n")[[1L]]
         start_indx <- which(grepl("^feature_importances\\:$", file_lines)) + 1L
         blank_line_indices <- which(file_lines == "")
         end_indx <- blank_line_indices[blank_line_indices > start_indx][1L] - 1L
         importances <- file_lines[start_indx: end_indx]
-        return(importances)
+        return(sub("^stalk-surface-below-ring=scaly=", "stalk-root=rooted=", importances))
       }
       
       GAIN_IMPORTANCE <- 1L
@@ -579,7 +639,8 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
       
       SPLIT_IMPORTANCE <- 0L
       model_string <- bst$save_model_to_string(feature_importance_type = SPLIT_IMPORTANCE)
-      expect_equal(
+      # All features have importance 1, and features with equal importance are listed in the order of the columns
+      expect_setequal(
         .feat_importance_from_string(model_string)
         , c(
           "odor=none=1"
@@ -881,6 +942,97 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                                               offset_pred = offset_os, predict_var = FALSE), file = 'NUL')
     expect_lt(max(abs(pred_os$response_mean - pred_os_loaded$response_mean)), 1E-10)
     unlink(file_os)
+  })
+
+  test_that("Feature names with special characters can be used, dumped, saved, and loaded", {
+
+    # Feature names used to be rejected if they contained any of the characters " , : [ ] { }, and a
+    # backslash produced invalid JSON in gpb.dump(). Spaces and line breaks are the separators of the
+    # text model format and are replaced with '_'
+    feature_names_fn <- c("a,b", "a:b", "x[1]", "{x}", "\"quoted\"", "C:\\temp", "two\nlines", "x y")
+    expected_names_fn <- c("a,b", "a:b", "x[1]", "{x}", "\"quoted\"", "C:\\temp", "two_lines", "x_y")
+    n_fn <- 200L
+    p_fn <- length(feature_names_fn)
+    set.seed(3)# the test compares names and predictions with each other, it does not use hard-wired values
+    X_fn <- matrix(runif(n_fn * p_fn), ncol = p_fn)
+    colnames(X_fn) <- feature_names_fn
+    group_fn <- rep(1:20, each = n_fn / 20L)
+    y_fn <- as.vector(X_fn %*% seq_len(p_fn)) + rnorm(20)[group_fn] + rnorm(n_fn, sd = 0.1)
+    params_fn <- list(objective = "regression_l2", learning_rate = 0.1, min_data_in_leaf = 5L, verbose = -1L)
+    names_of_dump <- function(booster) {
+      json_model <- gpb.dump(booster)
+      expect_true(RJSONIO::isValidJSON(json_model, asText = TRUE))
+      parsed_model <- RJSONIO::fromJSON(content = json_model, simplify = FALSE)
+      expect_true(all(names(parsed_model$feature_infos) %in% expected_names_fn))
+      expect_gt(length(parsed_model$feature_importances), 0L)
+      expect_true(all(names(parsed_model$feature_importances) %in% expected_names_fn))
+      unlist(parsed_model$feature_names)
+    }
+
+    # Boosting without a gp_model
+    dtrain_fn <- gpb.Dataset(data = X_fn, label = y_fn)
+    expect_output(bst_fn <- gpb.train(data = dtrain_fn, nrounds = 5L, params = params_fn, verbose = 0),
+                  regexp = "whitespaces in feature_names")
+    expect_identical(colnames(dtrain_fn), expected_names_fn)
+    expect_identical(names_of_dump(bst_fn), expected_names_fn)
+    imp_fn <- gpb.importance(bst_fn)
+    expect_gt(nrow(imp_fn), 0L)
+    expect_true(all(imp_fn$Feature %in% expected_names_fn))
+    split_features_fn <- stats::na.omit(gpb.model.dt.tree(bst_fn)$split_feature)
+    expect_gt(length(split_features_fn), 0L)
+    expect_true(all(split_features_fn %in% expected_names_fn))
+    pred_fn <- predict(bst_fn, X_fn)
+    model_file_fn <- tempfile(fileext = ".model")
+    gpb.save(bst_fn, model_file_fn)
+    bst_fn_file <- gpb.load(filename = model_file_fn)
+    unlink(model_file_fn)
+    expect_identical(names_of_dump(bst_fn_file), expected_names_fn)
+    expect_identical(predict(bst_fn_file, X_fn), pred_fn)
+    bst_fn_str <- gpb.load(model_str = bst_fn$save_model_to_string())
+    expect_identical(names_of_dump(bst_fn_str), expected_names_fn)
+    expect_identical(predict(bst_fn_str, X_fn), pred_fn)
+
+    # Boosting with a gp_model, whose model file is a JSON file that contains the booster as a string
+    dtrain_fn_gp <- gpb.Dataset(data = X_fn, label = y_fn)
+    gp_model_fn <- GPModel(group_data = group_fn, likelihood = "gaussian")
+    expect_output(bst_fn_gp <- gpb.train(data = dtrain_fn_gp, gp_model = gp_model_fn, nrounds = 5L,
+                                         params = params_fn, verbose = 0),
+                  regexp = "whitespaces in feature_names")
+    expect_identical(names_of_dump(bst_fn_gp), expected_names_fn)
+    pred_fn_gp <- predict(bst_fn_gp, data = X_fn, group_data_pred = group_fn, predict_var = FALSE)
+    file_fn_gp <- tempfile(fileext = ".json")
+    gpb.save(bst_fn_gp, filename = file_fn_gp, save_raw_data = TRUE)
+    bst_fn_gp_loaded <- gpb.load(filename = file_fn_gp)
+    unlink(file_fn_gp)
+    expect_identical(names_of_dump(bst_fn_gp_loaded), expected_names_fn)
+    pred_fn_gp_loaded <- predict(bst_fn_gp_loaded, data = X_fn, group_data_pred = group_fn, predict_var = FALSE)
+    expect_lt(max(abs(pred_fn_gp$response_mean - pred_fn_gp_loaded$response_mean)), 1E-10)
+  })
+
+  test_that("Categorical features and interaction constraints can be given by names with spaces or line breaks", {
+
+    # A Dataset replaces spaces and line breaks in feature names with '_'. The names in categorical_feature and
+    # interaction_constraints used to be compared with these stored names whenever a Dataset was constructed with
+    # the names of an already constructed reference, e.g., a separately created validation set, and were not found
+    set.seed(5)# the test checks names, it does not use hard-wired values
+    n_nf <- 200L
+    X_nf <- cbind(sample(0:3, n_nf, replace = TRUE), runif(n_nf), runif(n_nf))
+    colnames(X_nf) <- c("cat x", "two\nlines", "z")
+    y_nf <- X_nf[, 1] + X_nf[, 2] + X_nf[, 3] + rnorm(n_nf, sd = 0.1)
+    params_nf <- list(objective = "regression_l2", min_data_in_leaf = 5L, verbose = -1L,
+                      interaction_constraints = list(c("cat x", "two_lines"), "z"))
+    for (categorical_feature_nf in c("cat x", "cat_x")) {
+      dtrain_nf <- gpb.Dataset(X_nf, label = y_nf, categorical_feature = categorical_feature_nf)
+      dvalid_nf <- gpb.Dataset(X_nf, label = y_nf)
+      expect_output(bst_nf <- gpb.train(data = dtrain_nf, valids = list(valid = dvalid_nf), nrounds = 2L,
+                                        params = params_nf, verbose = 0),
+                    regexp = "whitespaces in feature_names")
+      expect_identical(colnames(dvalid_nf), c("cat_x", "two_lines", "z"))
+      parsed_model_nf <- RJSONIO::fromJSON(content = gpb.dump(bst_nf), simplify = FALSE)
+      # only categorical features have a list of values
+      expect_gt(length(parsed_model_nf$feature_infos[["cat_x"]]$values), 0L)
+      expect_length(parsed_model_nf$feature_infos[["z"]]$values, 0L)
+    }
   })
 } else {
   Sys.sleep(30)

@@ -10,6 +10,7 @@
 #include <LightGBM/utils/log.h>
 #include <LightGBM/utils/openmp_wrapper.h>
 #include <LightGBM/utils/text_reader.h>
+#include <GPBoost/blas_backend.h>
 
 #include <R_ext/Rdynload.h>
 
@@ -518,6 +519,25 @@ SEXP LGBM_BoosterUpdateOneIterCustom_R(SEXP handle,
 SEXP LGBM_BoosterRollbackOneIter_R(SEXP handle) {
 	R_API_BEGIN();
 	CHECK_CALL(LGBM_BoosterRollbackOneIter(R_ExternalPtrAddr(handle)));
+	R_API_END();
+	return R_NilValue;
+}
+
+SEXP LGBM_GPBoosterSetGPModelParsOfIteration_R(SEXP handle,
+	SEXP num_iteration) {
+	const int num_iter = Rf_asInteger(num_iteration);
+	R_API_BEGIN();
+	CHECK_CALL(LGBM_GPBoosterSetGPModelParsOfIteration(R_ExternalPtrAddr(handle), num_iter));
+	R_API_END();
+	return R_NilValue;
+}
+
+SEXP LGBM_GPBoosterGetGPModelParsIteration_R(SEXP handle,
+	SEXP out) {
+	int out_iteration;
+	R_API_BEGIN();
+	CHECK_CALL(LGBM_GPBoosterGetGPModelParsIteration(R_ExternalPtrAddr(handle), &out_iteration));
+	INTEGER(out)[0] = out_iteration;
 	R_API_END();
 	return R_NilValue;
 }
@@ -1059,12 +1079,14 @@ SEXP GPB_EvalNegLogLikelihood_R(SEXP handle,
 	SEXP y_data,
 	SEXP cov_pars,
 	SEXP fixed_effects,
+	SEXP aux_pars,
 	SEXP negll) {
 	R_API_BEGIN();
 	CHECK_CALL(GPB_EvalNegLogLikelihood(R_ExternalPtrAddr(handle),
 		R_REAL_PTR(y_data),
 		R_REAL_PTR(cov_pars),
 		R_REAL_PTR(fixed_effects),
+		R_REAL_PTR(aux_pars),
 		R_REAL_PTR(negll)));
 	R_API_END();
 	return R_NilValue;
@@ -1155,13 +1177,6 @@ SEXP GPB_GetNumIt_R(SEXP handle,
 	return R_NilValue;
 }
 
-SEXP GPB_HasStdCylBesselK_R(SEXP has_bessel) {
-	R_API_BEGIN();
-	CHECK_CALL(GPB_HasStdCylBesselK(R_INT_PTR(has_bessel)));
-	R_API_END();
-	return R_NilValue;
-}
-
 SEXP GPB_GetNumParallelThreads_R(SEXP num_threads) {
 	R_API_BEGIN();
 	CHECK_CALL(GPB_GetNumParallelThreads(R_INT_PTR(num_threads)));
@@ -1207,6 +1222,64 @@ SEXP GPB_SetDefaultNumParallelThreads_R(SEXP num_threads) {
 SEXP GPB_SuppressAutoNumParallelThreadsMessage_R() {
 	R_API_BEGIN();
 	CHECK_CALL(GPB_SuppressAutoNumParallelThreadsMessage());
+	R_API_END();
+	return R_NilValue;
+}
+
+SEXP GPB_LoadBLAS_R(SEXP library_path) {
+	const char* library_path_ptr = Rf_translateCharUTF8(Rf_asChar(library_path));
+	int success;
+	R_API_BEGIN();
+	CHECK_CALL(GPB_LoadBLAS(library_path_ptr, &success));
+	R_API_END();
+	return R_NilValue;
+}
+
+SEXP GPB_SetBLAS_R(SEXP blas) {
+	const char* blas_ptr = CHAR(Rf_asChar(blas));
+	R_API_BEGIN();
+	CHECK_CALL(GPB_SetBLAS(blas_ptr));
+	R_API_END();
+	return R_NilValue;
+}
+
+SEXP GPB_GetBLAS_R() {
+	std::vector<char> description(1024);
+	int length = 0;
+	R_API_BEGIN();
+	CHECK_CALL(GPB_GetBLAS((int)description.size(), &length, description.data()));
+	if (length > (int)description.size()) {
+		description.resize(length);
+		CHECK_CALL(GPB_GetBLAS((int)description.size(), &length, description.data()));
+	}
+	R_API_END();
+	return Rf_mkString(description.data());
+}
+
+SEXP GPB_CUDAAvailable_R() {
+	int available = 0;
+	R_API_BEGIN();
+	CHECK_CALL(GPB_CUDAAvailable(&available));
+	R_API_END();
+	return Rf_ScalarLogical(available);
+}
+
+SEXP GPB_GetGPUOperationCounts_R() {
+	std::vector<char> description(1024);
+	int length = 0;
+	R_API_BEGIN();
+	CHECK_CALL(GPB_GetGPUOperationCounts((int)description.size(), &length, description.data()));
+	if (length > (int)description.size()) {
+		description.resize(length);
+		CHECK_CALL(GPB_GetGPUOperationCounts((int)description.size(), &length, description.data()));
+	}
+	R_API_END();
+	return Rf_mkString(description.data());
+}
+
+SEXP GPB_ResetGPUOperationCounts_R() {
+	R_API_BEGIN();
+	CHECK_CALL(GPB_ResetGPUOperationCounts());
 	R_API_END();
 	return R_NilValue;
 }
@@ -1302,6 +1375,30 @@ SEXP GPB_PredictREModel_R(SEXP handle,
 	return R_NilValue;
 }
 
+SEXP GPB_CheckNumSimulatedVectorsPred_R(SEXP handle,
+	SEXP num_data_pred,
+	SEXP predict_cov_mat,
+	SEXP predict_var,
+	SEXP predict_response,
+	SEXP sample_posterior,
+	SEXP num_post_samples,
+	SEXP cluster_ids_data_pred,
+	SEXP use_saved_data) {
+	int32_t numdata_pred = static_cast<int32_t>(Rf_asInteger(num_data_pred));
+	R_API_BEGIN();
+	CHECK_CALL(GPB_CheckNumSimulatedVectorsPred(R_ExternalPtrAddr(handle),
+		numdata_pred,
+		Rf_asLogical(predict_cov_mat),
+		Rf_asLogical(predict_var),
+		Rf_asLogical(predict_response),
+		Rf_asLogical(sample_posterior),
+		Rf_asInteger(num_post_samples),
+		R_INT_PTR(cluster_ids_data_pred),
+		Rf_asLogical(use_saved_data)));
+	R_API_END();
+	return R_NilValue;
+}
+
 SEXP GPB_PredictREModelTrainingDataRandomEffects_R(SEXP handle,
 	SEXP cov_pars,
 	SEXP y_obs,
@@ -1315,6 +1412,44 @@ SEXP GPB_PredictREModelTrainingDataRandomEffects_R(SEXP handle,
 		R_REAL_PTR(out_predict),
 		R_REAL_PTR(fixed_effects),
 		Rf_asLogical(calc_var)));
+	R_API_END();
+	return R_NilValue;
+}
+
+SEXP GPB_SetConditioningData_R(SEXP handle,
+	SEXP num_data,
+	SEXP cluster_ids_data,
+	SEXP re_group_data,
+	SEXP re_group_rand_coef_data,
+	SEXP gp_coords_data,
+	SEXP gp_rand_coef_data,
+	SEXP weights,
+	SEXP num_additional_likelihood_data,
+	SEXP additional_likelihood_data,
+	SEXP y_data,
+	SEXP covariate_data,
+	SEXP fixed_effects) {
+	R_API_BEGIN();
+	CHECK_CALL(GPB_SetConditioningData(R_ExternalPtrAddr(handle),
+		static_cast<int32_t>(Rf_asInteger(num_data)),
+		R_INT_PTR(cluster_ids_data),
+		R_CHAR_PTR_FROM_RAW(re_group_data),
+		R_REAL_PTR(re_group_rand_coef_data),
+		R_REAL_PTR(gp_coords_data),
+		R_REAL_PTR(gp_rand_coef_data),
+		R_REAL_PTR(weights),
+		Rf_asInteger(num_additional_likelihood_data),
+		R_REAL_PTR(additional_likelihood_data),
+		R_REAL_PTR(y_data),
+		R_REAL_PTR(covariate_data),
+		R_REAL_PTR(fixed_effects)));
+	R_API_END();
+	return R_NilValue;
+}
+
+SEXP GPB_SetConditioningDataHasBeenSet_R(SEXP handle) {
+	R_API_BEGIN();
+	CHECK_CALL(GPB_SetConditioningDataHasBeenSet(R_ExternalPtrAddr(handle)));
 	R_API_END();
 	return R_NilValue;
 }
@@ -1519,6 +1654,8 @@ static const R_CallMethodDef CallEntries[] = {
   {"LGBM_BoosterUpdateOneIter_R"      , (DL_FUNC)&LGBM_BoosterUpdateOneIter_R      , 1},
   {"LGBM_BoosterUpdateOneIterCustom_R", (DL_FUNC)&LGBM_BoosterUpdateOneIterCustom_R, 4},
   {"LGBM_BoosterRollbackOneIter_R"    , (DL_FUNC)&LGBM_BoosterRollbackOneIter_R    , 1},
+  {"LGBM_GPBoosterSetGPModelParsOfIteration_R", (DL_FUNC)&LGBM_GPBoosterSetGPModelParsOfIteration_R, 2},
+  {"LGBM_GPBoosterGetGPModelParsIteration_R", (DL_FUNC)&LGBM_GPBoosterGetGPModelParsIteration_R, 2},
   {"LGBM_BoosterGetCurrentIteration_R", (DL_FUNC)&LGBM_BoosterGetCurrentIteration_R, 2},
   {"LGBM_BoosterGetUpperBoundValue_R" , (DL_FUNC)&LGBM_BoosterGetUpperBoundValue_R , 2},
   {"LGBM_BoosterGetLowerBoundValue_R" , (DL_FUNC)&LGBM_BoosterGetLowerBoundValue_R , 2},
@@ -1541,14 +1678,13 @@ static const R_CallMethodDef CallEntries[] = {
   {"GPB_CanCalculateStandardErrorsAuxPars_R", (DL_FUNC)&GPB_CanCalculateStandardErrorsAuxPars_R, 2},
   {"GPB_OptimCovPar_R"                , (DL_FUNC)&GPB_OptimCovPar_R                , 3},
   {"GPB_OptimLinRegrCoefCovPar_R"     , (DL_FUNC)&GPB_OptimLinRegrCoefCovPar_R     , 5},
-  {"GPB_EvalNegLogLikelihood_R"       , (DL_FUNC)&GPB_EvalNegLogLikelihood_R       , 5},
+  {"GPB_EvalNegLogLikelihood_R"       , (DL_FUNC)&GPB_EvalNegLogLikelihood_R       , 6},
   {"GPB_GetCurrentNegLogLikelihood_R" , (DL_FUNC)&GPB_GetCurrentNegLogLikelihood_R , 2},
   {"GPB_GetCovPar_R"                  , (DL_FUNC)&GPB_GetCovPar_R                  , 3},
   {"GPB_GetInitCovPar_R"              , (DL_FUNC)&GPB_GetInitCovPar_R              , 2},
   {"GPB_GetCoef_R"                    , (DL_FUNC)&GPB_GetCoef_R                    , 3},
   {"GPB_GetNumIt_R"                   , (DL_FUNC)&GPB_GetNumIt_R                   , 2},
   {"GPB_GetConvergenceStatus_R"       , (DL_FUNC)&GPB_GetConvergenceStatus_R       , 2},
-  {"GPB_HasStdCylBesselK_R"           , (DL_FUNC)&GPB_HasStdCylBesselK_R           , 1},
   {"GPB_GetNumParallelThreads_R"      , (DL_FUNC)&GPB_GetNumParallelThreads_R      , 1},
   {"GPB_SetNumParallelThreads_R"      , (DL_FUNC)&GPB_SetNumParallelThreads_R      , 1},
   {"GPB_GetDefaultNumParallelThreads_R", (DL_FUNC)&GPB_GetDefaultNumParallelThreads_R, 1},
@@ -1556,9 +1692,18 @@ static const R_CallMethodDef CallEntries[] = {
   {"GPB_GetMaxNumParallelThreads_R"   , (DL_FUNC)&GPB_GetMaxNumParallelThreads_R   , 1},
   {"GPB_SetDefaultNumParallelThreads_R", (DL_FUNC)&GPB_SetDefaultNumParallelThreads_R, 1},
   {"GPB_SuppressAutoNumParallelThreadsMessage_R", (DL_FUNC)&GPB_SuppressAutoNumParallelThreadsMessage_R, 0},
+  {"GPB_LoadBLAS_R"                   , (DL_FUNC)&GPB_LoadBLAS_R                   , 1},
+  {"GPB_SetBLAS_R"                    , (DL_FUNC)&GPB_SetBLAS_R                    , 1},
+  {"GPB_GetBLAS_R"                    , (DL_FUNC)&GPB_GetBLAS_R                    , 0},
+  {"GPB_CUDAAvailable_R"              , (DL_FUNC)&GPB_CUDAAvailable_R              , 0},
+  {"GPB_GetGPUOperationCounts_R"      , (DL_FUNC)&GPB_GetGPUOperationCounts_R      , 0},
+  {"GPB_ResetGPUOperationCounts_R"    , (DL_FUNC)&GPB_ResetGPUOperationCounts_R    , 0},
   {"GPB_SetPredictionData_R"          , (DL_FUNC)&GPB_SetPredictionData_R          , 16},
   {"GPB_PredictREModel_R"             , (DL_FUNC)&GPB_PredictREModel_R             , 21},
+  {"GPB_CheckNumSimulatedVectorsPred_R", (DL_FUNC)&GPB_CheckNumSimulatedVectorsPred_R, 9},
   {"GPB_PredictREModelTrainingDataRandomEffects_R", (DL_FUNC)&GPB_PredictREModelTrainingDataRandomEffects_R, 6},
+  {"GPB_SetConditioningData_R"        , (DL_FUNC)&GPB_SetConditioningData_R        , 13},
+  {"GPB_SetConditioningDataHasBeenSet_R", (DL_FUNC)&GPB_SetConditioningDataHasBeenSet_R, 1},
   {"GPB_GetLikelihoodName_R"          , (DL_FUNC)&GPB_GetLikelihoodName_R          , 1},
   {"GPB_GetOptimizerCovPars_R"        , (DL_FUNC)&GPB_GetOptimizerCovPars_R        , 1},
   {"GPB_GetOptimizerCoef_R"           , (DL_FUNC)&GPB_GetOptimizerCoef_R           , 1},
@@ -1577,9 +1722,47 @@ static const R_CallMethodDef CallEntries[] = {
   {NULL, NULL, 0}
 };
 
+#ifdef GPB_R_LINKED_OPENBLAS
+// OpenBLAS that is linked into the package, see configure.win. The routines are declared with the hidden
+// string lengths of the Fortran calling convention, as in GPBoost::OpenBLASFunctions
+extern "C" {
+	void dgemm_(const char*, const char*, const int*, const int*, const int*, const double*, const double*,
+		const int*, const double*, const int*, const double*, double*, const int*, size_t, size_t);
+	void dgemv_(const char*, const int*, const int*, const double*, const double*, const int*, const double*,
+		const int*, const double*, double*, const int*, size_t);
+	void dsyrk_(const char*, const char*, const int*, const int*, const double*, const double*, const int*,
+		const double*, double*, const int*, size_t, size_t);
+	void dtrsm_(const char*, const char*, const char*, const char*, const int*, const int*, const double*,
+		const double*, const int*, double*, const int*, size_t, size_t, size_t, size_t);
+	void dtrsv_(const char*, const char*, const char*, const int*, const double*, const int*, double*,
+		const int*, size_t, size_t, size_t);
+	void dpotrf_(const char*, const int*, double*, const int*, int*, size_t);
+	void dpotri_(const char*, const int*, double*, const int*, int*, size_t);
+	int openblas_get_parallel();
+	int openblas_get_num_threads();
+	void openblas_set_num_threads(int);
+	char* openblas_get_config();
+}
+#endif
+
 GPBOOST_C_EXPORT void R_init_gpboost(DllInfo* dll);
 
 void R_init_gpboost(DllInfo* dll) {
 	R_registerRoutines(dll, NULL, CallEntries, NULL, NULL);
 	R_useDynamicSymbols(dll, FALSE);
+#ifdef GPB_R_LINKED_OPENBLAS
+	GPBoost::OpenBLASFunctions openblas;
+	openblas.dgemm = dgemm_;
+	openblas.dgemv = dgemv_;
+	openblas.dsyrk = dsyrk_;
+	openblas.dtrsm = dtrsm_;
+	openblas.dtrsv = dtrsv_;
+	openblas.dpotrf = dpotrf_;
+	openblas.dpotri = dpotri_;
+	openblas.get_parallel = openblas_get_parallel;
+	openblas.get_num_threads = openblas_get_num_threads;
+	openblas.set_num_threads = openblas_set_num_threads;
+	openblas.get_config = openblas_get_config;
+	GPBoost::SetOpenBLAS(openblas);
+#endif
 }

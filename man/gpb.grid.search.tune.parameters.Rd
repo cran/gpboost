@@ -14,7 +14,18 @@ gpb.grid.search.tune.parameters(param_grid, num_try_random = NULL, data,
   return_all_combinations = FALSE, ...)
 }
 \arguments{
-\item{param_grid}{\code{list} with candidate parameters defining the grid over which a search is done}
+\item{param_grid}{\code{list} with candidate parameters defining the grid over which a search is done.
+Besides parameters of the tree-boosting part, \code{param_grid} can contain the parameters 'cov_fct_shape',
+'cov_fct_order', and 'cov_function' of the GP model, e.g., "cov_fct_shape" = c(0.5, 1.5, 2.5) for the smoothness
+of a Matern covariance function. A smoothness that is not a half-integer (0.5, 1.5, 2.5, ...) requires Bessel
+functions, which are slower to evaluate. For every parameter combination, the
+GP models of the cross-validation folds are constructed with the values of these parameters and with all other
+settings of \code{gp_model}. \code{gp_model} keeps its own values of these parameters.
+\code{gp_model} must have a Gaussian process, and 'cov_function' and 'cov_fct_order' cannot be tuned if it has
+initial values 'init_cov_pars' or covariance parameters that are not estimated ('estimate_cov_par_index'). AR1
+multifidelity covariance functions ('ar1_mf_*') can only be tuned with a
+\code{gp_model} that has such a covariance function, and if it has a fidelity-specific mean, all values of
+'cov_function' must be AR1 multifidelity covariance functions}
 
 \item{num_try_random}{\code{integer} with number of random trial on parameter grid. If NULL, a deterministic search is done}
 
@@ -32,8 +43,18 @@ may allow you to pass other types of data like \code{matrix} and then separately
 and one metric. When this parameter is non-null,
 training will stop if the evaluation of any metric on any validation set
 fails to improve for \code{early_stopping_rounds} consecutive boosting rounds.
+The training data are not used for early stopping if there are other validation data.
 If training stops early, the returned model will have attribute \code{best_iter}
-set to the iteration number of the best iteration.}
+set to the iteration number of the best iteration, which is used for prediction
+(also by the models of the folds of \code{gpb.cv}). This is the best iteration of the first
+metric on the first validation data, also when another metric stops the training.
+If there is a \code{gp_model}, its covariance parameters (and auxiliary likelihood
+parameters) are set to their values after the best iteration, i.e., to the values
+obtained with \code{nrounds = best_iter}.
+Without early stopping, the model returned by \code{gpb.train} and \code{gpboost}
+uses all iterations (\code{best_iter = -1}), and its \code{best_score} is the score
+of the last iteration; \code{gpb.cv} determines \code{best_iter} also without
+early stopping.}
 
 \item{folds}{(\code{list}) This provides the possibility to use a list of pre-defined CV folds
 (each element must be a vector of test fold's indices). When \code{folds} are supplied,
@@ -134,10 +155,19 @@ parameter combinations are returned}
 A \code{list} with the best parameter combination and score
 The list has the following format:
  list("best_params" = best_params, "best_iter" = best_iter, "best_score" = best_score)
- If return_all_combinations is TRUE, then the list contains an additional entry 'all_combinations'
+ If return_all_combinations is TRUE, then the list contains an additional entry 'all_combinations'.
+ \code{best_params} also contains the chosen values of the parameters of the GP model in \code{param_grid}.
+ They are arguments of \code{GPModel} and not parameters of the booster.
 }
 \description{
 Function that allows for choosing tuning parameters from a grid in a determinstic or random way using cross validation or validation data sets.
+}
+\details{
+The parameters \code{force_col_wise = TRUE} and \code{deterministic = TRUE} are used unless
+\code{params}, \code{param_grid}, or \code{...} contain \code{force_col_wise}, \code{force_row_wise}, or
+\code{deterministic}, respectively. Without \code{force_col_wise} and \code{force_row_wise}, the histograms of
+the trees are constructed column-wise or row-wise depending on a time measurement, so that the score of a
+parameter combination can differ slightly between runs.
 }
 \section{Early Stopping}{
 
@@ -177,10 +207,11 @@ metric = "mse" # Define metric
 # See https://github.com/fabsig/GPBoost/blob/master/docs/Parameters.rst#metric-parameters
 gp_model <- GPModel(group_data = group_data[,1], likelihood="gaussian")
 data_train <- gpb.Dataset(data = X, label = y)
+# Only 10 random parameter combinations to keep the example short, use more in practice
 set.seed(1)
 opt_params <- gpb.grid.search.tune.parameters(param_grid = param_grid,
                                               data = data_train, gp_model = gp_model,
-                                              num_try_random = 100, nfold = 5,
+                                              num_try_random = 10, nfold = 5,
                                               nrounds = 1000, early_stopping_rounds = 20,
                                               verbose_eval = 1, metric = metric, cv_seed = 4)
 print(paste0("Best parameters: ",
@@ -196,7 +227,7 @@ valid_tune_idx <- sample.int(length(y), as.integer(0.2*length(y)))
 folds <- list(valid_tune_idx)
 opt_params <- gpb.grid.search.tune.parameters(param_grid = param_grid,
                                               data = data_train, gp_model = gp_model,
-                                              num_try_random = 100, folds = folds,
+                                              num_try_random = 10, folds = folds,
                                               nrounds = 1000, early_stopping_rounds = 20,
                                               verbose_eval = 1, metric = metric, cv_seed = 4)
 

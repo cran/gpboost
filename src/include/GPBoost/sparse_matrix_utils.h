@@ -40,6 +40,171 @@ namespace GPBoost {
 	void L_t_solve(const double* val, const int ncol, double* x);
 
 	/*!
+	* \brief Solve L X = B or L^T X = B for a dense lower triangular L and a dense right-hand side B with several
+	*		columns. The BLAS library is used if one is registered, see blas_backend.h
+	* \param L Lower triangular matrix
+	* \param[in,out] B Right-hand side, which is overwritten by the solution X
+	* \param transpose If true, L^T X = B is solved
+	*/
+	void TriangularSolveInPlace(const den_mat_t& L, den_mat_t& B, bool transpose);
+
+	/*!
+	* \brief Calculate the inverse (L L^T)^-1 of a dense matrix given its lower triangular Cholesky factor L.
+	*		The BLAS library is used if one is registered, see blas_backend.h
+	* \param L Lower triangular Cholesky factor. Its strictly upper triangle is not used
+	* \param[out] inverse (L L^T)^-1
+	*/
+	void CalcInverseGivenCholeskyFactor(const den_mat_t& L, den_mat_t& inverse);
+
+	/*!
+	* \brief Sum of dense matrices that are calculated for chunks of consecutive rows of some matrices, e.g., A^T B as the sum of the
+	*		products of the chunks of rows of A and B, in parallel over the chunks. The size of the chunks depends only on the number of
+	*		rows, and their matrices are added in the order of the chunks, so the result does not depend on the number of threads. Eigen
+	*		does not parallelize a matrix product inside a parallel region with several threads, so a product in 'add_chunk' is
+	*		calculated as on one thread for any number of threads. For this reason, the parallel region is not skipped for a single chunk
+	* \param n Number of rows
+	* \param max_num_concurrent_chunks Maximal number of chunks that are calculated at the same time, i.e., of threads that calculate
+	*		chunks. Each of them holds a matrix of the size of 'sum' and the work memory of 'add_chunk'
+	* \param add_chunk Function (first_row, num_rows, sum_chunk) that adds the terms of the rows first_row, ..., first_row + num_rows - 1
+	*		to 'sum_chunk', a zero matrix of the size of 'sum'
+	* \param lower_triangle If true, only the lower triangles of the matrices of the chunks are added to 'sum'
+	* \param[in,out] sum Matrix to which the sum is added
+	*/
+	template <typename T_add_chunk>
+	void ParallelSumOfRowChunks(int n,
+		int max_num_concurrent_chunks,
+		T_add_chunk add_chunk,
+		bool lower_triangle,
+		den_mat_t& sum) {
+		// n / 64 rows, at least 256 and at most 4096: enough chunks for many threads also for a smaller n, and chunks that are
+		//	large enough that adding their matrices is cheap compared to calculating them
+		const int chunk_size = std::min(4096, std::max(256, n / 64));
+		const int num_chunks = (n + chunk_size - 1) / chunk_size;
+		const int num_rows_sum = (int)sum.rows();
+		const int num_cols_sum = (int)sum.cols();
+		std::vector<den_mat_t> sums_chunks;
+#pragma omp parallel
+		{
+			// The chunks are calculated in rounds of 'num_workers' chunks, chunk i of a round by thread i. After a round, all threads
+			//	add the matrices of its chunks to 'sum' in the order of the chunks, each thread for a part of the columns, so every
+			//	entry of 'sum' is the same sum in the same order for any number of threads. The 'ordered' construct is not used since
+			//	libomp exports the functions that implement it as weak symbols, which on macOS bind to the functions of another libomp
+			//	that is loaded in the same process (e.g., the one of scikit-learn), and these do not know the threads of this one. The
+			//	threads without a chunk stay in the team since libgomp ends and restarts threads when the number of threads of a
+			//	parallel region changes
+			const int num_threads = omp_get_num_threads();
+			const int num_workers = std::min(num_threads, max_num_concurrent_chunks);
+			const int num_rounds = (num_chunks + num_workers - 1) / num_workers;
+#pragma omp single
+			sums_chunks.resize(std::min(num_workers, num_chunks));
+			for (int round = 0; round < num_rounds; ++round) {
+				const int first_chunk = round * num_workers;
+				const int num_chunks_round = std::min(num_workers, num_chunks - first_chunk);
+#pragma omp for schedule(static, 1)
+				for (int i = 0; i < num_chunks_round; ++i) {
+					const int first_row = (first_chunk + i) * chunk_size;
+					sums_chunks[i].setZero(num_rows_sum, num_cols_sum);
+					add_chunk(first_row, std::min(chunk_size, n - first_row), sums_chunks[i]);
+				}
+#pragma omp for schedule(static)
+				for (int j = 0; j < num_cols_sum; ++j) {
+					const int first_row = lower_triangle ? std::min(j, num_rows_sum) : 0;
+					const int num_rows = num_rows_sum - first_row;
+					for (int i = 0; i < num_chunks_round; ++i) {
+						sum.col(j).tail(num_rows) += sums_chunks[i].col(j).tail(num_rows);
+					}
+				}
+			}
+		}
+	}//end ParallelSumOfRowChunks
+
+	/*!
+	* \brief Calculate C = A^T diag(d) B for dense matrices A and B with many more rows than columns (e.g., cross-covariance
+	*		matrices of n data points and k inducing points). The BLAS library is used if one is registered, see
+	*		blas_backend.h. Otherwise, the products of blocks of rows are calculated in parallel and added in a fixed
+	*		order, so the result does not depend on the number of threads
+	* \param A Matrix with as many rows as B
+	* \param d Diagonal of the weight matrix, nullptr for the identity
+	* \param B Matrix
+	* \param[out] C A^T diag(d) B
+	*/
+	void CalcAtDB(const den_mat_t& A,
+		const vec_t* d,
+		const den_mat_t& B,
+		den_mat_t& C);
+
+	/*!
+	* \brief Calculate the symmetric matrix C = A^T diag(d) A as 'CalcAtDB()' does, but only one triangle of it
+	* \param A Matrix
+	* \param d Diagonal of the weight matrix, nullptr for the identity
+	* \param[out] C A^T diag(d) A
+	*/
+	void CalcAtDA(const den_mat_t& A,
+		const vec_t* d,
+		den_mat_t& C);
+
+	/*!
+	* \brief Calculate C = A B for a dense matrix A with many more columns than rows (e.g., a k x n matrix of k inducing points
+	*		and n data points) as 'CalcAtDB()' does: with the BLAS library if one is registered, and otherwise as the sum of the
+	*		products of chunks of columns of A and rows of B, which does not depend on the number of threads
+	* \param A Matrix
+	* \param B Matrix with as many rows as A has columns
+	* \param[out] C A B
+	*/
+	void CalcAB(const den_mat_t& A,
+		const den_mat_t& B,
+		den_mat_t& C);
+
+	/*!
+	* \brief Copy a dense matrix to its transpose in parallel and in tiles. For a large matrix, e.g., an n x k cross-covariance, this
+	*		is much faster than the assignment of 'A.transpose()', which Eigen does on one thread and with strided reads of A
+	* \param A Matrix
+	* \param[out] At A^T, a different matrix than A
+	*/
+	void CalcTranspose(const den_mat_t& A,
+		den_mat_t& At);
+
+	/*!
+	* \brief Calculate the row-major storage of a block-diagonal sparse matrix B, which is given by its column-major diagonal blocks,
+	*		and of B^T diag(d). Row j of B^T diag(d) is column j of B with every entry B_ij multiplied by d_i, so its row-major storage
+	*		is the column-major storage of B, which is calculated in parallel. B in row-major storage is obtained from it by a counting
+	*		transposition. The results are those of Eigen's conversion and product, with the entries of every row in the order of the
+	*		columns
+	* \param B_blocks Diagonal blocks of B (compressed, column-major)
+	* \param d Diagonal of D, of length equal to the number of rows of B
+	* \param[out] B_rm B in row-major storage
+	* \param[out] Bt_D_rm B^T diag(d) in row-major storage
+	*/
+	void CalcRowMajorBAndBtD(const std::vector<const sp_mat_t*>& B_blocks,
+		const vec_t& d,
+		sp_mat_rm_t& B_rm,
+		sp_mat_rm_t& Bt_D_rm);
+
+	/*!
+	* \brief Calculate diag(d) A for a sparse row-major matrix A, in parallel, with the sparsity pattern of A
+	* \param d Diagonal, of length equal to the number of rows of A
+	* \param A Sparse matrix (compressed, row-major)
+	* \param[out] DA diag(d) A
+	*/
+	void ScaleRows(const vec_t& d,
+		const sp_mat_rm_t& A,
+		sp_mat_rm_t& DA);
+
+	/*!
+	* \brief Calculate B^T diag(d) X for a sparse row-major matrix B and a dense matrix X by the rows of B, without forming B^T diag(d),
+	*		in parallel over the columns of X. The terms (B_ij * d_i) * X_il are added for ascending i, which is the rounding of a product
+	*		with B^T diag(d) in row-major storage
+	* \param B Sparse matrix (compressed, row-major)
+	* \param d Diagonal, of length equal to the number of rows of B
+	* \param X Dense matrix with as many rows as B
+	* \param[out] BtDX B^T diag(d) X
+	*/
+	void CalcBtDX(const sp_mat_rm_t& B,
+		const vec_t& d,
+		const den_mat_t& X,
+		den_mat_t& BtDX);
+
+	/*!
 	* \brief Solve equation system with a sparse lower triangular matrix in column-major format as left-hand side (Lx=b)
 	* \param val Values of sparse lower triangular matrix L
 	* \param row_idx Row indices corresponding to the values ('InnerIndices' in Eigen)
@@ -155,7 +320,8 @@ namespace GPBoost {
 	*		first entry of every column)
 	* \param[out] Z_lower Lower triangle of (L L^T)^(-1) on the sparsity pattern of L
 	* \param max_num_rows_dense The entries of the inverse that a supernode needs are gathered into dense matrices in panels of
-	*		rows with at most max_num_rows_dense^2 entries per panel
+	*		rows. For the supernodes whose products run in parallel, the panel at the top of the tree and the panels of all
+	*		threads below it together have at most about max_num_rows_dense^2 entries
 	*/
 	void SelectedInversionCholesky(const sp_mat_t& L, sp_mat_t& Z_lower, int max_num_rows_dense = 4096);
 
@@ -317,6 +483,20 @@ namespace GPBoost {
 	}//end CholeskyHasPermutation
 
 	/*!
+	* \brief Log-determinant of the Cholesky factor L of a factorization P A P^T = L L^T, i.e., log|L| = log|A| / 2, without
+	*		copying L. A CHOLMOD factor is read in CHOLMOD's format, which avoids the conversion in 'CholFactMatrix()'
+	* \param chol Cholesky factorization
+	* \return Sum of the logarithms of the diagonal entries of L
+	*/
+	inline double LogDetCholFactor(const chol_den_mat_t& chol) {
+		return chol.matrixLLT().diagonal().array().log().sum();
+	}
+	template <typename T_mat>
+	double LogDetCholFactor(const Eigen::CholmodAutoLLT<T_mat, Eigen::Lower>& chol) {
+		return chol.logDeterminantL();
+	}
+
+	/*!
 	* \brief Apply permutation matrix of a Cholesky factor (if it exists)
 	* \param chol Cholesky factor
 	* \param M Matrix to which the permutation is applied to
@@ -353,36 +533,8 @@ namespace GPBoost {
 	template <class T_mat_L, class T_mat_R, class T_mat_X, typename std::enable_if <std::is_same<den_mat_t, T_mat_L>::value && !std::is_same<vec_t, T_mat_R>::value>::type* = nullptr >
 	void TriangularSolve(const T_mat_L& L, const T_mat_R& R, T_mat_X& X, bool transpose) {
 		CHECK(L.cols() == R.rows());
-		int ncols_R = (int)R.cols();
-		int nrows_R = (int)R.rows();
 		X = (T_mat_X)(R);
-		double* X_ptr = X.data();
-		const double* L_ptr = L.data();
-		if (transpose) {
-#pragma omp parallel for schedule(static)
-			for (int j = 0; j < ncols_R; ++j) {
-				L_t_solve(L_ptr, nrows_R, X_ptr + j * nrows_R);
-			}
-		}
-		else {
-#pragma omp parallel for schedule(static)
-			for (int j = 0; j < ncols_R; ++j) {
-				L_solve(L_ptr, nrows_R, X_ptr + j * nrows_R);
-			}
-		}
-		//Note 1: Eigen's interval solver is slower (probably because it does not parallelize)
-		//X = (den_mat_t)(R);
-		//if (transpose) {
-		//	L.triangularView<Eigen::UpLoType::Lower>().adjoint().solveInPlace(X);
-		//}
-		//else {
-		//	L.triangularView<Eigen::UpLoType::Lower>().solveInPlace(X);
-		//}
-		// Note 2: Using dpotri from LAPACK does not work since LAPACK is not installed
-		//int info = 0;
-		//char* uplo = "L";
-		//den_mat_t M = chol_facts_[cluster_i];
-		//BLASFUNC(dpotri)(uplo, &ncols_R, L.data(), &nrows_R, &info);
+		TriangularSolveInPlace(L, X, transpose);
 	}//end TriangularSolve (L = den_mat_t && R != vec_t)
 	template <class T_mat_L, class T_mat_R, class T_mat_X, typename std::enable_if <std::is_same<den_mat_t, T_mat_L>::value && std::is_same<vec_t, T_mat_R>::value>::type* = nullptr >
 	void TriangularSolve(const T_mat_L& L, const T_mat_R& R, T_mat_X& X, bool transpose) {
@@ -639,11 +791,8 @@ namespace GPBoost {
 	*/
 	template <class T_chol, class T_mat_R, typename std::enable_if <std::is_same<chol_den_mat_t, T_chol>::value>::type* = nullptr >
 	void CalcColSquaredNormsCholFactorInvPR(const T_chol& chol, const T_mat_R& R, vec_t& norms) {
-		// A dense L^-1 has no fill-in, and a matrix product is faster than triangular solves for many dense right-hand sides
-		den_mat_t L_inv;
-		TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(chol, den_mat_t::Identity(chol.rows(), chol.cols()), L_inv, false);
 		den_mat_t L_inv_R;
-		L_inv_R.noalias() = L_inv * R;
+		TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, T_mat_R, den_mat_t>(chol, R, L_inv_R, false);
 		norms = L_inv_R.colwise().squaredNorm().transpose();
 	}
 	template <class T_chol, class T_mat_R, typename std::enable_if <is_sparse_chol<T_chol>::value>::type* = nullptr >
@@ -695,10 +844,8 @@ namespace GPBoost {
 	*/
 	template <class T_chol, class T_mat, typename std::enable_if <std::is_same<chol_den_mat_t, T_chol>::value>::type* = nullptr >
 	void CalcInverseOnSparsityPattern(const T_chol& chol, T_mat& M) {
-		// the triangular solves are parallelized over the columns and the product is a parallel matrix multiplication
-		den_mat_t L_inv;
-		TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(chol, den_mat_t::Identity(chol.rows(), chol.cols()), L_inv, false);
-		M.noalias() = L_inv.transpose() * L_inv;
+		// a dense matrix has a dense inverse
+		CalcInverseGivenCholeskyFactor(chol.CholFactMatrix(), M);
 	}
 	template <class T_chol, class T_mat, typename std::enable_if <is_sparse_chol<T_chol>::value>::type* = nullptr >
 	void CalcInverseOnSparsityPattern(const T_chol& chol, T_mat& M) {
@@ -708,6 +855,52 @@ namespace GPBoost {
 		SparseInverseEntries(L, chol.permutationP().indices()).OnSparsityPattern(M_cm);
 		M = M_cm;
 	}//end CalcInverseOnSparsityPattern
+
+	/*!
+	* \brief Calculate the diagonal of B * A^(-1) for a symmetric matrix B given a Cholesky factorization of A. Entry i is the
+	*		sum of column i of B multiplied elementwise with A^(-1). For a sparse factorization, A^(-1) is therefore only
+	*		needed on the sparsity pattern of B, see 'CalcInverseOnSparsityPattern', which is cheap if this pattern is
+	*		contained in that of A
+	* \param chol Cholesky factorization of A
+	* \param B Symmetric matrix
+	* \param[out] diag Diagonal of B * A^(-1)
+	*/
+	template <class T_chol, typename std::enable_if <std::is_same<chol_den_mat_t, T_chol>::value>::type* = nullptr >
+	void CalcDiagSymMatTimesInverse(const T_chol& chol, const sp_mat_t& B, vec_t& diag) {
+		den_mat_t A_inv;
+		CalcInverseGivenCholeskyFactor(chol.CholFactMatrix(), A_inv);
+		diag.resize(B.cols());
+#pragma omp parallel for schedule(static)
+		for (int i = 0; i < (int)B.cols(); ++i) {
+			diag[i] = B.col(i).dot(A_inv.col(i));
+		}
+	}
+	template <class T_chol, typename std::enable_if <is_sparse_chol<T_chol>::value>::type* = nullptr >
+	void CalcDiagSymMatTimesInverse(const T_chol& chol, const sp_mat_t& B, vec_t& diag) {
+		sp_mat_t A_inv_on_B = B;
+		CalcInverseOnSparsityPattern<T_chol, sp_mat_t>(chol, A_inv_on_B);
+		const sp_mat_t B_A_inv_entries = B.cwiseProduct(A_inv_on_B);
+		diag = B_A_inv_entries.transpose() * vec_t::Ones(B.rows());
+	}//end CalcDiagSymMatTimesInverse
+
+	/*!
+	* \brief Calculate the diagonal of A^(-1) given a Cholesky factorization of A, for a sparse factorization with
+	*		'SparseInverseEntries::Diagonal'
+	* \param chol Cholesky factorization of A
+	* \param[out] diag Diagonal of A^(-1)
+	*/
+	template <class T_chol, typename std::enable_if <std::is_same<chol_den_mat_t, T_chol>::value>::type* = nullptr >
+	void CalcDiagInverse(const T_chol& chol, vec_t& diag) {
+		den_mat_t A_inv;
+		CalcInverseGivenCholeskyFactor(chol.CholFactMatrix(), A_inv);
+		diag = A_inv.diagonal();
+	}
+	template <class T_chol, typename std::enable_if <is_sparse_chol<T_chol>::value>::type* = nullptr >
+	void CalcDiagInverse(const T_chol& chol, vec_t& diag) {
+		sp_mat_t L_storage;
+		const sp_mat_t& L = ColMajorCholFactor(chol.CholFactMatrix(), L_storage);
+		diag = SparseInverseEntries(L, chol.permutationP().indices()).Diagonal();
+	}//end CalcDiagInverse
 
 	/*!
 	* \brief Solve a linear system L*L^T * X = R given a lower Cholesky factor

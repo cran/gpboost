@@ -19,8 +19,18 @@
 #'                              and one metric. When this parameter is non-null,
 #'                              training will stop if the evaluation of any metric on any validation set
 #'                              fails to improve for \code{early_stopping_rounds} consecutive boosting rounds.
+#'                              The training data are not used for early stopping if there are other validation data.
 #'                              If training stops early, the returned model will have attribute \code{best_iter}
-#'                              set to the iteration number of the best iteration.
+#'                              set to the iteration number of the best iteration, which is used for prediction
+#'                              (also by the models of the folds of \code{gpb.cv}). This is the best iteration of the first
+#'                              metric on the first validation data, also when another metric stops the training.
+#'                              If there is a \code{gp_model}, its covariance parameters (and auxiliary likelihood
+#'                              parameters) are set to their values after the best iteration, i.e., to the values
+#'                              obtained with \code{nrounds = best_iter}.
+#'                              Without early stopping, the model returned by \code{gpb.train} and \code{gpboost}
+#'                              uses all iterations (\code{best_iter = -1}), and its \code{best_score} is the score
+#'                              of the last iteration; \code{gpb.cv} determines \code{best_iter} also without
+#'                              early stopping.
 #' @param metric Evaluation metric to be monitored when doing CV and parameter tuning. 
 #' Can be a \code{character} string or vector of \code{character} strings.
 #' If not NULL, the metric in \code{params} will be overridden.
@@ -104,14 +114,17 @@
 #'                (in addition to the tree model) for calculating predictions on the validation data }
 #'                \item{\code{leaves_newton_update} (default = FALSE): Set this to TRUE to do a Newton update step for the tree leaves 
 #'                after the gradient step. Applies only to Gaussian process boosting (GPBoost algorithm) }
-#'                \item{num_threads: Number of threads. For the best speed, set this to
-#'                             the number of real CPU cores(\code{parallel::detectCores(logical = FALSE)}),
-#'                             not the number of threads (most CPU using hyper-threading to generate 2 threads
-#'                             per CPU core). For ordinary use, leave this unspecified to use the default
-#'                             number of threads. Setting num_threads = 1 disables the parallelization and can
-#'                             substantially increase the runtime. A single thread should be chosen
-#'                             deliberately, e.g., to distribute the resources among concurrent model fits or
-#'                             for a specific test; it is not required for correctness or reproducibility.}
+#'                \item{num_threads: Number of threads. If num_threads = 0 (the default), the default number
+#'                             of threads of the session is used, see \code{\link{gpb.get.default.num.threads}},
+#'                             which a \code{GPModel} without \code{num_parallel_threads} uses as well. This is
+#'                             normally the number of physical performance cores. For ordinary use, leave this
+#'                             unspecified to use the default number of threads. In the GPBoost algorithm, a
+#'                             number of threads that is specified only for the tree-boosting or only for the
+#'                             \code{GPModel} (\code{num_parallel_threads}) is used for both of them. Setting
+#'                             num_threads = 1 disables the parallelization and can substantially increase the
+#'                             runtime. A single thread should be chosen deliberately, e.g., to distribute the
+#'                             resources among concurrent model fits or for a specific test; it is not
+#'                             required for correctness or reproducibility.}
 #'            }
 #' @param verbose verbosity for output, if <= 0, also will disable the print of evaluation during training
 #' @param gp_model A \code{GPModel} object that contains the random effects (Gaussian process and / or grouped random effects) model

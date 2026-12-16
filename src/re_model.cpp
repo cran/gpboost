@@ -7,6 +7,7 @@
 * Licensed under the Apache License Version 2.0. See LICENSE file in the project root for license information.
 */
 #include <GPBoost/re_model.h>
+#include <GPBoost/phase_timer.h>
 #include <LightGBM/utils/log.h>
 #include <algorithm>
 using LightGBM::Log;
@@ -76,7 +77,8 @@ namespace GPBoost {
 		likelihood_additional_param_ = likelihood_additional_param;
 		seed_ = seed;
 		num_parallel_threads_ = num_parallel_threads;
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		GPB_PHASE_REPORT("create");
 		GPU_use_ = GPU_use;
 		has_weights_ = has_weights;
 		if (has_weights_ && weights != nullptr) {
@@ -88,6 +90,29 @@ namespace GPBoost {
 			additional_likelihood_data_ = std::vector<double>(additional_likelihood_data,
 				additional_likelihood_data + (size_t)num_data * (size_t)num_additional_likelihood_data);
 		}
+		constructor_args_.num_re_group = num_re_group;
+		if (num_re_group_rand_coef > 0) {
+			constructor_args_.ind_effect_group_rand_coef.assign(ind_effect_group_rand_coef, ind_effect_group_rand_coef + num_re_group_rand_coef);
+		}
+		constructor_args_.num_re_group_rand_coef = num_re_group_rand_coef;
+		if (drop_intercept_group_rand_effect != nullptr) {
+			constructor_args_.drop_intercept_group_rand_effect.assign(drop_intercept_group_rand_effect, drop_intercept_group_rand_effect + num_re_group);
+		}
+		constructor_args_.num_gp = num_gp;
+		constructor_args_.dim_gp_coords = dim_gp_coords;
+		constructor_args_.num_gp_rand_coef = num_gp_rand_coef;
+		constructor_args_.cov_fct.Set(cov_fct);
+		constructor_args_.cov_fct_shape = cov_fct_shape;
+		constructor_args_.cov_fct_order = cov_fct_order;
+		constructor_args_.gp_approx.Set(gp_approx);
+		constructor_args_.cov_fct_taper_range = cov_fct_taper_range;
+		constructor_args_.cov_fct_taper_shape = cov_fct_taper_shape;
+		constructor_args_.num_neighbors = num_neighbors;
+		constructor_args_.vecchia_ordering.Set(vecchia_ordering);
+		constructor_args_.num_ind_points = num_ind_points;
+		constructor_args_.cover_tree_radius = cover_tree_radius;
+		constructor_args_.ind_points_selection.Set(ind_points_selection);
+		constructor_args_.matrix_inversion_method.Set(matrix_inversion_method);
 		string_t cov_fct_str = "none";
 		if (cov_fct != nullptr) {
 			cov_fct_str = std::string(cov_fct);
@@ -174,6 +199,13 @@ namespace GPBoost {
 
 	/*! \brief Destructor */
 	REModel::~REModel() {
+		if (GPU_use_) {
+			// the model frees its GPU memory first, so that the memory pool of GPBoost can return it to the driver
+			re_model_sp_.reset();
+			re_model_sp_rm_.reset();
+			re_model_den_.reset();
+			ReleaseUnusedGPUMemory();
+		}
 	}
 
 	bool REModel::GaussLikelihood() const {
@@ -206,6 +238,7 @@ namespace GPBoost {
 				Log::REFatal("Cannot change likelihood after a model has been estimated ");
 			}
 		}
+		const string_t likelihood_before = GetLikelihood();
 		likelihood_ = likelihood;
 		if (matrix_format_ == "sp_mat_t") {
 			re_model_sp_->SetLikelihood(likelihood);
@@ -218,6 +251,17 @@ namespace GPBoost {
 		else {
 			re_model_den_->SetLikelihood(likelihood);
 			num_cov_pars_ = re_model_den_->num_cov_par_;
+		}
+		// The likelihood has been initialized anew with its default auxiliary parameters. Initial values given
+		//	for them only apply to the same likelihood
+		aux_pars_changed_by_evaluation_ = false;
+		if (init_aux_pars_given_) {
+			if (GetLikelihood() == likelihood_before && (int)init_aux_pars_.size() == NumAuxPars()) {
+				SetAuxParsOriginalScale(init_aux_pars_.data());
+			}
+			else {
+				init_aux_pars_given_ = false;
+			}
 		}
 	}
 
@@ -371,6 +415,7 @@ namespace GPBoost {
 			cov_pars_initialized_ = true;
 			init_cov_pars_provided_ = true;
 			covariance_matrix_has_been_factorized_ = false;
+			boosting_state_is_current_ = false;
 		}
 		// Initial linear regression coefficients
 		if (init_coef != nullptr) {
@@ -379,24 +424,13 @@ namespace GPBoost {
 			num_coef_ = num_covariates * num_sets_fixed_effects_;
 			init_coef_given_ = true;
 		}
-		// Initial aux_pars
+		// Initial aux_pars. As for the covariance parameters, previously given initial values are kept if none are given
 		if (init_aux_pars != nullptr) {
 			init_aux_pars_ = Eigen::Map<const vec_t>(init_aux_pars, NumAuxPars());
-			vec_t init_aux_pars_trans = init_aux_pars_;
-			if (matrix_format_ == "sp_mat_t") {
-				re_model_sp_->TransformAuxPars(init_aux_pars_.data(), init_aux_pars_trans.data());
-			}
-			else if (matrix_format_ == "sp_mat_rm_t") {
-				re_model_sp_rm_->TransformAuxPars(init_aux_pars_.data(), init_aux_pars_trans.data());
-			}
-			else {
-				re_model_den_->TransformAuxPars(init_aux_pars_.data(), init_aux_pars_trans.data());
-			}
-			SetAuxPars(init_aux_pars_trans.data());
+			SetAuxParsOriginalScale(init_aux_pars_.data());
 			init_aux_pars_given_ = true;
-		}
-		else {
-			init_aux_pars_given_ = false;
+			aux_pars_changed_by_evaluation_ = false;
+			boosting_state_is_current_ = false;
 		}
 		init_coef_aux_pars_from_iid_model_ = init_coef_aux_pars_from_iid_model;
 		// Logging level
@@ -425,6 +459,58 @@ namespace GPBoost {
 				cg_max_num_it, cg_max_num_it_tridiag, cg_delta_conv, num_rand_vec_trace, reuse_rand_vec_trace,
 				cg_preconditioner_type, seed_rand_vec_trace, piv_chol_rank, estimate_aux_pars, estimate_cov_par_index, m_lbfgs, delta_conv_mode_finding, max_num_restarts_lbfgs, cold_restart_lbfgs, cg_convergence_criterion, cg_rel_tol, cg_abs_tol, cg_multi_rhs_convergence, reset_modes_line_search_lbfgs);
 		}
+		// Keep the settings for 'SetConditioningData()'. As in 'REModelTemplate::SetOptimConfig()', a numeric argument is
+		//	not given if it equals -999 and a string if it is nullptr or empty (or "default" for the convergence criterion)
+		auto keep_double = [](double& kept, double given) {
+			if (given != -999.) {
+				kept = given;
+			}
+		};
+		auto keep_int = [](int& kept, int given) {
+			if (given != -999) {
+				kept = given;
+			}
+		};
+		auto keep_string = [](NullableString& kept, const char* given) {
+			if (given != nullptr && std::string(given) != "") {
+				kept.Set(given);
+			}
+		};
+		OptimConfigArgs& args = optim_config_args_;
+		keep_double(args.lr, lr);
+		keep_double(args.acc_rate_cov, acc_rate_cov);
+		// for 'max_iter', -999 sets the default and is kept as well
+		args.max_iter = max_iter;
+		keep_double(args.delta_rel_conv, delta_rel_conv);
+		args.use_nesterov_acc = use_nesterov_acc;
+		keep_int(args.nesterov_schedule_version, nesterov_schedule_version);
+		keep_string(args.optimizer, optimizer);
+		keep_int(args.momentum_offset, momentum_offset);
+		if (convergence_criterion == nullptr || std::string(convergence_criterion) != "default") {
+			keep_string(args.convergence_criterion, convergence_criterion);
+		}
+		keep_double(args.lr_coef, lr_coef);
+		keep_double(args.acc_rate_coef, acc_rate_coef);
+		keep_string(args.optimizer_coef, optimizer_coef);
+		keep_int(args.cg_max_num_it, cg_max_num_it);
+		keep_int(args.cg_max_num_it_tridiag, cg_max_num_it_tridiag);
+		keep_double(args.cg_delta_conv, cg_delta_conv);
+		keep_int(args.num_rand_vec_trace, num_rand_vec_trace);
+		args.reuse_rand_vec_trace = reuse_rand_vec_trace;
+		keep_string(args.cg_preconditioner_type, cg_preconditioner_type);
+		args.seed_rand_vec_trace = seed_rand_vec_trace;
+		keep_int(args.piv_chol_rank, piv_chol_rank);
+		args.estimate_aux_pars = estimate_aux_pars;
+		keep_int(args.m_lbfgs, m_lbfgs);
+		keep_double(args.delta_conv_mode_finding, delta_conv_mode_finding);
+		keep_int(args.max_num_restarts_lbfgs, max_num_restarts_lbfgs);
+		args.cold_restart_lbfgs = cold_restart_lbfgs;
+		keep_string(args.cg_convergence_criterion, cg_convergence_criterion);
+		keep_double(args.cg_rel_tol, cg_rel_tol);
+		keep_double(args.cg_abs_tol, cg_abs_tol);
+		keep_string(args.cg_multi_rhs_convergence, cg_multi_rhs_convergence);
+		args.reset_modes_line_search_lbfgs = reset_modes_line_search_lbfgs;
+		optim_config_has_been_set_ = true;
 	}//end SetOptimConfig
 
 	void REModel::ResetCovPars() {
@@ -516,8 +602,8 @@ namespace GPBoost {
 			re_model_iid->SetAuxPars(re_model->GetAuxPars());
 		}
 		// The convergence status of this auxiliary model says nothing about the model of the user, its
-		//	non-convergence is thus not reported as a warning
-		re_model_iid->SetReportConvergenceWarnings(false);
+		//	non-convergence is thus not reported as a warning. The warnings on its data repeat those of the model of the user
+		re_model_iid->SetReportWarnings(false);
 		vec_t init_cov_pars_iid = vec_t::Ones(re_model_iid->num_cov_par_);
 		vec_t cov_pars_iid(re_model_iid->num_cov_par_);
 		vec_t coef_iid(num_sets_fixed_effects_ * num_covariates);
@@ -540,7 +626,9 @@ namespace GPBoost {
 		coef_ = coef_iid;
 		if (!init_aux_pars_given_ && NumAuxPars() > 0 && re_model_iid->AuxParsHaveBeenSetOrEstimated()) {
 			CHECK(re_model_iid->NumAuxPars() == NumAuxPars());
-			SetAuxPars(re_model_iid->GetAuxPars());
+			std::vector<double> aux_pars_iid(re_model_iid->GetAuxPars(), re_model_iid->GetAuxPars() + NumAuxPars());
+			re_model->LimitInitialAuxParsFromModelWithoutRandomEffects(aux_pars_iid.data());
+			SetAuxPars(aux_pars_iid.data());
 		}
 	}
 
@@ -548,7 +636,13 @@ namespace GPBoost {
 		const double* fixed_effects,
 		bool called_in_GPBoost_algorithm,
 		bool reuse_learning_rates_from_previous_call) {
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		GPB_PHASE_REPORT("fit");
+		if (called_in_GPBoost_algorithm) {
+			CheckConditioningDataHasNotBeenSet();
+		}
+		boosting_state_is_current_ = false;
+		RestoreAuxParsBeforeEvaluation();
 		if (y_data != nullptr) {
 			InitializeCovParsIfNotDefined(y_data, fixed_effects);
 			// Note: y_data can be null_ptr for non-Gaussian data. For non-Gaussian data, the function 'InitializeCovParsIfNotDefined' is called in 'SetY'
@@ -603,18 +697,28 @@ namespace GPBoost {
 				/*find_learning_rate_for_GPBoost_algo = */ false);
 		}
 		has_covariates_ = false;
-		covariance_matrix_has_been_factorized_ = true;
+		covariance_matrix_has_been_factorized_ = MaxIter() > 0;
+		cov_pars_factorized_ = cov_pars_;
 		model_has_been_estimated_ = true;
+		conditioning_data_has_been_set_ = false;
 		std_dev_cov_pars_calculated_ = false;
 		std_dev_coef_calculated_ = false;
 		std_dev_aux_pars_calculated_ = false;
+		if (!called_in_GPBoost_algorithm) {
+			if (matrix_format_ == "sp_mat_t") re_model_sp_->WarnIfTweediePowerAtBoundary();
+			else if (matrix_format_ == "sp_mat_rm_t") re_model_sp_rm_->WarnIfTweediePowerAtBoundary();
+			else re_model_den_->WarnIfTweediePowerAtBoundary();
+		}
 	}//end OptimCovPar
 
 	void REModel::OptimLinRegrCoefCovPar(const double* y_data,
 		const double* covariate_data,
 		int num_covariates,
 		const double* fixed_effects) {
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		GPB_PHASE_REPORT("fit");
+		boosting_state_is_current_ = false;
+		RestoreAuxParsBeforeEvaluation();
 		InitializeCovParsIfNotDefined(y_data, fixed_effects, covariate_data, num_covariates);
 		double* init_coef_ptr;
 		num_covariates_ = num_covariates;
@@ -638,6 +742,7 @@ namespace GPBoost {
 		coef_homoscedastic_model_.resize(0);
 		intercept_col_homoscedastic_model_ = -1;
 		error_var_homoscedastic_model_ = -1.;
+		total_var_homoscedastic_model_ = -1.;
 		if ((int)coef_.size() == num_coef_) {
 			init_coef_ptr = coef_.data();
 		}
@@ -695,15 +800,22 @@ namespace GPBoost {
 		}
 		has_covariates_ = true;
 		coef_estimated_ = true;
-		covariance_matrix_has_been_factorized_ = true;
+		covariance_matrix_has_been_factorized_ = MaxIter() > 0;
+		cov_pars_factorized_ = cov_pars_;
 		model_has_been_estimated_ = true;
+		conditioning_data_has_been_set_ = false;
 		std_dev_cov_pars_calculated_ = false;
 		std_dev_coef_calculated_ = false;
 		std_dev_aux_pars_calculated_ = false;
+		if (matrix_format_ == "sp_mat_t") re_model_sp_->WarnIfTweediePowerAtBoundary();
+		else if (matrix_format_ == "sp_mat_rm_t") re_model_sp_rm_->WarnIfTweediePowerAtBoundary();
+		else re_model_den_->WarnIfTweediePowerAtBoundary();
 	}//end OptimLinRegrCoefCovPar
 
 	void REModel::FindInitialValueBoosting(const double* fixed_effects) {
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		CheckConditioningDataHasNotBeenSet();
+		RestoreAuxParsBeforeEvaluation();
 		CHECK(cov_pars_initialized_);
 		// The homoscedastic model for the initial covariance parameters is estimated here and not in 'InitializeCovParsIfNotDefined()',
 		//	since it accounts for an offset of the mean (initial score), which is only known now
@@ -786,58 +898,66 @@ namespace GPBoost {
 
 	void REModel::LineSearchLearningRate(const double* score,
 		const double* new_score,
+		int set_fixed_effects,
 		bool reuse_learning_rates_from_previous_call,
 		double& lr) {
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
 		CHECK(cov_pars_initialized_);
+		// the new base learner has one coefficient per set of fixed effects, only the one of 'set_fixed_effects' is not zero
+		std::vector<double> coef(num_sets_fixed_effects_, 0.);
+		coef[set_fixed_effects] = lr;
 		if (matrix_format_ == "sp_mat_t") {
 			re_model_sp_->OptimLinRegrCoefCovPar(nullptr,
 				new_score,
 				1,
 				cov_pars_.data(),
-				&lr,
+				coef.data(),
 				num_it_,
 				cov_pars_.data(),
-				&lr,
+				coef.data(),
 				score,
 				/*learn_covariance_parameters = */ false,
 				/*called_in_GPBoost_algorithm = */ true,
 				/*reuse_learning_rates_from_previous_call = */ reuse_learning_rates_from_previous_call,
 				/*only_intercept_for_GPBoost_algo = */ false,
-				/*find_learning_rate_for_GPBoost_algo = */ true);
+				/*find_learning_rate_for_GPBoost_algo = */ true,
+				set_fixed_effects);
 		}
 		else if (matrix_format_ == "sp_mat_rm_t") {
 			re_model_sp_rm_->OptimLinRegrCoefCovPar(nullptr,
 				new_score,
 				1,
 				cov_pars_.data(),
-				&lr,
+				coef.data(),
 				num_it_,
 				cov_pars_.data(),
-				&lr,
+				coef.data(),
 				score,
 				/*learn_covariance_parameters = */ false,
 				/*called_in_GPBoost_algorithm = */ true,
 				/*reuse_learning_rates_from_previous_call = */ reuse_learning_rates_from_previous_call,
 				/*only_intercept_for_GPBoost_algo = */ false,
-				/*find_learning_rate_for_GPBoost_algo = */ true);
+				/*find_learning_rate_for_GPBoost_algo = */ true,
+				set_fixed_effects);
 		}
 		else {
 			re_model_den_->OptimLinRegrCoefCovPar(nullptr,
 				new_score,
 				1,
 				cov_pars_.data(),
-				&lr,
+				coef.data(),
 				num_it_,
 				cov_pars_.data(),
-				&lr,
+				coef.data(),
 				score,
 				/*learn_covariance_parameters = */ false,
 				/*called_in_GPBoost_algorithm = */ true,
 				/*reuse_learning_rates_from_previous_call = */ reuse_learning_rates_from_previous_call,
 				/*only_intercept_for_GPBoost_algo = */ false,
-				/*find_learning_rate_for_GPBoost_algo = */ true);
+				/*find_learning_rate_for_GPBoost_algo = */ true,
+				set_fixed_effects);
 		}
+		lr = coef[set_fixed_effects];
 	}//end LineSearchLearningRate
 
 	void REModel::EvalNegLogLikelihood(const double* y_data,
@@ -845,8 +965,21 @@ namespace GPBoost {
 		double& negll,
 		const double* fixed_effects,
 		bool InitializeModeCovMat,
-		bool CalcModePostRandEff_already_done) {
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		bool CalcModePostRandEff_already_done,
+		const double* aux_pars) {
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		GPB_PHASE_REPORT("nll");
+		if (y_data != nullptr || cov_pars != nullptr || aux_pars != nullptr) {
+			boosting_state_is_current_ = false;
+		}
+		if (aux_pars != nullptr) {
+			if (!aux_pars_changed_by_evaluation_) {
+				aux_pars_before_evaluation_ = Eigen::Map<const vec_t>(GetAuxParsInternalScale(), NumAuxPars());
+				aux_pars_have_been_set_before_evaluation_ = AuxParsHaveBeenSetOrEstimated();
+				aux_pars_changed_by_evaluation_ = true;
+			}
+			SetAuxParsOriginalScale(aux_pars);
+		}
 		vec_t cov_pars_trafo;
 		if (cov_pars == nullptr) {
 			if (y_data != nullptr) {
@@ -899,7 +1032,9 @@ namespace GPBoost {
 	}
 
 	void REModel::CalcGradient(double* y, const double* fixed_effects, bool calc_cov_factor) {
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		GPB_PHASE_REPORT("gradient");
+		CheckConditioningDataHasNotBeenSet();
 		if (y != nullptr) {
 			InitializeCovParsIfNotDefined(y, fixed_effects);
 		}
@@ -913,6 +1048,7 @@ namespace GPBoost {
 		else {
 			re_model_den_->CalcGradientF(y, fixed_effects, calc_cov_factor, cov_pars_);
 		}
+		boosting_state_is_current_ = true;
 	}
 
 	void REModel::SetY(const double* y) const {
@@ -992,6 +1128,8 @@ namespace GPBoost {
 		//	apply to it anymore and must not be returned from the cache
 		std_dev_cov_pars_calculated_ = false;
 		std_dev_aux_pars_calculated_ = false;
+		// The data of the model is the training data of the booster from now on
+		conditioning_data_has_been_set_ = false;
 		if (matrix_format_ == "sp_mat_t") {
 			re_model_sp_->SetUsedInGPBoostAlgorithm();
 		}
@@ -1004,6 +1142,10 @@ namespace GPBoost {
 	}
 
 	bool REModel::CanCalculateStandardErrorsCovPars() const {
+		// Standard errors depend on the data with which the parameters have been estimated
+		if (conditioning_data_has_been_set_) {
+			return false;
+		}
 		if (matrix_format_ == "sp_mat_t") {
 			return re_model_sp_->CanCalculateStandardErrorsCovPars();
 		}
@@ -1016,6 +1158,10 @@ namespace GPBoost {
 	}
 
 	bool REModel::CanCalculateStandardErrorsAuxPars() const {
+		// Standard errors depend on the data with which the parameters have been estimated
+		if (conditioning_data_has_been_set_) {
+			return false;
+		}
 		if (matrix_format_ == "sp_mat_t") {
 			return re_model_sp_->CanCalculateStandardErrorsAuxPars();
 		}
@@ -1028,7 +1174,7 @@ namespace GPBoost {
 	}
 
 	void REModel::GetCovPar(double* cov_par, bool calc_std_dev) {
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
 		if ((int)cov_pars_.size() != num_cov_pars_) {
 			Log::REFatal("Covariance parameters have not been estimated or correctly set ");
 		}
@@ -1048,6 +1194,7 @@ namespace GPBoost {
 		}
 		if (calc_std_dev) {
 			if (!std_dev_cov_pars_calculated_) {
+				CheckStandardErrorsCanBeCalculated();
 				if (NumAuxPars() > 0) {
 					if (!AuxParsHaveBeenSetOrEstimated()) {
 						Log::REFatal("Auxiliary parameters have not been estimated or correctly set ");
@@ -1098,7 +1245,7 @@ namespace GPBoost {
 	}
 
 	void REModel::GetCoef(double* coef, bool calc_std_dev) {
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
 		if ((int)coef_.size() != num_coef_) {
 			Log::REFatal("Regresion coefficients have not been estimated or correctly set ");
 		}
@@ -1107,6 +1254,7 @@ namespace GPBoost {
 		}
 		if (calc_std_dev) {
 			if (!std_dev_coef_calculated_) {
+				CheckStandardErrorsCanBeCalculated();
 				if (NumAuxPars() > 0) {
 					if (!AuxParsHaveBeenSetOrEstimated()) {
 						Log::REFatal("Auxiliary parameters have not been estimated or correctly set ");
@@ -1148,7 +1296,7 @@ namespace GPBoost {
 		const char* cg_convergence_criterion_pred,
 		double cg_rel_tol_pred,
 		double cg_abs_tol_pred) {
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
 		if (matrix_format_ == "sp_mat_t") {
 			re_model_sp_->SetPredictionData(num_data_pred,
 				cluster_ids_data_pred,
@@ -1191,6 +1339,34 @@ namespace GPBoost {
 				nsim_var_pred,
 				rank_pred_approx_matrix_lanczos, cg_convergence_criterion_pred, cg_rel_tol_pred, cg_abs_tol_pred);
 		}
+		// Keep the settings for 'SetConditioningData()'. As in 'REModelTemplate::SetPredictionData()', a numeric argument is
+		//	given if it is positive and a string if it is not nullptr
+		PredictionSettingsArgs& args = prediction_settings_args_;
+		if (vecchia_pred_type != nullptr) {
+			args.vecchia_pred_type.Set(vecchia_pred_type);
+		}
+		if (num_neighbors_pred > 0) {
+			args.num_neighbors_pred = num_neighbors_pred;
+		}
+		if (cg_delta_conv_pred > 0.) {
+			args.cg_delta_conv_pred = cg_delta_conv_pred;
+		}
+		if (nsim_var_pred > 0) {
+			args.nsim_var_pred = nsim_var_pred;
+		}
+		if (rank_pred_approx_matrix_lanczos > 0) {
+			args.rank_pred_approx_matrix_lanczos = rank_pred_approx_matrix_lanczos;
+		}
+		if (cg_convergence_criterion_pred != nullptr && std::string(cg_convergence_criterion_pred) != "") {
+			args.cg_convergence_criterion_pred.Set(cg_convergence_criterion_pred);
+		}
+		if (cg_rel_tol_pred > 0.) {
+			args.cg_rel_tol_pred = cg_rel_tol_pred;
+		}
+		if (cg_abs_tol_pred > 0.) {
+			args.cg_abs_tol_pred = cg_abs_tol_pred;
+		}
+		prediction_settings_have_been_set_ = true;
 	}
 
 	void REModel::Predict(const double* y_obs,
@@ -1214,7 +1390,8 @@ namespace GPBoost {
 		const double* fixed_effects,
 		const double* fixed_effects_pred,
 		bool suppress_calc_cov_factor) {
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		GPB_PHASE_REPORT("predict");
 		bool calc_cov_factor = true;
 		vec_t cov_pars_pred_trans;
 		if (cov_pars_pred != nullptr) {
@@ -1229,7 +1406,6 @@ namespace GPBoost {
 			else {
 				re_model_den_->TransformCovPars(cov_pars_pred_orig, cov_pars_pred_trans);
 			}
-			cov_pars_have_been_provided_for_prediction_ = true;
 		}//end if cov_pars_pred != nullptr
 		else {// use saved cov_pars
 			if (!cov_pars_initialized_) {
@@ -1238,24 +1414,31 @@ namespace GPBoost {
 			// Note: cov_pars_initialized_ is set to true by InitializeCovParsIfNotDefined() which is called by OptimCovPar(), OptimLinRegrCoefCovPar(), and EvalNegLogLikelihood().
 			//			It is assumed that if one of these three functions has been called, the covariance parameters have been estimated
 			cov_pars_pred_trans = cov_pars_;
-			if (GaussLikelihood()) {
-				// We don't factorize the covariance matrix for Gaussian data in case this has already been done (e.g. at the end of the estimation)
-				// If cov_pars_have_been_provided_for_prediction_, we redo the factorization since the saved factorization will likely not correspond to the parameters in cov_pars_
-				// For non-Gaussian, we always calculate the Laplace approximation to guarantee that all calls to predict() return the same values
-				//	Otherwise, there can be (very) small difference between (i) calculating predictions using an estimated a model and
-				//	(ii) loading / initializing an empty a model, providing the same covariance paramters, and thus recalculating the mode.
-				//	This is due to very small differences in the mode which are found differently: for an estimated model, the mode has been iteratively found during the estimation,
-				//	in particular, in the last optimization round the mode has been initialized at the previous value,
-				//	where as when the covariance parameters are provided here, the mode is found using these parameters but initilized from 0.
-				calc_cov_factor = !covariance_matrix_has_been_factorized_ || cov_pars_have_been_provided_for_prediction_;
-			}
 		}// end use saved cov_pars
+		if (GaussLikelihood()) {
+			// We don't factorize the covariance matrix for Gaussian data in case this has already been done for the same parameters (e.g. at the end of the estimation or by a previous prediction)
+			// For non-Gaussian, we always calculate the Laplace approximation to guarantee that all calls to predict() return the same values
+			//	Otherwise, there can be (very) small difference between (i) calculating predictions using an estimated a model and
+			//	(ii) loading / initializing an empty a model, providing the same covariance paramters, and thus recalculating the mode.
+			//	This is due to very small differences in the mode which are found differently: for an estimated model, the mode has been iteratively found during the estimation,
+			//	in particular, in the last optimization round the mode has been initialized at the previous value,
+			//	where as when the covariance parameters are provided here, the mode is found using these parameters but initilized from 0.
+			calc_cov_factor = !CovMatrixIsFactorizedFor(cov_pars_pred_trans);
+		}
+		if (calc_cov_factor) {
+			// The prediction can replace the factorization
+			covariance_matrix_has_been_factorized_ = false;
+		}
 		if (has_covariates_) {
 			CHECK(coef_estimated_ || init_coef_given_);
 		}
 		if (suppress_calc_cov_factor) {
 			calc_cov_factor = false;
 		}
+		else {
+			boosting_state_is_current_ = false;
+		}
+		bool cov_factor_calculated = false;
 		if (matrix_format_ == "sp_mat_t") {
 			re_model_sp_->ResetCGStatisticsLikelihoods();
 			re_model_sp_->Predict(cov_pars_pred_trans.data(),
@@ -1281,6 +1464,7 @@ namespace GPBoost {
 				fixed_effects,
 				fixed_effects_pred);
 			re_model_sp_->NonConvergedCGPredictionWarning();
+			cov_factor_calculated = re_model_sp_->CovFactorCalculatedByLastPrediction();
 		}
 		else if (matrix_format_ == "sp_mat_rm_t") {
 			re_model_sp_rm_->ResetCGStatisticsLikelihoods();
@@ -1307,6 +1491,7 @@ namespace GPBoost {
 				fixed_effects,
 				fixed_effects_pred);
 			re_model_sp_rm_->NonConvergedCGPredictionWarning();
+			cov_factor_calculated = re_model_sp_rm_->CovFactorCalculatedByLastPrediction();
 		}
 		else {
 			re_model_den_->ResetCGStatisticsLikelihoods();
@@ -1333,15 +1518,44 @@ namespace GPBoost {
 				fixed_effects,
 				fixed_effects_pred);
 			re_model_den_->NonConvergedCGPredictionWarning();
+			cov_factor_calculated = re_model_den_->CovFactorCalculatedByLastPrediction();
+		}
+		// The factorization is reused by later predictions with the same covariance parameters
+		if (GaussLikelihood() && cov_factor_calculated) {
+			covariance_matrix_has_been_factorized_ = true;
+			cov_pars_factorized_ = cov_pars_pred_trans;
 		}
 	}//end Predict
+
+	void REModel::CheckNumSimulatedVectorsPred(data_size_t num_data_pred,
+		bool predict_cov_mat,
+		bool predict_var,
+		bool predict_response,
+		bool sample_posterior,
+		int num_post_samples,
+		const data_size_t* cluster_ids_data_pred,
+		bool use_saved_data) const {
+		if (matrix_format_ == "sp_mat_t") {
+			re_model_sp_->CheckNumSimulatedVectorsPred(num_data_pred, predict_cov_mat, predict_var, predict_response,
+				sample_posterior, num_post_samples, cluster_ids_data_pred, use_saved_data);
+		}
+		else if (matrix_format_ == "sp_mat_rm_t") {
+			re_model_sp_rm_->CheckNumSimulatedVectorsPred(num_data_pred, predict_cov_mat, predict_var, predict_response,
+				sample_posterior, num_post_samples, cluster_ids_data_pred, use_saved_data);
+		}
+		else {
+			re_model_den_->CheckNumSimulatedVectorsPred(num_data_pred, predict_cov_mat, predict_var, predict_response,
+				sample_posterior, num_post_samples, cluster_ids_data_pred, use_saved_data);
+		}
+	}
 
 	void REModel::PredictTrainingDataRandomEffects(const double* cov_pars_pred,
 		const double* y_obs,
 		double* out_predict,
 		const double* fixed_effects,
 		bool calc_var) {
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		boosting_state_is_current_ = false;
 		bool calc_cov_factor = true;
 		vec_t cov_pars_pred_trans;
 		if (cov_pars_pred != nullptr) {
@@ -1356,30 +1570,32 @@ namespace GPBoost {
 			else {
 				re_model_den_->TransformCovPars(cov_pars_pred_orig, cov_pars_pred_trans);
 			}
-			cov_pars_have_been_provided_for_prediction_ = true;
 		}//end if cov_pars_pred != nullptr
 		else {// use saved cov_pars
 			if (!cov_pars_initialized_) {
 				Log::REFatal("Covariance parameters have not been estimated or are not given.");
 			}
 			cov_pars_pred_trans = cov_pars_;
-			if (GaussLikelihood()) {
-				// If cov_pars_have_been_provided_for_prediction_, we redo the factorization since the saved factorization
-				//	will likely not correspond to the parameters in cov_pars_, see the comment in 'Predict'
-				calc_cov_factor = !covariance_matrix_has_been_factorized_ || cov_pars_have_been_provided_for_prediction_;
-			}
 		}// end use saved cov_pars
+		if (GaussLikelihood()) {
+			calc_cov_factor = !CovMatrixIsFactorizedFor(cov_pars_pred_trans);
+		}
+		if (calc_cov_factor) {
+			covariance_matrix_has_been_factorized_ = false;
+		}
 		if (has_covariates_) {
 			CHECK(coef_estimated_ || init_coef_given_);
 		}
+		bool cov_factor_calculated = false;
 		if (matrix_format_ == "sp_mat_t") {
 			re_model_sp_->PredictTrainingDataRandomEffects(cov_pars_pred_trans.data(),
 				coef_.data(),
 				y_obs,
-				out_predict, 
+				out_predict,
 				calc_cov_factor,
 				fixed_effects,
 				calc_var);
+			cov_factor_calculated = re_model_sp_->CovFactorCalculatedByLastPrediction();
 		}
 		else if (matrix_format_ == "sp_mat_rm_t") {
 			re_model_sp_rm_->PredictTrainingDataRandomEffects(cov_pars_pred_trans.data(),
@@ -1389,6 +1605,7 @@ namespace GPBoost {
 				calc_cov_factor,
 				fixed_effects,
 				calc_var);
+			cov_factor_calculated = re_model_sp_rm_->CovFactorCalculatedByLastPrediction();
 		}
 		else {
 			re_model_den_->PredictTrainingDataRandomEffects(cov_pars_pred_trans.data(),
@@ -1398,8 +1615,164 @@ namespace GPBoost {
 				calc_cov_factor,
 				fixed_effects,
 				calc_var);
+			cov_factor_calculated = re_model_den_->CovFactorCalculatedByLastPrediction();
+		}
+		if (GaussLikelihood() && cov_factor_calculated) {
+			covariance_matrix_has_been_factorized_ = true;
+			cov_pars_factorized_ = cov_pars_pred_trans;
 		}
 	}//end PredictTrainingDataRandomEffects
+
+	void REModel::SetConditioningData(data_size_t num_data,
+		const data_size_t* cluster_ids_data,
+		const char* re_group_data,
+		const double* re_group_rand_coef_data,
+		const double* gp_coords_data,
+		const double* gp_rand_coef_data,
+		const double* weights,
+		int num_additional_likelihood_data,
+		const double* additional_likelihood_data,
+		const double* y_data,
+		const double* covariate_data,
+		const double* fixed_effects) {
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		if (y_data == nullptr) {
+			Log::REFatal("SetConditioningData: the response variable data is missing ");
+		}
+		if (has_weights_ != (weights != nullptr)) {
+			Log::REFatal("SetConditioningData: weights must be given if and only if the model has been created with weights ");
+		}
+		if (additional_likelihood_data == nullptr) {
+			num_additional_likelihood_data = 0;
+		}
+		if (num_additional_likelihood_data != num_additional_likelihood_data_) {
+			Log::REFatal("SetConditioningData: the additional likelihood data has %d columns, but the model has been created with %d ",
+				num_additional_likelihood_data, num_additional_likelihood_data_);
+		}
+		if (has_covariates_ != (covariate_data != nullptr)) {
+			Log::REFatal("SetConditioningData: covariate data must be given if and only if the model has a linear predictor ");
+		}
+		if (matrix_format_ == "sp_mat_t") {
+			ReplaceDataREModelTemplate(re_model_sp_, num_data, cluster_ids_data, re_group_data, re_group_rand_coef_data, gp_coords_data,
+				gp_rand_coef_data, weights, additional_likelihood_data, y_data, covariate_data, fixed_effects);
+		}
+		else if (matrix_format_ == "sp_mat_rm_t") {
+			ReplaceDataREModelTemplate(re_model_sp_rm_, num_data, cluster_ids_data, re_group_data, re_group_rand_coef_data, gp_coords_data,
+				gp_rand_coef_data, weights, additional_likelihood_data, y_data, covariate_data, fixed_effects);
+		}
+		else {
+			ReplaceDataREModelTemplate(re_model_den_, num_data, cluster_ids_data, re_group_data, re_group_rand_coef_data, gp_coords_data,
+				gp_rand_coef_data, weights, additional_likelihood_data, y_data, covariate_data, fixed_effects);
+		}
+		num_data_ = num_data;
+		if (has_weights_) {
+			weights_.assign(weights, weights + num_data);
+		}
+		if (num_additional_likelihood_data_ > 0) {
+			additional_likelihood_data_.assign(additional_likelihood_data,
+				additional_likelihood_data + (size_t)num_data * (size_t)num_additional_likelihood_data_);
+		}
+		if (gp_args_aux_model_) {
+			gp_args_aux_model_->cluster_ids.clear();
+			if (cluster_ids_data != nullptr) {
+				gp_args_aux_model_->cluster_ids.assign(cluster_ids_data, cluster_ids_data + num_data);
+			}
+			gp_args_aux_model_->gp_coords.assign(gp_coords_data, gp_coords_data + (size_t)num_data * (size_t)gp_args_aux_model_->dim_gp_coords);
+		}
+		covariance_matrix_has_been_factorized_ = false;
+		boosting_state_is_current_ = false;
+		conditioning_data_has_been_set_ = true;
+	}//end SetConditioningData
+
+	template <typename T_mat, typename T_chol>
+	void REModel::ReplaceDataREModelTemplate(std::unique_ptr<REModelTemplate<T_mat, T_chol>>& re_model,
+		data_size_t num_data,
+		const data_size_t* cluster_ids_data,
+		const char* re_group_data,
+		const double* re_group_rand_coef_data,
+		const double* gp_coords_data,
+		const double* gp_rand_coef_data,
+		const double* weights,
+		const double* additional_likelihood_data,
+		const double* y_data,
+		const double* covariate_data,
+		const double* fixed_effects) {
+		// In the GPBoost algorithm, the fixed effects of the tree ensemble are given when predicting. The offset of a loaded
+		//	booster consists of these fixed effects for the saved data
+		if (re_model->has_fixed_effects_ && fixed_effects == nullptr && !re_model->used_in_GPBoost_algorithm_) {
+			Log::REFatal("SetConditioningData: the offset is missing, but the model has been estimated with an offset ");
+		}
+		const ConstructorArgs& cargs = constructor_args_;
+		std::unique_ptr<REModelTemplate<T_mat, T_chol>> re_model_new(new REModelTemplate<T_mat, T_chol>(
+			num_data, cluster_ids_data, re_group_data, cargs.num_re_group, re_group_rand_coef_data,
+			cargs.ind_effect_group_rand_coef.empty() ? nullptr : cargs.ind_effect_group_rand_coef.data(),
+			cargs.num_re_group_rand_coef,
+			cargs.drop_intercept_group_rand_effect.empty() ? nullptr : cargs.drop_intercept_group_rand_effect.data(),
+			cargs.num_gp, gp_coords_data, cargs.dim_gp_coords, gp_rand_coef_data, cargs.num_gp_rand_coef, cargs.cov_fct.Get(),
+			cargs.cov_fct_shape, cargs.cov_fct_order, cargs.gp_approx.Get(), cargs.cov_fct_taper_range, cargs.cov_fct_taper_shape,
+			cargs.num_neighbors, cargs.vecchia_ordering.Get(), cargs.num_ind_points, cargs.cover_tree_radius, cargs.ind_points_selection.Get(),
+			likelihood_.c_str(), likelihood_additional_param_, cargs.matrix_inversion_method.Get(), seed_, num_parallel_threads_, GPU_use_,
+			has_weights_, weights, likelihood_learning_rate_, num_additional_likelihood_data_, additional_likelihood_data));
+		CHECK(re_model_new->num_cov_par_ == num_cov_pars_);
+		CHECK(re_model_new->num_sets_fixed_effects_ == num_sets_fixed_effects_);
+		if (optim_config_has_been_set_) {
+			const OptimConfigArgs& args = optim_config_args_;
+			// The covariance parameters that are estimated are taken from the model, since 'REModelTemplate::SetLikelihood()' adapts them
+			std::vector<int> estimate_cov_par_index{ -1 };
+			if (re_model->estimate_cov_par_index_has_been_set_) {
+				estimate_cov_par_index = re_model->estimate_cov_par_index_;
+			}
+			re_model_new->SetOptimConfig(args.lr, args.acc_rate_cov, args.max_iter, args.delta_rel_conv, args.use_nesterov_acc,
+				args.nesterov_schedule_version, args.optimizer.Get(), args.momentum_offset, args.convergence_criterion.Get(), args.lr_coef,
+				args.acc_rate_coef, args.optimizer_coef.Get(), args.cg_max_num_it, args.cg_max_num_it_tridiag, args.cg_delta_conv,
+				args.num_rand_vec_trace, args.reuse_rand_vec_trace, args.cg_preconditioner_type.Get(), args.seed_rand_vec_trace,
+				args.piv_chol_rank, args.estimate_aux_pars, estimate_cov_par_index.data(), args.m_lbfgs, args.delta_conv_mode_finding,
+				args.max_num_restarts_lbfgs, args.cold_restart_lbfgs, args.cg_convergence_criterion.Get(), args.cg_rel_tol, args.cg_abs_tol,
+				args.cg_multi_rhs_convergence.Get(), args.reset_modes_line_search_lbfgs);
+		}
+		if (prediction_settings_have_been_set_) {
+			const PredictionSettingsArgs& args = prediction_settings_args_;
+			re_model_new->SetPredictionData(0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, args.vecchia_pred_type.Get(),
+				args.num_neighbors_pred, args.cg_delta_conv_pred, args.nsim_var_pred, args.rank_pred_approx_matrix_lanczos,
+				args.cg_convergence_criterion_pred.Get(), args.cg_rel_tol_pred, args.cg_abs_tol_pred);
+		}
+		if (re_model->used_in_GPBoost_algorithm_) {
+			re_model_new->SetUsedInGPBoostAlgorithm();
+		}
+		if (NumAuxPars() > 0) {
+			re_model_new->SetAuxPars(re_model->GetAuxPars());
+			re_model_new->SetAuxParsHaveBeenSet(re_model->AuxParsHaveBeenSetOrEstimated());
+		}
+		re_model_new->SetResponseCovariatesOffset(y_data, covariate_data, has_covariates_ ? num_covariates_ : 0, fixed_effects);
+		// The data for predictions that has been set with 'SetPredictionData()' does not depend on the data of the model. It is
+		//	moved only here, when nothing can fail anymore, so that the model is unchanged if an error occurs
+		re_model_new->num_data_pred_ = re_model->num_data_pred_;
+		re_model_new->cluster_ids_data_pred_ = std::move(re_model->cluster_ids_data_pred_);
+		re_model_new->re_group_levels_pred_ = std::move(re_model->re_group_levels_pred_);
+		re_model_new->re_group_rand_coef_data_pred_ = std::move(re_model->re_group_rand_coef_data_pred_);
+		re_model_new->gp_coords_data_pred_ = std::move(re_model->gp_coords_data_pred_);
+		re_model_new->gp_rand_coef_data_pred_ = std::move(re_model->gp_rand_coef_data_pred_);
+		re_model_new->covariate_data_pred_ = std::move(re_model->covariate_data_pred_);
+		re_model = std::move(re_model_new);
+	}//end ReplaceDataREModelTemplate
+
+	void REModel::CheckConditioningDataHasNotBeenSet() const {
+		if (conditioning_data_has_been_set_) {
+			Log::REFatal("The conditioning data of this model has been replaced with 'set_conditioning_data()'. "
+				"It can therefore not be used anymore for training or evaluating a GPBoost model ");
+		}
+	}
+
+	void REModel::SetConditioningDataHasBeenSet() {
+		conditioning_data_has_been_set_ = true;
+	}
+
+	void REModel::CheckStandardErrorsCanBeCalculated() const {
+		if (conditioning_data_has_been_set_) {
+			Log::REFatal("Standard errors cannot be calculated after the conditioning data has been replaced with "
+				"'set_conditioning_data()', since they depend on the data with which the parameters have been estimated ");
+		}
+	}
 
 	int REModel::GetNumIt() const {
 		return(num_it_);
@@ -1448,7 +1821,7 @@ namespace GPBoost {
 	void REModel::NewtonUpdateLeafValues(const int* data_leaf_index,
 		const int num_leaves,
 		double* leaf_values) const {
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
 		if (matrix_format_ == "sp_mat_t") {
 			re_model_sp_->NewtonUpdateLeafValues(data_leaf_index, num_leaves, leaf_values, cov_pars_[0]);
 		}
@@ -1538,8 +1911,9 @@ namespace GPBoost {
 				gp_args.ind_points_selection.empty() ? nullptr : gp_args.ind_points_selection.c_str(),
 				"gaussian", likelihood_additional_param_, "cholesky", seed_, num_parallel_threads_, GPU_use_,
 				weights_ptr != nullptr, weights_ptr, likelihood_learning_rate_, 0, nullptr));
-		// The convergence status of this auxiliary model says nothing about the model of the user
-		re_model_hom->SetReportConvergenceWarnings(false);
+		// The convergence status of this auxiliary model says nothing about the model of the user, and the warnings on its data
+		//	repeat those of the model of the user
+		re_model_hom->SetReportWarnings(false);
 		LogLevelREGuard log_level_re_guard(trace_);
 		const int num_cov_par_hom = re_model_hom->num_cov_par_;// error variance and the parameters of the GP
 		CHECK(num_cov_pars_ == 2 * (num_cov_par_hom - 1));
@@ -1566,9 +1940,14 @@ namespace GPBoost {
 		vec_t cov_pars_hom_orig, cov_pars_orig(num_cov_pars_);
 		re_model_hom->TransformBackCovPars(cov_pars_hom, cov_pars_hom_orig);
 		const int num_par_per_set = num_cov_par_hom - 1;
+		double total_var_hom = cov_pars_hom_orig[0];
 		for (int ip = 0; ip < num_par_per_set; ++ip) {
+			const bool is_marginal_variance = re_model_hom->IsMarginalVarianceParameter(ip + 1);
 			cov_pars_orig[ip] = cov_pars_hom_orig[ip + 1];
-			cov_pars_orig[num_par_per_set + ip] = re_model_hom->IsMarginalVarianceParameter(ip + 1) ? INIT_VAR_LOG_ERROR_VAR_GP_ : cov_pars_hom_orig[ip + 1];
+			cov_pars_orig[num_par_per_set + ip] = is_marginal_variance ? INIT_VAR_LOG_ERROR_VAR_GP_ : cov_pars_hom_orig[ip + 1];
+			if (is_marginal_variance) {
+				total_var_hom += cov_pars_hom_orig[ip + 1];
+			}
 		}
 		if (matrix_format_ == "sp_mat_t") {
 			re_model_sp_->TransformCovPars(cov_pars_orig, cov_pars_);
@@ -1580,6 +1959,7 @@ namespace GPBoost {
 			re_model_den_->TransformCovPars(cov_pars_orig, cov_pars_);
 		}
 		error_var_homoscedastic_model_ = cov_pars_hom_orig[0];
+		total_var_homoscedastic_model_ = total_var_hom;
 		if (covariate_data != nullptr) {
 			coef_homoscedastic_model_ = coef_hom;
 			intercept_col_homoscedastic_model_ = re_model_hom->has_intercept_ ? re_model_hom->intercept_col_ : -1;
@@ -1612,8 +1992,9 @@ namespace GPBoost {
 			}
 			mean_fixed_effects_log_var /= num_data_;
 		}
+		const double init_error_var = std::max(error_var_homoscedastic_model_, MIN_SHARE_INIT_ERROR_VAR_ * total_var_homoscedastic_model_);
 		coef_[num_covariates + intercept_col_homoscedastic_model_] =
-			(std::log(error_var_homoscedastic_model_) - mean_fixed_effects_log_var) / intercept_value;
+			(std::log(init_error_var) - mean_fixed_effects_log_var) / intercept_value;
 		return true;
 	}
 
@@ -1670,6 +2051,7 @@ namespace GPBoost {
 		}
 		if (calc_std_dev) {
 			if (!std_dev_aux_pars_calculated_) {
+				CheckStandardErrorsCanBeCalculated();
 				std_dev_aux_pars_ = vec_t(num_aux_pars);
 				if (matrix_format_ == "sp_mat_t") {
 					re_model_sp_->CalculateStandardErrorsAuxPars(cov_pars_.data(), std_dev_aux_pars_.data());
@@ -1718,31 +2100,116 @@ namespace GPBoost {
 		}
 	}
 
+	void REModel::SetAuxParsOriginalScale(const double* aux_pars) {
+		vec_t aux_pars_trans(NumAuxPars());
+		if (matrix_format_ == "sp_mat_t") {
+			re_model_sp_->TransformAuxPars(aux_pars, aux_pars_trans.data());
+		}
+		else if (matrix_format_ == "sp_mat_rm_t") {
+			re_model_sp_rm_->TransformAuxPars(aux_pars, aux_pars_trans.data());
+		}
+		else {
+			re_model_den_->TransformAuxPars(aux_pars, aux_pars_trans.data());
+		}
+		SetAuxPars(aux_pars_trans.data());
+	}
+
+	const double* REModel::GetAuxParsInternalScale() {
+		if (matrix_format_ == "sp_mat_t") {
+			return re_model_sp_->GetAuxPars();
+		}
+		else if (matrix_format_ == "sp_mat_rm_t") {
+			return re_model_sp_rm_->GetAuxPars();
+		}
+		else {
+			return re_model_den_->GetAuxPars();
+		}
+	}
+
+	std::vector<double> REModel::GetCovAuxPars() {
+		std::vector<double> pars;
+		if (!cov_pars_initialized_ || (int)cov_pars_.size() != num_cov_pars_) {
+			return pars;
+		}
+		pars.assign(cov_pars_.data(), cov_pars_.data() + num_cov_pars_);
+		const int num_aux_pars = NumAuxPars();
+		if (num_aux_pars > 0) {
+			const double* aux_pars = GetAuxParsInternalScale();
+			pars.insert(pars.end(), aux_pars, aux_pars + num_aux_pars);
+		}
+		return pars;
+	}
+
+	void REModel::SetCovAuxPars(const std::vector<double>& pars) {
+		if (pars.empty()) {
+			return;
+		}
+		const int num_aux_pars = NumAuxPars();
+		CHECK((int)pars.size() == num_cov_pars_ + num_aux_pars);
+		cov_pars_ = Eigen::Map<const vec_t>(pars.data(), num_cov_pars_);
+		if (num_aux_pars > 0) {
+			SetAuxPars(pars.data() + num_cov_pars_);
+		}
+		covariance_matrix_has_been_factorized_ = false;
+		std_dev_cov_pars_calculated_ = false;
+		boosting_state_is_current_ = false;
+	}
+
+	bool REModel::BoostingStateIsCurrent() const {
+		return boosting_state_is_current_;
+	}
+
+	int REModel::MaxIter() const {
+		if (matrix_format_ == "sp_mat_t") {
+			return re_model_sp_->max_iter_;
+		}
+		else if (matrix_format_ == "sp_mat_rm_t") {
+			return re_model_sp_rm_->max_iter_;
+		}
+		return re_model_den_->max_iter_;
+	}
+
+	void REModel::RestoreAuxParsBeforeEvaluation() {
+		if (!aux_pars_changed_by_evaluation_) {
+			return;
+		}
+		aux_pars_changed_by_evaluation_ = false;
+		SetAuxPars(aux_pars_before_evaluation_.data());
+		if (matrix_format_ == "sp_mat_t") {
+			re_model_sp_->SetAuxParsHaveBeenSet(aux_pars_have_been_set_before_evaluation_);
+		}
+		else if (matrix_format_ == "sp_mat_rm_t") {
+			re_model_sp_rm_->SetAuxParsHaveBeenSet(aux_pars_have_been_set_before_evaluation_);
+		}
+		else {
+			re_model_den_->SetAuxParsHaveBeenSet(aux_pars_have_been_set_before_evaluation_);
+		}
+	}
+
 	/*!
 	* \brief Calculate test log-likelihood using adaptive GH quadrature
 	* \param y_test Test response variable
-	* \param pred_mean Predictive mean of latent random effects
-	* \param pred_var Predictive variances of latent random effects
+	* \param pred_mean Predictive means of the location parameter blocks (num_data x number of sets of fixed effects, column-major)
+	* \param pred_var Predictive variances of the location parameter blocks (num_data x number of sets of fixed effects, column-major)
 	* \param num_data Number of data points
 	*/
 	double REModel::TestNegLogLikelihoodAdaptiveGHQuadrature(const label_t* y_test,
 		const double* pred_mean,
 		const double* pred_var,
-		const data_size_t num_data,
-		const double* extra_location_par) {
-		ParallelThreadsScope threads_scope(num_parallel_threads_);//see the comment in the definition of 'ParallelThreadsScope' in utils.h
+		const data_size_t num_data) {
+		ParallelThreadsScope threads_scope(NumParallelThreadsOfOperations());//see the comment in the definition of 'ParallelThreadsScope' in utils.h
 		if (GetLikelihood() == "gaussian") {
 			double aux_par = 1. / (std::sqrt(cov_pars_[0]));
 			SetAuxPars(&aux_par);
 		}
 		if (matrix_format_ == "sp_mat_t") {
-			return(re_model_sp_->TestNegLogLikelihoodAdaptiveGHQuadrature(y_test, pred_mean, pred_var, num_data, extra_location_par));
+			return(re_model_sp_->TestNegLogLikelihoodAdaptiveGHQuadrature(y_test, pred_mean, pred_var, num_data));
 		}
 		else if (matrix_format_ == "sp_mat_rm_t") {
-			return(re_model_sp_rm_->TestNegLogLikelihoodAdaptiveGHQuadrature(y_test, pred_mean, pred_var, num_data, extra_location_par));
+			return(re_model_sp_rm_->TestNegLogLikelihoodAdaptiveGHQuadrature(y_test, pred_mean, pred_var, num_data));
 		}
 		else {
-			return(re_model_den_->TestNegLogLikelihoodAdaptiveGHQuadrature(y_test, pred_mean, pred_var, num_data, extra_location_par));
+			return(re_model_den_->TestNegLogLikelihoodAdaptiveGHQuadrature(y_test, pred_mean, pred_var, num_data));
 		}
 	}
 

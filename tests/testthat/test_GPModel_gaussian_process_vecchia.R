@@ -11,11 +11,6 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
   # does not reproduce floating point arithmetic bit-wise. The tight tolerances therefore only hold on the
   # reference platform on which the expected values were calculated. 'relax_tolerance*()' of
   # helper-tolerances.R relaxes them elsewhere and reports once per test run which of the two is in force.
-  # Covariance functions with a general (non-fixed) smoothness need 'std::cyl_bessel_k', which is a C++17
-  # feature that is not provided by every standard library (in particular not by libc++, which is used by
-  # clang on macOS and in the clang sanitizer containers of R-hub / CRAN)
-  SKIP_BESSEL_COV_TESTS <- !gpboost:::has_std_cyl_bessel_k() &&
-    Sys.getenv("GPBOOST_RUN_BESSEL_COV_TESTS") != "true"
   
   DEFAULT_OPTIM_PARAMS <- list(optimizer_cov = "gradient_descent",
                                lr_cov = 0.1, use_nesterov_acc = TRUE,
@@ -731,7 +726,23 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                                            vecchia_ordering = "none", params = params_loc), file='NUL')
     expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars)), 0.1)
     expect_lt(abs(gp_model$get_current_neg_log_likelihood() - nll), TOLERANCE_LOOSE)
-    
+
+    # A general smoothness parameter, for which the gradients at the distance zero between two observations at the same
+    # location used to be NaN: the Vecchia approximation with all neighbors gives the estimates of the exact model
+    for (cov_function in c("matern", "matern_estimate_shape")) {
+      params_loc <- params
+      if (cov_function == "matern_estimate_shape") {
+        params_loc$init_cov_pars <- c(init_cov_pars, 1.2)
+      }
+      output <- capture.output( gp_model <- fitGPModel(gp_coords = coords_multiple, cov_function = cov_function,
+                                                       cov_fct_shape = 1.2, gp_approx = "vecchia", num_neighbors = n-1,
+                                                       vecchia_ordering = "none", y = y, params = params_loc) )
+      expect_false(any(grepl("NaN", output)))
+      capture.output( gp_model_exact <- fitGPModel(gp_coords = coords_multiple, cov_function = cov_function,
+                                                   cov_fct_shape = 1.2, y = y, params = params_loc), file='NUL')
+      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars()) - as.vector(gp_model_exact$get_cov_pars()))), TOLERANCE_MEDIUM)
+    }
+
     # Prediction
     coord_test <- cbind(c(0.1,0.2,0.7),c(0.9,0.4,0.55))
     cluster_ids_pred = c(1,3,1)
@@ -836,28 +847,71 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_lt(abs(nll_correlation - nll_nearest), TOLERANCE_STRICT)
   })
 
+  test_that("Correlation-based neighbors with a point of zero variance ", {
+    # The 'hurst' covariance is zero at the origin, so the point at the origin is uncorrelated with all points. The
+    # likelihood is compared with one calculated with the neighbors with the largest absolute correlations, which are
+    # found by comparing all pairs of points (ties broken by the index)
+    y <- eps + xi
+    coords_h <- coords
+    coords_h[60, ] <- 0
+    num_neighbors <- 5
+    nugget <- 0.1
+    sigma2 <- 1
+    H <- 0.6
+    capture.output( gp_model <- GPModel(gp_coords = coords_h, cov_function = "hurst", gp_approx = "vecchia_correlation_based",
+                                        num_neighbors = num_neighbors, vecchia_ordering = "none"), file='NUL')
+    nll <- gp_model$neg_log_likelihood(cov_pars = c(nugget, sigma2, H), y = y)
+    sq_norms <- rowSums(coords_h^2)
+    Sigma_h <- sigma2 / 2 * (outer(sq_norms^H, sq_norms^H, "+") - (as.matrix(dist(coords_h))^2)^H)
+    var_h <- diag(Sigma_h)
+    abs_corr <- abs(Sigma_h) / sqrt(outer(var_h, var_h))
+    abs_corr[var_h == 0, ] <- 0
+    abs_corr[, var_h == 0] <- 0
+    Sigma_y <- Sigma_h + diag(nugget, n)
+    nll_exp <- 0.5 * (log(2 * pi * Sigma_y[1, 1]) + y[1]^2 / Sigma_y[1, 1])
+    for (i in 2:n) {
+      neighbors <- seq_len(min(i - 1, num_neighbors))
+      if (i > num_neighbors + 1) {
+        neighbors <- order(-abs_corr[i, 1:(i - 1)])[1:num_neighbors]
+      }
+      weights <- solve(Sigma_y[neighbors, neighbors], Sigma_y[neighbors, i])
+      mean_i <- sum(weights * y[neighbors])
+      var_i <- Sigma_y[i, i] - sum(weights * Sigma_y[neighbors, i])
+      nll_exp <- nll_exp + 0.5 * (log(2 * pi * var_i) + (y[i] - mean_i)^2 / var_i)
+    }
+    expect_lt(abs(nll - nll_exp), TOLERANCE_STRICT)
+  })
+
   test_that("Predictions with correlation-based neighbors for many prediction points ", {
-    # For an isotropic covariance function, the neighbors selected based on correlations are the nearest neighbors.
-    # Beyond the first 500 prediction points, the neighbors are searched with cover trees, which are built for
-    # segments of at least 1000 points. This is checked with fewer observations than the size of a segment and with
-    # a number of observations for which only one segment fits
-    cov_pars_ct <- c(0.1, 1, 0.2)
+    # The correlation-based neighbors of the Gneiting covariance functions are searched with a k-d tree and an upper bound of
+    # the correlations of the points in a box. With beta = delta = 0 and nu = 0.5 (gamma = 0.5 for
+    # 'space_time_gneiting_powered_exponential'), the covariance is sigma2 * exp(-c * ||h||) and does not depend on time. Its
+    # correlation-based neighbors are thus the nearest neighbors in space, and the predictions equal those of an exponential
+    # covariance with range 1 / c in space
+    cov_pars_exp <- c(0.1, 1, 0.2)
+    cov_pars_gneiting <- c(0.1, 1, 1, 5, 0.5, 0.5, 0, 0)# error variance, sigma2, a, c, alpha, nu or gamma, beta, delta
     coords_pred_ct <- matrix(sim_rand_unif(n = 600 * d, init_c = 0.53), ncol = d)
+    time_pred_ct <- sim_rand_unif(n = 600, init_c = 0.71)
     for (n_obs_ct in c(200, 1200)) {
       coords_ct <- matrix(sim_rand_unif(n = n_obs_ct * d, init_c = 0.31), ncol = d)
+      time_ct <- sim_rand_unif(n = n_obs_ct, init_c = 0.47)
       y_ct <- sin(4 * coords_ct[, 1]) + cos(3 * coords_ct[, 2])
       for (pred_type_ct in c("order_obs_first_cond_obs_only", "order_obs_first_cond_all")) {
-        pred_ct <- list()
-        for (approx_ct in c("vecchia", "vecchia_correlation_based")) {
-          capture.output( gp_model_ct <- GPModel(gp_coords = coords_ct, cov_function = "exponential", gp_approx = approx_ct,
-                                                 num_neighbors = 10, vecchia_ordering = "none"), file = 'NUL')
+        capture.output( gp_model_ct <- GPModel(gp_coords = coords_ct, cov_function = "exponential", gp_approx = "vecchia",
+                                               num_neighbors = 10, vecchia_ordering = "none"), file = 'NUL')
+        gp_model_ct$set_prediction_data(vecchia_pred_type = pred_type_ct, num_neighbors_pred = 10)
+        capture.output( pred_exp <- predict(gp_model_ct, y = y_ct, gp_coords_pred = coords_pred_ct,
+                                            cov_pars = cov_pars_exp, predict_var = TRUE), file = 'NUL')
+        for (cov_function_gneiting in c("space_time_gneiting", "space_time_gneiting_powered_exponential")) {
+          capture.output( gp_model_ct <- GPModel(gp_coords = cbind(time_ct, coords_ct), cov_function = cov_function_gneiting,
+                                                 gp_approx = "vecchia", num_neighbors = 10, vecchia_ordering = "none"), file = 'NUL')
           gp_model_ct$set_prediction_data(vecchia_pred_type = pred_type_ct, num_neighbors_pred = 10)
-          capture.output( pred_ct[[approx_ct]] <- predict(gp_model_ct, y = y_ct, gp_coords_pred = coords_pred_ct,
-                                                          cov_pars = cov_pars_ct, predict_var = TRUE), file = 'NUL')
+          capture.output( pred_gneiting <- predict(gp_model_ct, y = y_ct, gp_coords_pred = cbind(time_pred_ct, coords_pred_ct),
+                                                   cov_pars = cov_pars_gneiting, predict_var = TRUE), file = 'NUL')
+          label_ct <- paste0("(", cov_function_gneiting, ", ", n_obs_ct, " observations, ", pred_type_ct, ")")
+          expect_lt(max(abs(pred_gneiting$mu - pred_exp$mu)), TOLERANCE_STRICT, label = paste("predictive means", label_ct))
+          expect_lt(max(abs(pred_gneiting$var - pred_exp$var)), TOLERANCE_STRICT, label = paste("predictive variances", label_ct))
         }
-        label_ct <- paste0("(", n_obs_ct, " observations, ", pred_type_ct, ")")
-        expect_lt(max(abs(pred_ct[[1]]$mu - pred_ct[[2]]$mu)), TOLERANCE_STRICT, label = paste("predictive means", label_ct))
-        expect_lt(max(abs(pred_ct[[1]]$var - pred_ct[[2]]$var)), TOLERANCE_STRICT, label = paste("predictive variances", label_ct))
       }
     }
   })
@@ -880,6 +934,8 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
            gp_coords_pred = coords_ST_pred, cov_pars = c(0.1,1,0.2,0.1)),
       list(model = list(gp_coords = coords_ST, cov_function = "space_time_gneiting"), approx = list(gp_approx = "vecchia"),
            gp_coords_pred = coords_ST_pred, cov_pars = c(0.1,1,10,10,0.5,1.5,0.5,1)),
+      list(model = list(gp_coords = coords_ST, cov_function = "space_time_gneiting_powered_exponential"),
+           approx = list(gp_approx = "vecchia"), gp_coords_pred = coords_ST_pred, cov_pars = c(0.1,1,10,10,0.5,0.7,0.5,1)),
       list(model = list(gp_coords = coords, cov_function = "exponential"),
            approx = list(gp_approx = "vif_correlation_based", num_ind_points = 10),
            gp_coords_pred = coords_pred, cov_pars = c(0.1,1,0.1))

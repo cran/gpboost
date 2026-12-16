@@ -134,38 +134,37 @@ plot(b1, pred$random_effect_mean, xlab="truth", ylab="predicted",
      main="Comparison of true and predicted random effects")
 
 # Define metric for parameter tuning and CV below
-# Can also use metric = "test_neg_log_likelihood" 
-# For more options, see https://github.com/fabsig/GPBoost/blob/master/docs/Parameters.rst#metric-parameters
 metric = "mse"
 if (likelihood %in% c("bernoulli_probit","bernoulli_logit")) {
   metric = "binary_logloss"
 }
+# Can also use metric = "test_neg_log_likelihood"
+# For more options, see https://github.com/fabsig/GPBoost/blob/master/docs/Parameters.rst#metric-parameters
 
-#--------------------Choosing tuning parameters using Bayesian optimization and the 'mlrMBO' R package ----------------
-packakes_to_load <- c("mlrMBO", "DiceKriging", "rgenoud") # load required packages (non-standard way of loading to avoid CRAN warnings)
-for (package in packakes_to_load) do.call(require,list(package, character.only=TRUE))
-source("https://raw.githubusercontent.com/fabsig/GPBoost/master/helpers/R_package_tune_pars_bayesian_optimization.R")# Load required function
+#--------------------Choosing tuning parameters using an approximation of SMAC ----------------
+# 'gpb.tune.pars.rf.bayesian.optimization' is an approximation of SMAC (Sequential Model-based Algorithm
+#   Configuration), a Bayesian optimization method with a random forest as surrogate model, implemented with the
+#   'mlr3mbo' package. It is not the SMAC3 software, which is used in the Python package ('tune_pars_SMAC').
+#   SMAC performed best in a comparison of tuning methods for tree-boosting (Koster and Sigrist, 2026, arXiv:2602.05786)
+# Requires the packages 'mlr3mbo', 'mlr3learners', and 'ranger'
 # Define search space
 # Note: if the best combination found below is close to the bounday for a paramter, you might want to extend the corresponding range
-search_space <- list("learning_rate" = c(0.001, 10), 
+search_space <- list("learning_rate" = c(0.001, 10),
                      "min_data_in_leaf" = c(1, 1000),
-                     "max_depth" = c(-1, -1), # -1 means no depth limit as we tune 'num_leaves'. Can also additionally tune 'max_depth', e.g., "max_depth" = c(-1, 1, 2, 3, 5, 10)
+                     "max_depth" = c(-1, -1), # -1 means no depth limit as we tune 'num_leaves'. Can also additionally tune 'max_depth', e.g., "max_depth" = c(-1, 10)
                      "num_leaves" = c(2, 2^10),
                      "lambda_l2" = c(0, 100),
                      "max_bin" = c(63, min(n,10000)),
                      "feature_fraction" = c(0.5, 1),
                      "line_search_step_length" = c(TRUE, FALSE))
 gp_model <- GPModel(group_data = group, likelihood = likelihood)
-data_train <- gpb.Dataset(data = X, label = y)
-# Run parameter optimization using Bayesian optimization and k-fold CV 
-crit = makeMBOInfillCritCB() # other criterion options: makeMBOInfillCritEI()
-opt_params <- tune.pars.bayesian.optimization(search_space = search_space, n_iter = 100,
-                                              data = dataset, gp_model = gp_model,
-                                              nfold = 5, nrounds = 1000, early_stopping_rounds = 20,
-                                              metric = metric, crit = crit,
-                                              cv_seed = 4, verbose_eval = 1)
-print(paste0("Best parameters: ", paste0(unlist(lapply(seq_along(opt_params$best_params), 
-                                                       function(y, n, i) { paste0(n[[i]],": ", y[[i]]) }, y=opt_params$best_params, 
+# Run parameter optimization using the approximation of SMAC and k-fold CV
+opt_params <- gpb.tune.pars.rf.bayesian.optimization(search_space = search_space, n_trials = 100,
+                                                     data = dataset, gp_model = gp_model,
+                                                     nfold = 5, nrounds = 1000, early_stopping_rounds = 20,
+                                                     metric = metric, cv_seed = 4, verbose_eval = 1)
+print(paste0("Best parameters: ", paste0(unlist(lapply(seq_along(opt_params$best_params),
+                                                       function(y, n, i) { paste0(n[[i]],": ", y[[i]]) }, y=opt_params$best_params,
                                                        n=names(opt_params$best_params))), collapse=", ")))
 print(paste0("Best number of iterations: ", opt_params$best_iter))
 print(paste0("Best score: ", round(opt_params$best_score, digits=3)))
@@ -173,11 +172,33 @@ print(paste0("Best score: ", round(opt_params$best_score, digits=3)))
 # Alternatively and faster: using manually defined validation data instead of cross-validation
 valid_tune_idx <- sample.int(length(y), as.integer(0.2*length(y))) # use 20% of the data as validation data
 folds <- list(valid_tune_idx)
-opt_params <- tune.pars.bayesian.optimization(search_space = search_space, n_iter = 100,
-                                              data = dataset, gp_model = gp_model,
-                                              folds = folds, nrounds = 1000, early_stopping_rounds = 20,
-                                              metric = metric, crit = crit, 
-                                              cv_seed = 4, verbose_eval = 1)
+opt_params <- gpb.tune.pars.rf.bayesian.optimization(search_space = search_space, n_trials = 100,
+                                                     data = dataset, gp_model = gp_model,
+                                                     folds = folds, nrounds = 1000, early_stopping_rounds = 20,
+                                                     metric = metric, cv_seed = 4, verbose_eval = 1)
+
+#--------------------Choosing tuning parameters using Bayesian optimization and the 'mlrMBO' R package ----------------
+# Requires the packages 'mlrMBO', 'DiceKriging', 'rgenoud', and 'randomForest'
+# The same 'search_space' as above is used
+# Run parameter optimization using Bayesian optimization and k-fold CV
+crit = mlrMBO::makeMBOInfillCritCB() # other criterion options: mlrMBO::makeMBOInfillCritEI()
+opt_params <- gpb.tune.pars.bayesian.optimization(search_space = search_space, n_iter = 100,
+                                                  data = dataset, gp_model = gp_model,
+                                                  nfold = 5, nrounds = 1000, early_stopping_rounds = 20,
+                                                  metric = metric, crit = crit,
+                                                  cv_seed = 4, verbose_eval = 1)
+print(paste0("Best parameters: ", paste0(unlist(lapply(seq_along(opt_params$best_params),
+                                                       function(y, n, i) { paste0(n[[i]],": ", y[[i]]) }, y=opt_params$best_params,
+                                                       n=names(opt_params$best_params))), collapse=", ")))
+print(paste0("Best number of iterations: ", opt_params$best_iter))
+print(paste0("Best score: ", round(opt_params$best_score, digits=3)))
+
+# Alternatively and faster: using manually defined validation data instead of cross-validation
+opt_params <- gpb.tune.pars.bayesian.optimization(search_space = search_space, n_iter = 100,
+                                                  data = dataset, gp_model = gp_model,
+                                                  folds = folds, nrounds = 1000, early_stopping_rounds = 20,
+                                                  metric = metric, crit = crit,
+                                                  cv_seed = 4, verbose_eval = 1)
 
 #--------------------Choosing tuning parameters using random grid search----------------
 param_grid <- list("learning_rate" = c(0.001, 0.01, 0.1, 1, 10), 
@@ -241,7 +262,7 @@ plot(1:length(val_error), val_error, type="l", lwd=2, col="blue",
      xlab="iteration", ylab="Validation error", main="Validation error vs. boosting iteration")
 
 #--------------------Model interpretation----------------
-# Note: for the SHAPforxgboost package, the data matrix X needs to have column names
+# Note: for the SHAPforxgboost and treeshap packages, the data matrix X needs to have column names
 # We add them first:
 X <- matrix(as.vector(X), ncol=ncol(X), dimnames=list(NULL, paste0("Covariate_",1:dim(X)[2])))
 gp_model <- GPModel(group_data = group, likelihood = likelihood)
@@ -271,11 +292,10 @@ shap.plot.summary.wrap1(bst, X = X)
 shap_long <- shap.prep(bst, X_train = X)
 shap.plot.dependence(data_long = shap_long, x = "Covariate_1",
                      color_feature = "Covariate_2", smooth = FALSE)
-# SHAP interaction values
-source("https://raw.githubusercontent.com/fabsig/GPBoost/master/helpers/R_package_unify_gpboost_treeshap.R")# Load required function
-packakes_to_load <- c("treeshap", "shapviz") # load required packages (non-standard way of loading to avoid CRAN warnings)
-for (package in packakes_to_load) do.call(require,list(package, character.only=TRUE))
-unified_bst <- gpboost_unify_treeshap(bst, X)
+# SHAP interaction values (requires treeshap version 0.4.0 or later)
+packages_to_load <- c("treeshap", "shapviz") # load required packages (non-standard way of loading to avoid CRAN warnings)
+for (package in packages_to_load) do.call(require,list(package, character.only=TRUE))
+unified_bst <- gpboost.unify(bst, X)
 interactions_bst <- treeshap(unified_bst, X, interactions = T, verbose = 0)
 shap_bst <- shapviz(interactions_bst)
 top4 <- names(head(sv_importance(shap_bst, kind = "no"), 4))
@@ -526,11 +546,100 @@ plot(pred$random_effect_cov, var_samp,
      xlab ="analytic predictive variance", ylab = "sample predictive variance")
 par(mfrow=c(1,1))
 
+#--------------------Conditioning on new data without re-training----------------
+# One-day-ahead predictions with a spatio-temporal model whose tree ensemble and covariance parameters
+#   are estimated only once
+# Simulate a spatio-temporal Gaussian process at 50 locations on 30 days
+num_locations <- 50
+num_days <- 30
+coords_space <- matrix(runif(2 * num_locations), ncol = 2)
+coords_time_space <- cbind(time = rep(1:num_days, each = num_locations),
+                           coords_space[rep(1:num_locations, times = num_days), ])
+n_st <- nrow(coords_time_space)
+# Exponential space-time covariance function with marginal variance sigma2_1, temporal range 5, and spatial range 0.2
+D_st <- as.matrix(dist(coords_time_space %*% diag(c(1 / 5, 1 / 0.2, 1 / 0.2))))
+Sigma_st <- sigma2_1 * exp(-D_st) + diag(1E-10, n_st)
+b_st <- as.vector(t(chol(Sigma_st)) %*% rnorm(n_st))
+X_st <- matrix(runif(2 * n_st), ncol = 2)
+y_st <- simulate_response_variable(lp = f1d(X_st[, 1]), rand_eff = b_st, likelihood = likelihood)
+# Train the model with the data of the first 20 days
+time <- coords_time_space[, "time"]
+gp_model <- GPModel(gp_coords = coords_time_space[time <= 20, ], cov_function = "matern_space_time",
+                    cov_fct_shape = 0.5, likelihood = likelihood, gp_approx = "vecchia")
+bst <- gpb.train(data = gpb.Dataset(data = X_st[time <= 20, ], label = y_st[time <= 20]), gp_model = gp_model,
+                 nrounds = nrounds, params = params, verbose = 0)
+summary(gp_model)
+pred_cond_first_20_days <- predict(bst, data = X_st[time > 20, ], gp_coords_pred = coords_time_space[time > 20, ],
+                                   pred_latent = FALSE)
+# Predictions for every day 'd' after day 20 are conditioned on all observations up to day 'd - 1'
+#   without re-training the tree ensemble and re-estimating the covariance parameters (expanding window).
+#   The features of the tree ensemble for the new conditioning data are given in 'data'
+pred_one_day_ahead <- rep(NA, sum(time > 20))
+for (d in 21:num_days) {
+  set_conditioning_data(bst, data = X_st[time < d, ], label = y_st[time < d],
+                        gp_coords = coords_time_space[time < d, ])
+  pred <- predict(bst, data = X_st[time == d, ], gp_coords_pred = coords_time_space[time == d, ],
+                  pred_latent = FALSE)
+  pred_one_day_ahead[time[time > 20] == d] <- pred$response_mean
+}
+# For a rolling window of, e.g., ten days, the observations of the days d - 10 to d - 1 are used instead:
+# in_window <- time < d & time >= d - 10
+# set_conditioning_data(bst, data = X_st[in_window, ], label = y_st[in_window],
+#                       gp_coords = coords_time_space[in_window, ])
+if (likelihood %in% c("bernoulli_probit","bernoulli_logit")) {
+  print("Test error of one-day-ahead predictions and of predictions conditioned on the first 20 days:")
+  c(mean(as.numeric(pred_one_day_ahead > 0.5) != y_st[time > 20]),
+    mean(as.numeric(pred_cond_first_20_days$response_mean > 0.5) != y_st[time > 20]))
+} else {
+  print("Test RMSE of one-day-ahead predictions and of predictions conditioned on the first 20 days:")
+  c(sqrt(mean((pred_one_day_ahead - y_st[time > 20])^2)),
+    sqrt(mean((pred_cond_first_20_days$response_mean - y_st[time > 20])^2)))
+}
+
 #--------------------Choosing tuning parameters----------------
 # Carefully choosing tuning parameters is important.
 # See the above demo code for grouped random effects on how this can be done.
-# You just have to replace the gp_model. E.g.,    
+# You just have to replace the gp_model. E.g.,
 # gp_model <- GPModel(gp_coords = coords_train, cov_function = "matern", cov_fct_shape = 1.5, likelihood = likelihood)
+# In addition, the covariance function 'cov_function' and the smoothness 'cov_fct_shape' of a Matern covariance
+#   function can be chosen together with the tuning parameters of the tree-boosting part, as shown in the following
+#   for the approximation of SMAC
+search_space <- list("learning_rate" = c(0.001, 10),
+                     "min_data_in_leaf" = c(1, 1000),
+                     "max_depth" = c(-1, -1),
+                     "num_leaves" = c(2, 2^10),
+                     "lambda_l2" = c(0, 100),
+                     "max_bin" = c(63, min(ntrain,10000)),
+                     "feature_fraction" = c(0.5, 1),
+                     "line_search_step_length" = c(TRUE, FALSE),
+                     "cov_function" = list(values = c("matern", "gaussian")), # a set of values instead of a range c(lower, upper)
+                     "cov_fct_shape" = list(values = c(0.5, 1.5, 2.5)))
+# 'gaussian' is the limit of 'matern' for an infinite smoothness and ignores 'cov_fct_shape'.
+# 'cov_fct_shape' can also be a continuous range, e.g., "cov_fct_shape" = c(0.5, 2.5), but a smoothness other than
+#   0.5, 1.5, and 2.5 requires Bessel functions, which are slower to evaluate and not provided by all compilers
+#   (e.g., clang on macOS)
+# In every trial, the GP models of the cross-validation folds use the covariance function and the smoothness
+#   of the trial and all other settings of 'gp_model' (e.g., the Vecchia approximation)
+gp_model <- GPModel(gp_coords = coords_train, cov_function = "matern", cov_fct_shape = 1.5,
+                    likelihood = likelihood, gp_approx = "vecchia")
+opt_params <- gpb.tune.pars.rf.bayesian.optimization(search_space = search_space, n_trials = 100,
+                                                     data = gpb.Dataset(data = X_train, label = y_train),
+                                                     gp_model = gp_model, nfold = 4, nrounds = 1000,
+                                                     early_stopping_rounds = 20, metric = "test_neg_log_likelihood",
+                                                     cv_seed = 4, verbose_eval = 1)
+print(paste0("Best parameters: ", paste0(unlist(lapply(seq_along(opt_params$best_params),
+                                                       function(y, n, i) { paste0(n[[i]],": ", y[[i]]) }, y=opt_params$best_params,
+                                                       n=names(opt_params$best_params))), collapse=", ")))
+print(paste0("Best number of iterations: ", opt_params$best_iter))
+print(paste0("Best score: ", round(opt_params$best_score, digits=3)))
+# The chosen covariance function and smoothness are parameters of the GP model and not of the booster
+best_params <- opt_params$best_params
+gp_model <- GPModel(gp_coords = coords_train, cov_function = best_params$cov_function,
+                    cov_fct_shape = best_params$cov_fct_shape, likelihood = likelihood, gp_approx = "vecchia")
+best_params$cov_function <- NULL
+best_params$cov_fct_shape <- NULL
+bst <- gpb.train(data = gpb.Dataset(data = X_train, label = y_train), gp_model = gp_model,
+                 nrounds = opt_params$best_iter, params = best_params, verbose = 0)
 
 #--------------------Model interpretation----------------
 # See the above demo code for grouped random effects on how this can be done.

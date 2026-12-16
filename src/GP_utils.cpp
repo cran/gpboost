@@ -7,34 +7,94 @@
 * Licensed under the Apache License Version 2.0. See LICENSE file in the project root for license information.
 */
 #include <GPBoost/GP_utils.h>
+#include <GPBoost/blas_backend.h>
 #include <GPBoost/utils.h>
+#include <GPBoost/phase_timer.h>
 #include <GPBoost/sparse_matrix_utils.h>
+#include <GPBoost/gpu_operation_counts.h>
 #include <cmath>
 #include <algorithm> // std::set_difference, std::lower_bound
 #include <iterator> // std::inserter, std::begin, std::end
 #include <numeric> // std::iota
 #include <limits> // std::numeric_limits
-
-#ifdef USE_CUDA_GP
-#include <cuda_runtime.h>
-#include <cublas_v2.h>
-#include <cusparse.h>
-#include <cusolverDn.h>
-#endif
+#include <atomic>
 
 namespace GPBoost {
 
+	// C = A * B, or C = A^T * B without forming A^T if 'transpose_A' is true, with the registered BLAS library if there is one
+	static void MatmulDenseCPU(const den_mat_t& A, bool transpose_A, const den_mat_t& B, den_mat_t& C) {
+		// op(A) is m x k
+		int m = (int)A.rows();
+		int k = (int)A.cols();
+		if (transpose_A) {
+			std::swap(m, k);
+		}
+		CHECK(k == B.rows());
+		if (k > m) {
+			// sums of the products of chunks of the long inner dimension, whose number does not depend on the number of threads
+			if (transpose_A) {
+				CalcAtDB(A, nullptr, B, C);
+			}
+			else {
+				CalcAB(A, B, C);
+			}
+			return;
+		}
+		const int n = (int)B.cols();
+		C.resize(m, n);
+		// the leading dimensions of BLAS are at least 1, also for empty matrices
+		const int lda = std::max(1, (int)A.rows());
+		const int ldb = std::max(1, k);
+		const int ldc = std::max(1, m);
+		if (UseBLAS()) {
+			const double one = 1.;
+			const double zero = 0.;
+			DgemmBLAS(transpose_A ? "T" : "N", "N", &m, &n, &k, &one, A.data(), &lda, B.data(), &ldb, &zero, C.data(), &ldc);
+		}
+		else {
+			// tiles of C in parallel, see GemmBuiltin(); Eigen's own product uses its threads less well
+			GemmBuiltin(transpose_A, false, m, n, k, 1., A.data(), lda, B.data(), ldb, 0., C.data(), ldc);
+		}
+	}
+
+	// C = A^T diag(d) B (d = nullptr for the identity, B = nullptr for B = A) on the CPU
+	static void MatmulAtDBCPU(const den_mat_t& A, const vec_t* d, const den_mat_t* B, den_mat_t& C) {
+		if (B == nullptr) {
+			CalcAtDA(A, d, C);
+		}
+		else {
+			CalcAtDB(A, d, *B, C);
+		}
+	}
+
+	int64_t NewMatrixVersion() {
+		static std::atomic<int64_t> last_version(0);
+		return ++last_version;
+	}
+
 #ifndef USE_CUDA_GP
-	// Matrix multiplication
-	void matmul(const den_mat_t& A, const den_mat_t& B, den_mat_t& C, bool GPU_use) {
+	static void MatmulDense(const den_mat_t& A, bool transpose_A, const den_mat_t& B, den_mat_t& C, bool GPU_use) {
+		GPB_PHASE_TIMER("dense_matmul");
 		if (GPU_use) {
 			Log::REInfo("[Fallback] Not able to compile CUDA Code. Continuing with CPU support.");
-			GPU_use = false;
 		}
-		C = A * B;
+		MatmulDenseCPU(A, transpose_A, B, C);
+	}
+
+	static void MatmulAtDB(const den_mat_t& A, int64_t, const vec_t* d, const den_mat_t* B, den_mat_t& C) {
+		GPB_PHASE_TIMER("dense_matmul");
+		Log::REInfo("[Fallback] Not able to compile CUDA Code. Continuing with CPU support.");
+		MatmulAtDBCPU(A, d, B, C);
+	}
+
+	void ReleaseMatrixOnGPU(int64_t) {
+	}
+
+	void ReleaseUnusedGPUMemory() {
 	}
 
 	void spmatmul(const sp_mat_rm_t& A, const sp_mat_rm_t& B, sp_mat_rm_t& C, bool GPU_use) {
+		GPB_PHASE_TIMER("sparse_matmul");
 		if (GPU_use) {
 			Log::REInfo("[Fallback] Not able to compile CUDA Code. Continuing with CPU support.");
 			GPU_use = false;
@@ -43,6 +103,7 @@ namespace GPBoost {
 	}
 
 	void solve_lower_triangular(const chol_den_mat_t& chol, const den_mat_t& R_host, den_mat_t& X_host, bool GPU_use) {
+		GPB_PHASE_TIMER("dense_solve");
 		if (GPU_use) {
 			Log::REInfo("[Fallback] Not able to compile CUDA Code. Continuing with CPU support.");
 			GPU_use = false;
@@ -52,6 +113,7 @@ namespace GPBoost {
 	}
 
 	void solve_linear_sys(const chol_den_mat_t& chol, const den_mat_t& R_host, den_mat_t& X_host, bool GPU_use) {
+		GPB_PHASE_TIMER("dense_solve");
 		if (GPU_use) {
 			Log::REInfo("[Fallback] Not able to compile CUDA Code. Continuing with CPU support.");
 			GPU_use = false;
@@ -59,48 +121,73 @@ namespace GPBoost {
 		X_host = chol.solve(R_host);
 	}
 #else
-	// Matrix multiplication
-	bool try_matmul_gpu(const den_mat_t& A, const den_mat_t& B, den_mat_t& C);
+	bool gpu_context_available();
 
-	void matmul(const den_mat_t& A, const den_mat_t& B, den_mat_t& C, bool GPU_use) {
+	bool try_matmul_gpu(const den_mat_t& A, bool transpose_A, const den_mat_t& B, den_mat_t& C);
+
+	static void MatmulDense(const den_mat_t& A, bool transpose_A, const den_mat_t& B, den_mat_t& C, bool GPU_use) {
+		GPB_PHASE_TIMER("dense_matmul");
 		if (!GPU_use) {
-			//Log::REInfo("[Fallback] Forced Eigen matrix-multiplication.");
-			C = A * B;
+			MatmulDenseCPU(A, transpose_A, B, C);
 			return;
 		}
-		int device_count = 0;
-		cudaError_t err = cudaGetDeviceCount(&device_count);
-		if (err != cudaSuccess || device_count == 0) {
+		if (!gpu_context_available()) {
 			Log::REInfo("[Fallback] No CUDA devices found. Using Eigen for matrix-multiplication.");
-			C = A * B;
-			GPU_use = false;
+			MatmulDenseCPU(A, transpose_A, B, C);
 			return;
 		}
 
-		if (!try_matmul_gpu(A, B, C)) {
+		GPUOperationAttempt attempt(GPUOperation::kMatrixProducts);
+		if (try_matmul_gpu(A, transpose_A, B, C)) {
+			attempt.Completed();
+		}
+		else {
 			Log::REInfo("[Fallback] Error in computation on GPU. Using Eigen for matrix-multiplication.");
-			C = A * B;
+			MatmulDenseCPU(A, transpose_A, B, C);
+		}
+	}
+
+	bool try_matmul_AtDB_gpu(const den_mat_t& A, int64_t A_version, const vec_t* d, const den_mat_t* B, den_mat_t& C);
+
+	// C = A^T diag(d) B (d = nullptr for the identity, B = nullptr for B = A) on the GPU, with the copy of A kept there if
+	//	A_version >= 0
+	static void MatmulAtDB(const den_mat_t& A, int64_t A_version, const vec_t* d, const den_mat_t* B, den_mat_t& C) {
+		GPB_PHASE_TIMER("dense_matmul");
+		if (!gpu_context_available()) {
+			Log::REInfo("[Fallback] No CUDA devices found. Using Eigen for matrix-multiplication.");
+			MatmulAtDBCPU(A, d, B, C);
+			return;
+		}
+		GPUOperationAttempt attempt(GPUOperation::kMatrixProducts);
+		if (try_matmul_AtDB_gpu(A, A_version, d, B, C)) {
+			attempt.Completed();
+		}
+		else {
+			Log::REInfo("[Fallback] Error in computation on GPU. Using Eigen for matrix-multiplication.");
+			MatmulAtDBCPU(A, d, B, C);
 		}
 	}
 
 	bool try_spmatmul_gpu(const sp_mat_rm_t& A, const sp_mat_rm_t& B, sp_mat_rm_t& C);
 
 	void spmatmul(const sp_mat_rm_t& A, const sp_mat_rm_t& B, sp_mat_rm_t& C, bool GPU_use) {
+		GPB_PHASE_TIMER("sparse_matmul");
 		if (!GPU_use) {
 			//Log::REInfo("[Fallback] Forced Eigen matrix-multiplication.");
 			C = A * B;
 			return;
 		}
-		int device_count = 0;
-		cudaError_t err = cudaGetDeviceCount(&device_count);
-		if (err != cudaSuccess || device_count == 0) {
+		if (!gpu_context_available()) {
 			Log::REInfo("[Fallback] No CUDA devices found. Using Eigen for matrix-multiplication.");
 			C = A * B;
-			GPU_use = false;
 			return;
 		}
 
-		if (!try_spmatmul_gpu(A, B, C)) {
+		GPUOperationAttempt attempt(GPUOperation::kMatrixProducts);
+		if (try_spmatmul_gpu(A, B, C)) {
+			attempt.Completed();
+		}
+		else {
 			Log::REInfo("[Fallback] Error in computation on GPU. Using Eigen for matrix-multiplication.");
 			C = A * B;
 		}
@@ -109,23 +196,25 @@ namespace GPBoost {
 	bool try_solve_lower_triangular_gpu(const chol_den_mat_t& chol, const den_mat_t& R_host, den_mat_t& X_host);
 
 	void solve_lower_triangular(const chol_den_mat_t& chol, const den_mat_t& R_host, den_mat_t& X_host, bool GPU_use) {
+		GPB_PHASE_TIMER("dense_solve");
 		if (!GPU_use) {
 			//Log::REInfo("[Fallback] Forced Eigen triangular solve.");
 			TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(chol,
 				R_host, X_host, false);
 			return;
 		}
-		int device_count = 0;
-		cudaError_t err = cudaGetDeviceCount(&device_count);
-		if (err != cudaSuccess || device_count == 0) {
+		if (!gpu_context_available()) {
 			Log::REInfo("[Fallback] No CUDA devices found. Using Eigen for triangular solve.");
 			TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(chol,
 				R_host, X_host, false);
-			GPU_use = false;
 			return;
 		}
 
-		if (!try_solve_lower_triangular_gpu(chol, R_host, X_host)) {
+		GPUOperationAttempt attempt(GPUOperation::kTriangularSolves);
+		if (try_solve_lower_triangular_gpu(chol, R_host, X_host)) {
+			attempt.Completed();
+		}
+		else {
 			Log::REInfo("[Fallback] Error in computation on GPU. Using Eigen for triangular solve.");
 			TriangularSolveGivenCholesky<chol_den_mat_t, den_mat_t, den_mat_t, den_mat_t>(chol,
 				R_host, X_host, false);
@@ -135,21 +224,23 @@ namespace GPBoost {
 	bool try_solve_cholesky_gpu(const chol_den_mat_t& chol, const den_mat_t& R_host, den_mat_t& X_host);
 
 	void solve_linear_sys(const chol_den_mat_t& chol, const den_mat_t& R_host, den_mat_t& X_host, bool GPU_use) {
+		GPB_PHASE_TIMER("dense_solve");
 		if (!GPU_use) {
 			//Log::REInfo("[Fallback] Forced Eigen linear solve.");
 			X_host = chol.solve(R_host);
 			return;
 		}
-		int device_count = 0;
-		cudaError_t err = cudaGetDeviceCount(&device_count);
-		if (err != cudaSuccess || device_count == 0) {
+		if (!gpu_context_available()) {
 			Log::REInfo("[Fallback] No CUDA devices found. Using Eigen for linear solve.");
 			X_host = chol.solve(R_host);
-			GPU_use = false;
 			return;
 		}
 
-		if (!try_solve_cholesky_gpu(chol, R_host, X_host)) {
+		GPUOperationAttempt attempt(GPUOperation::kTriangularSolves);
+		if (try_solve_cholesky_gpu(chol, R_host, X_host)) {
+			attempt.Completed();
+		}
+		else {
 			Log::REInfo("[Fallback] Error in computation on GPU. Using Eigen for linear solve.");
 			X_host = chol.solve(R_host);
 		}
@@ -157,40 +248,117 @@ namespace GPBoost {
 
 #endif
 
-	void DetermineUniqueDuplicateCoords(const den_mat_t& coords,
-		data_size_t num_data,
-		std::vector<int>& uniques,
-		std::vector<int>& unique_idx) {
-		uniques = std::vector<int>();
-		unique_idx = std::vector<int>();
-		uniques.push_back(0);
-		unique_idx.push_back(0);
-		double EPSILON_NUMBERS_SQUARE = EPSILON_NUMBERS * EPSILON_NUMBERS;
-		for (int i = 1; i < num_data; ++i) {//identify duplicates in coordinates
-			bool is_duplicate = false;
-			for (int j = 0; j < (int)uniques.size(); ++j) {
-				if ((coords.row(uniques[j]) - coords.row(i)).squaredNorm() < EPSILON_NUMBERS_SQUARE) {
-					unique_idx.push_back(j);
-					is_duplicate = true;
-					break;
-				}
-			}
-			// parallel version (unclear whether this is faster given that parallelization has to be done in every iteration i)
-//			volatile bool is_duplicate = false;
-//#pragma omp parallel for shared(is_duplicate)
-//			for (int j = 0; j < (int)uniques.size(); ++j) {
-//				if (is_duplicate) continue;
-//				if ((coords.row(uniques[j]) - coords.row(i)).squaredNorm() < EPSILON_NUMBERS_SQUARE) {
-//					unique_idx.push_back(j);
-//					is_duplicate = true;
-//				}
-//			}
-			if (!is_duplicate) {
-				unique_idx.push_back((int)uniques.size());
-				uniques.push_back(i);
-			}
+	bool CUDAAvailable() {
+#ifdef USE_CUDA_GP
+		return gpu_context_available();
+#else
+		return false;
+#endif
+	}
+
+	void matmul(const den_mat_t& A, const den_mat_t& B, den_mat_t& C, bool GPU_use) {
+		MatmulDense(A, false, B, C, GPU_use);
+	}
+
+	void matmul(const Eigen::Transpose<den_mat_t>& A_transposed, const den_mat_t& B, den_mat_t& C, bool GPU_use) {
+		MatmulDense(A_transposed.nestedExpression(), true, B, C, GPU_use);
+	}
+
+	void matmul(const Eigen::Transpose<const den_mat_t>& A_transposed, const den_mat_t& B, den_mat_t& C, bool GPU_use) {
+		MatmulDense(A_transposed.nestedExpression(), true, B, C, GPU_use);
+	}
+
+	void matmul_AtDB(const den_mat_t& A, const vec_t& d, const den_mat_t& B, den_mat_t& C, bool GPU_use, int64_t A_version) {
+		if (GPU_use) {
+			MatmulAtDB(A, A_version, &d, &B, C);
 		}
-	}//end DetermineUniqueDuplicateCoords
+		else {
+			CalcAtDB(A, &d, B, C);
+		}
+	}
+
+	void matmul_AtDA(const den_mat_t& A, const vec_t* d, den_mat_t& C, bool GPU_use, int64_t A_version) {
+		if (GPU_use) {
+			MatmulAtDB(A, A_version, d, nullptr, C);
+		}
+		else {
+			CalcAtDA(A, d, C);
+		}
+	}
+
+#ifdef USE_CUDA_GP
+	bool try_vecchia_cross_cov_products_gpu(const sp_mat_rm_t& B, const vec_t& D_inv_diag, const sp_mat_rm_t& Bt_D_inv,
+		const den_mat_t& cross_cov, int64_t cross_cov_version, den_mat_t& D_inv_B_cross_cov, den_mat_t& Bt_D_inv_B_cross_cov,
+		den_mat_t& gram);
+
+	bool VecchiaCrossCovProductsGPU(const sp_mat_rm_t& B,
+		const vec_t& D_inv_diag,
+		const sp_mat_rm_t& Bt_D_inv,
+		const den_mat_t& cross_cov,
+		int64_t cross_cov_version,
+		den_mat_t& D_inv_B_cross_cov,
+		den_mat_t& Bt_D_inv_B_cross_cov,
+		den_mat_t& gram) {
+		GPB_PHASE_TIMER("gpu_vecchia_cross_cov_products");
+		if (!gpu_context_available()) {
+			return false;
+		}
+		GPUOperationAttempt attempt(GPUOperation::kMatrixProducts);
+		return try_vecchia_cross_cov_products_gpu(B, D_inv_diag, Bt_D_inv, cross_cov, cross_cov_version, D_inv_B_cross_cov,
+			Bt_D_inv_B_cross_cov, gram) && attempt.Completed();
+	}
+
+	bool try_predictive_process_variance_gpu(const chol_den_mat_t& chol, const den_mat_t& cross_cov, int64_t cross_cov_version,
+		vec_t& variance);
+
+	bool PredictiveProcessVarianceGPU(const chol_den_mat_t& chol,
+		const den_mat_t& cross_cov,
+		int64_t cross_cov_version,
+		vec_t& variance) {
+		GPB_PHASE_TIMER("gpu_predictive_process_variance");
+		if (!gpu_context_available()) {
+			return false;
+		}
+		GPUOperationAttempt attempt(GPUOperation::kMatrixProducts);
+		return try_predictive_process_variance_gpu(chol, cross_cov, cross_cov_version, variance) && attempt.Completed();
+	}
+
+	bool try_fitc_grad_terms_gpu(const chol_den_mat_t& chol, const den_mat_t& cross_cov, int64_t cross_cov_version,
+		int64_t cross_cov_sigma_ip_inv_version, const den_mat_t& sigma_ip_grad, const den_mat_t& cross_cov_grad, const vec_t& d,
+		vec_t& diag_terms, den_mat_t& cross_cov_d_cross_cov_grad);
+
+	bool FITCGradTermsGPU(const chol_den_mat_t& chol,
+		const den_mat_t& cross_cov,
+		int64_t cross_cov_version,
+		int64_t cross_cov_sigma_ip_inv_version,
+		const den_mat_t& sigma_ip_grad,
+		const den_mat_t& cross_cov_grad,
+		const vec_t& d,
+		vec_t& diag_terms,
+		den_mat_t& cross_cov_d_cross_cov_grad) {
+		GPB_PHASE_TIMER("gpu_fitc_grad_terms");
+		if (!gpu_context_available()) {
+			return false;
+		}
+		GPUOperationAttempt attempt(GPUOperation::kMatrixProducts);
+		return try_fitc_grad_terms_gpu(chol, cross_cov, cross_cov_version, cross_cov_sigma_ip_inv_version, sigma_ip_grad,
+			cross_cov_grad, d, diag_terms, cross_cov_d_cross_cov_grad) && attempt.Completed();
+	}
+#else
+	bool VecchiaCrossCovProductsGPU(const sp_mat_rm_t&, const vec_t&, const sp_mat_rm_t&, const den_mat_t&, int64_t, den_mat_t&,
+		den_mat_t&, den_mat_t&) {
+		return false;
+	}
+
+	bool PredictiveProcessVarianceGPU(const chol_den_mat_t&, const den_mat_t&, int64_t, vec_t&) {
+		return false;
+	}
+
+	bool FITCGradTermsGPU(const chol_den_mat_t&, const den_mat_t&, int64_t, int64_t, const den_mat_t&, const den_mat_t&, const vec_t&,
+		vec_t&, den_mat_t&) {
+		return false;
+	}
+#endif
 
 	void closest_distance(const den_mat_t& means,
 		const den_mat_t& data,
@@ -238,44 +406,66 @@ namespace GPBoost {
 
 	void calculate_means(const den_mat_t& data,
 		vec_t& clusters,
-		den_mat_t& means,
-		vec_t& indices) {
-		den_mat_t means_new(means.rows(), means.cols());
-		means_new.setZero();
-#pragma omp parallel for schedule(static)
-		for (int i = 0; i < data.rows(); ++i) {
-			clusters[i] = 0;
-			double smallest_distance = (data(i, Eigen::all) - means(0, Eigen::all)).lpNorm<2>();
-			for (int j = 1; j < means.rows(); ++j) {
-				double distance = (data(i, Eigen::all) - means(j, Eigen::all)).lpNorm<2>();
-				if (distance < smallest_distance) {
-					smallest_distance = distance;
-					clusters[i] = j;
-				}
+		den_mat_t& means) {
+		const int num_data = (int)data.rows();
+		const int num_means = (int)means.rows();
+		const int dim = (int)data.cols();
+		// the means one after another, so that the distances of a data point to them are calculated in contiguous memory
+		std::vector<double> means_by_row((size_t)num_means * dim);
+		for (int j = 0; j < num_means; ++j) {
+			for (int c = 0; c < dim; ++c) {
+				means_by_row[(size_t)j * dim + c] = means(j, c);
 			}
 		}
-#pragma omp parallel for schedule(static)
-		for (int i = 0; i < means.rows(); ++i) {
-			double smallest_distance = (data(0, Eigen::all) - means(i, Eigen::all)).lpNorm<2>();
-			indices[i] = 0;
-			int count = 0;
-			if (clusters(0) == i) {
-				means_new(i, Eigen::all) += data(0, Eigen::all);
-				count += 1;
-			}
-			for (int j = 1; j < data.rows(); ++j) {
-				double distance = (data(j, Eigen::all) - means(i, Eigen::all)).lpNorm<2>();
-				if (distance < smallest_distance) {
-					smallest_distance = distance;
-					indices[i] = j;
+#pragma omp parallel
+		{
+			std::vector<double> point(dim);
+#pragma omp for schedule(static)
+			for (int i = 0; i < num_data; ++i) {
+				for (int c = 0; c < dim; ++c) {
+					point[c] = data(i, c);
 				}
-				if (clusters(j) == i) {
-					means_new(i, Eigen::all) += data(j, Eigen::all);
-					count += 1;
+				int closest = 0;
+				double smallest_squared_distance = 0.;
+				double smallest_distance = 0.;
+				for (int j = 0; j < num_means; ++j) {
+					const double* mean = means_by_row.data() + (size_t)j * dim;
+					// the squares are summed in the order of the coordinates, as in Eigen's norm() of a row
+					double squared_distance = 0.;
+					for (int c = 0; c < dim; ++c) {
+						const double difference = point[c] - mean[c];
+						const double square = difference * difference;
+						squared_distance += square;
+					}
+					// The closest mean is the first one with the smallest distance, i.e., square root of the squared distance. A
+					//	smaller distance has a smaller squared distance, so the square root is only needed for those
+					if (j == 0) {
+						smallest_squared_distance = squared_distance;
+						smallest_distance = std::sqrt(squared_distance);
+					}
+					else if (squared_distance < smallest_squared_distance) {
+						const double distance = std::sqrt(squared_distance);
+						if (distance < smallest_distance) {
+							smallest_squared_distance = squared_distance;
+							smallest_distance = distance;
+							closest = j;
+						}
+					}
 				}
+				clusters[i] = closest;
 			}
-			if (count > 0) {
-				means(i, Eigen::all) = means_new(i, Eigen::all) / count;
+		}
+		// the sums of the clusters, with the data points added in their order
+		den_mat_t sums = den_mat_t::Zero(num_means, dim);
+		std::vector<int> counts(num_means, 0);
+		for (int i = 0; i < num_data; ++i) {
+			const int j = (int)clusters[i];
+			sums.row(j) += data.row(i);
+			counts[j] += 1;
+		}
+		for (int j = 0; j < num_means; ++j) {
+			if (counts[j] > 0) {
+				means.row(j) = sums.row(j) / counts[j];
 			}
 		}
 	}//end calculate_means
@@ -295,14 +485,12 @@ namespace GPBoost {
 		old_means.setZero();
 		den_mat_t old_old_means = old_means;
 		vec_t clusters(data.rows());
-		vec_t indices_interim(k);
-		indices_interim.setZero();
 		// Calculate new means until convergence is reached or we hit the maximum iteration count
 		int count = 0;
 		do {
 			old_old_means = old_means;
 			old_means = means;
-			calculate_means(data, clusters, means, indices_interim);
+			calculate_means(data, clusters, means);
 			count += 1;
 		} while ((means != old_means && means != old_old_means)
 			&& !(max_it == count));
@@ -487,8 +675,8 @@ namespace GPBoost {
 		data_size_t num_data,
 		std::vector<int>& uniques,
 		std::vector<int>& unique_idx) {
-		CHECK((data_size_t)coords.rows() == num_data)
-			unique_idx = std::vector<int>(num_data);
+		CHECK((data_size_t)coords.rows() == num_data);
+		unique_idx = std::vector<int>(num_data);
 		double EPSILON_NUMBERS_SQUARE = EPSILON_NUMBERS * EPSILON_NUMBERS;
 		// The points are sorted by a weighted sum of their coordinates, and duplicates are searched among the points whose weighted
 		//	sums are close. The weights differ among the coordinates, since distinct points often have the same unweighted sum (e.g.,
@@ -500,6 +688,9 @@ namespace GPBoost {
 			weights[ic] = 1. + std::fmod((ic + 1) * 0.6180339887498949, 1.);
 		}
 		const double window_distance = 2. * std::sqrt((double)dim_coords) * EPSILON_NUMBERS;
+		// The sums are calculated from the differences to the smallest coordinates: the window below grows with the sums, and it would
+		//	contain many distinct points for coordinates with a large offset
+		const vec_t min_coords = coords.colwise().minCoeff().transpose();
 		std::vector<double> coords_sum(num_data);
 		std::vector<int> sort_sum(num_data);
 		std::vector<int> uniques_sorted;//index of unique points on sorted mean scale
@@ -507,7 +698,7 @@ namespace GPBoost {
 		for (int i = 0; i < num_data; ++i) {
 			double weighted_sum = 0.;
 			for (int ic = 0; ic < dim_coords; ++ic) {
-				weighted_sum += weights[ic] * coords.coeff(i, ic);
+				weighted_sum += weights[ic] * (coords.coeff(i, ic) - min_coords[ic]);
 			}
 			coords_sum[i] = weighted_sum;
 		}

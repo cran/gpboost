@@ -11,11 +11,6 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
   # does not reproduce floating point arithmetic bit-wise. The tight tolerances therefore only hold on the
   # reference platform on which the expected values were calculated. 'relax_tolerance*()' of
   # helper-tolerances.R relaxes them elsewhere and reports once per test run which of the two is in force.
-  # Covariance functions with a general (non-fixed) smoothness need 'std::cyl_bessel_k', which is a C++17
-  # feature that is not provided by every standard library (in particular not by libc++, which is used by
-  # clang on macOS and in the clang sanitizer containers of R-hub / CRAN)
-  SKIP_BESSEL_COV_TESTS <- !gpboost:::has_std_cyl_bessel_k() &&
-    Sys.getenv("GPBOOST_RUN_BESSEL_COV_TESTS") != "true"
   
   DEFAULT_OPTIM_PARAMS <- list(optimizer_cov = "gradient_descent",
                                lr_cov = 0.1, use_nesterov_acc = TRUE,
@@ -146,11 +141,9 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     nll_1_5_exp <- 288.6072086
     expect_lt(abs(nll-nll_1_5_exp),TOLERANCE_STRICT)
     # General shape
-    if (!SKIP_BESSEL_COV_TESTS) {
-      gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "matern_space_time", cov_fct_shape = 1.5 + 1E-5)
-      nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll,y=y)
-      expect_lt(abs(nll-nll_1_5_exp),TOLERANCE_MEDIUM)
-    }
+    gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "matern_space_time", cov_fct_shape = 1.5 + 1E-5)
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll,y=y)
+    expect_lt(abs(nll-nll_1_5_exp),TOLERANCE_MEDIUM)
     # Fit model
     gp_model <- fitGPModel(gp_coords = cbind(time, coords), cov_function = "matern_space_time", 
                            cov_fct_shape = 1.5, y = y, X = X, params = params_ST_15)
@@ -163,20 +156,65 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_equal(gp_model$get_num_optim_iter(), nrounds_1_5)
     expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_1_5), TOLERANCE_STRICT)
     # General shape
-    if (!SKIP_BESSEL_COV_TESTS) {
-      gp_model <- fitGPModel(gp_coords = cbind(time, coords), cov_function = "matern_space_time",
-                             cov_fct_shape = 1.5 + 1E-4, y = y, X = X, params = params_ST_15)
-      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_1_5)),TOLERANCE_MEDIUM)
-      expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_1_5)),TOLERANCE_MEDIUM)
-      expect_equal(gp_model$get_num_optim_iter(), nrounds_1_5)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_1_5), TOLERANCE_MEDIUM)
-    }
+    gp_model <- fitGPModel(gp_coords = cbind(time, coords), cov_function = "matern_space_time",
+                           cov_fct_shape = 1.5 + 1E-4, y = y, X = X, params = params_ST_15)
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_1_5)),TOLERANCE_MEDIUM)
+    expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_1_5)),TOLERANCE_MEDIUM)
+    expect_equal(gp_model$get_num_optim_iter(), nrounds_1_5)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_1_5), TOLERANCE_MEDIUM)
     # Shape = 2.5: evaluate negative log-likelihood
     gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "matern_space_time", cov_fct_shape = 2.5)
     nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll,y=y)
     nll_2_5_exp <- 296.7149408
     expect_lt(abs(nll-nll_2_5_exp),TOLERANCE_STRICT)
-    
+    # Shape = 3.5 (closed form)
+    gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "matern_space_time", cov_fct_shape = 3.5)
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll,y=y)
+    dist_scaled_nll <- as.matrix(dist(cbind(time / cov_pars_nll[3], coords / cov_pars_nll[4])))
+    expect_lt(abs(nll - nll_matern_R(dist_scaled_nll, cov_pars_nll[1], cov_pars_nll[2], 3.5, y)), TOLERANCE_STRICT)
+
+    ## Smoothness parameter estimated
+    gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "matern_space_time_estimate_shape")
+    nll <- gp_model$neg_log_likelihood(cov_pars = c(cov_pars_nll, 1.5), y = y)
+    expect_lt(abs(nll - nll_1_5_exp), TOLERANCE_STRICT)
+    nll <- gp_model$neg_log_likelihood(cov_pars = c(cov_pars_nll, 1.2), y = y)
+    nll_1_2_exp <- nll_matern_R(dist_scaled_nll, cov_pars_nll[1], cov_pars_nll[2], 1.2, y)
+    expect_lt(abs(nll - nll_1_2_exp), TOLERANCE_STRICT)
+    # Same predictions as 'matern_space_time' with the same smoothness
+    gp_model_1_5 <- GPModel(gp_coords = cbind(time, coords), cov_function = "matern_space_time", cov_fct_shape = 1.5)
+    pred <- predict(gp_model, y = y, gp_coords_pred = coord_test, cov_pars = c(cov_pars_pred, 1.5), predict_var = TRUE)
+    pred_1_5 <- predict(gp_model_1_5, y = y, gp_coords_pred = coord_test, cov_pars = cov_pars_pred, predict_var = TRUE)
+    expect_lt(sum(abs(pred$mu - pred_1_5$mu)), TOLERANCE_STRICT)
+    expect_lt(sum(abs(pred$var - pred_1_5$var)), TOLERANCE_STRICT)
+    # Fit model
+    params_ST_est_shape <- OPTIM_PARAMS_BFGS
+    params_ST_est_shape$init_cov_pars <- c(init_cov_pars_ST_15, 1.5)
+    gp_model <- fitGPModel(gp_coords = cbind(time, coords), cov_function = "matern_space_time_estimate_shape",
+                           y = y, X = X, params = params_ST_est_shape)
+    expect_equal(names(gp_model$get_cov_pars()), c("Error_var", "GP_var", "GP_range_time", "GP_range_space", "GP_smoothness"))
+    cov_pars_est_shape <- c(0.0001198255, 0.0891093522, 1.0189706616, 0.1751547867, 1.0075991790, 0.4418143505,
+                            0.0933881731, 0.0312661446, 2.1493071902, 5.2051767513)
+    coef_est_shape <- c(1.9647260018, 0.1231176691, 2.1606753781, 0.1331171710)
+    nll_opt_est_shape <- 137.9121676
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE)) - cov_pars_est_shape)),
+              relax_tolerance(TOLERANCE_MEDIUM, cov_pars_est_shape))
+    expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE)) - coef_est_shape)),
+              relax_tolerance(TOLERANCE_MEDIUM, coef_est_shape))
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood() - nll_opt_est_shape), relax_tolerance_nll(TOLERANCE_MEDIUM))
+    # With one space coordinate, the same model as 'matern_ard_estimate_shape'
+    gp_model <- GPModel(gp_coords = cbind(time, coords[, 1]), cov_function = "matern_space_time_estimate_shape")
+    gp_model_ard <- GPModel(gp_coords = cbind(time, coords[, 1]), cov_function = "matern_ard_estimate_shape")
+    expect_equal(gp_model$neg_log_likelihood(cov_pars = c(cov_pars_nll, 1.2), y = y),
+                 gp_model_ard$neg_log_likelihood(cov_pars = c(cov_pars_nll, 1.2), y = y))
+    # Vecchia approximation with all neighbors, also with the time ordering of space-time models
+    for (vecchia_ordering in c("none", "time")) {
+      capture.output( gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "matern_space_time_estimate_shape",
+                                          gp_approx = "vecchia", num_neighbors = n-1, vecchia_ordering = vecchia_ordering),
+                      file='NUL')
+      nll <- gp_model$neg_log_likelihood(cov_pars = c(cov_pars_nll, 1.2), y = y)
+      expect_lt(abs(nll - nll_1_2_exp), TOLERANCE_STRICT)
+    }
+
     ##############
     ## With Vecchia approximation
     ##############
@@ -331,178 +369,467 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     #####################
     ## Gneiting space-time covariance
     #####################
-    cov_pars_nll_gneiting_fixed_nu <- c(0.1,1,0.2,2,0.5,1.5,0.5,2)
-    nll_exp <- 604.779654987741
-    # Evaluate negative log-likelihood with fixed smoothness
-    gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "space_time_gneiting")
-    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting_fixed_nu,y=y)
-    expect_lt(abs(nll-nll_exp),TOLERANCE_STRICT)
-    # Fit model without estimating the smoothness parameter. This does not require the Bessel function.
-    params_ST_gneiting_fixed_nu <- OPTIM_PARAMS_BFGS
-    params_ST_gneiting_fixed_nu$init_cov_pars <- cov_pars_nll_gneiting_fixed_nu
-    params_ST_gneiting_fixed_nu$estimate_cov_par_index <- c(1,1,1,1,1,0,1,1)
-    capture.output( gp_model <- fitGPModel(gp_coords = cbind(time, coords), cov_function = "space_time_gneiting",
-                                           y = y, X = X, params = params_ST_gneiting_fixed_nu),
-                    file='NUL')
-    expect_equal(as.vector(gp_model$get_cov_pars(std_err = FALSE))[6], 1.5)
-    # alpha and beta are in (0,1] and [0,1], respectively
-    expect_true(all(as.vector(gp_model$get_cov_pars(std_err = FALSE))[c(5,7)] <= 1))
-    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-137.2451317867212), TOLERANCE_STRICT)
-    # Prediction
-    pred <- predict(gp_model, gp_coords_pred = coord_test,
-                    X_pred = X_test, cov_pars = cov_pars_nll_gneiting_fixed_nu)
-    expected_mu <- c(1.965547011, 1.856092042, 2.429890300)
-    expect_lt(sum(abs(pred$mu-expected_mu)),TOLERANCE_STRICT)
+    # Data: a GP with a 'space_time_gneiting' covariance (marginal variance 1, a = 0.5, c = 3, alpha = 0.5, nu = 1.5, beta = 0.5,
+    #   delta = 0.5) and an error term with standard deviation 0.4. The error term has its own seed (the error term xi above has
+    #   the seed of the coordinates)
+    psi_gneiting <- 0.5 * as.matrix(dist(time))^(2 * 0.5) + 1
+    r_gneiting <- 3 * as.matrix(dist(coords)) / psi_gneiting^(0.5 / 2)
+    Sigma_gneiting <- 1 / psi_gneiting^(0.5 + 0.5 * d / 2) * (1 + r_gneiting) * exp(-r_gneiting)
+    eps_gneiting <- as.vector(t(chol(Sigma_gneiting + diag(1E-10, n))) %*% qnorm(sim_rand_unif(n=n, init_c=0.688)))
+    xi_gneiting <- 0.4 * qnorm(sim_rand_unif(n=n, init_c=0.37))
+    y_gneiting <- eps_gneiting + as.vector(X %*% beta) + xi_gneiting
+    coords_gneiting <- cbind(time, coords)
+    cov_pars_nll_gneiting <- c(0.1,1,0.2,2,0.5,1.5,0.5,2)
+    # Expected values: Windows (MinGW, R 4.4.2), default number of threads. The tolerances of the fits are based on the largest
+    #   differences to these values measured with MinGW and with gcc on Linux (with OpenBLAS and with GPBOOST_BLAS = "builtin"),
+    #   each with 1, 2, 3, 4 and 8 threads, given in the comments as 'measured'. They hold with and without
+    #   GPBOOST_STRICT_TOLERANCES
+    # Fit with beta and delta fixed, measured sums of absolute differences: 2.6e-4 for the covariance parameters, 4.6e-4 for their
+    #   standard errors, 3.4e-5 for the coefficients and their standard errors, 5.2e-9 for the negative log-likelihood, and 3.1e-5
+    #   for the predictive means and variances. The number of iterations varies (43 to 52) and is not checked
+    tol_gneiting_fixed_beta_delta <- list(cov_pars = 0.005, cov_pars_se = 0.005, coef = 0.0005, nll = 1e-5, pred = 0.0005)
+    # Evaluate negative log-likelihood
+    gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting")
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting,y=y_gneiting)
+    expect_lt(abs(nll-580.294199041),TOLERANCE_STRICT)
+    # Fit with beta and delta fixed at their default initial values 0.5 and a tight convergence criterion. The maximum lies in
+    #   the interior of the parameter space (error variance 0.22 with standard error 0.10, alpha 0.48, nu 1.49) and is
+    #   the global one: fits that start elsewhere end there, and fits with alpha = 1, nu = 100, or both fixed end at a negative
+    #   log-likelihood that is at least 0.4 higher
+    params_gneiting_fixed_beta_delta <- OPTIM_PARAMS_BFGS
+    params_gneiting_fixed_beta_delta$estimate_cov_par_index <- c(1,1,1,1,1,1,0,0)
+    params_gneiting_fixed_beta_delta$delta_rel_conv <- 1e-12
+    expect_gneiting_fit_fixed_beta_delta <- function(gp_model, cov_pars, cov_pars_se, coef, nll_opt, nrounds, pred_mu, pred_var,
+                                                     tol) {
+      cov_pars_est <- gp_model$get_cov_pars(std_err = TRUE)
+      expect_equal(as.vector(cov_pars_est[1,7:8]), c(0.5, 0.5))
+      expect_lt(sum(abs(as.vector(cov_pars_est[1,1:6])-cov_pars)),tol$cov_pars)
+      expect_lt(sum(abs(as.vector(cov_pars_est[2,1:6])-cov_pars_se)),tol$cov_pars_se)
+      expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef)),tol$coef)
+      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt),tol$nll)
+      if (!is.null(nrounds)) expect_equal(gp_model$get_num_optim_iter(), nrounds)
+      pred <- predict(gp_model, gp_coords_pred = coord_test, X_pred = X_test, predict_var = TRUE)
+      expect_lt(sum(abs(pred$mu-pred_mu)),tol$pred)
+      expect_lt(sum(abs(pred$var-pred_var)),tol$pred)
+    }
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                           y = y_gneiting, X = X, params = params_gneiting_fixed_beta_delta), file='NUL')
+    expect_gneiting_fit_fixed_beta_delta(gp_model,
+                                         cov_pars = c(0.223217435789, 0.897248213851, 0.41756360512,
+                                                      2.8080486406, 0.48133024073, 1.49498409429),
+                                         cov_pars_se = c(0.0962437016979, 0.317053425298, 0.299629064027,
+                                                         3.12593898083, 0.258533338943, 2.25299528273),
+                                         coef = c(2.17604249004, 0.43659070705, 2.24305888397, 0.104740967261),
+                                         nll_opt = 116.276912935, nrounds = NULL,
+                                         pred_mu = c(2.17607867195, 2.17088451773, 2.43695863988),
+                                         pred_var = c(1.12046519909, 0.337175036951, 0.317262326705),
+                                         tol = tol_gneiting_fixed_beta_delta)
+    # Gradient with respect to the logarithms of the parameters a, c, alpha / (1 - alpha), nu / (1 - nu / 100), beta / (1 - beta)
+    #   and delta, in which the covariance parameters are optimized: one gradient descent step with a small learning rate
+    #   compared with a central finite difference of the negative log-likelihood. In the interior and close to the bounds of
+    #   alpha, nu and beta. Measured: 4.0e-8 (relative to max(|finite difference|, 1))
+    to_optim_par_gneiting <- function(i, x) {
+      if (i %in% c(5,7)) {# alpha, beta
+        x / (1 - x)
+      } else if (i == 6) {# nu
+        x / (1 - x / 100)
+      } else {
+        x
+      }
+    }
+    from_optim_par_gneiting <- function(i, p) {
+      if (i %in% c(5,7)) {
+        p / (1 + p)
+      } else if (i == 6) {
+        p / (1 + p / 100)
+      } else {
+        p
+      }
+    }
+    lr <- 1e-6
+    h <- 1e-5
+    for (gp_approx in c("none", "vecchia_euclidean_based")) {
+      for (cov_pars_grad in list(c(0.1,1,0.5,3,0.6,1.3,0.4,0.7), c(0.1,1,0.5,3,0.97,80,0.03,0.7))) {
+        capture.output( gp_model_nll <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                                gp_approx = gp_approx, num_neighbors = 30, vecchia_ordering = "none"), file='NUL')
+        for (i in 3:8) {
+          capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                                 gp_approx = gp_approx, num_neighbors = 30, vecchia_ordering = "none",
+                                                 y = eps_gneiting + xi_gneiting,
+                                                 params = list(optimizer_cov = "gradient_descent", lr_cov = lr,
+                                                               use_nesterov_acc = FALSE, maxit = 1, init_cov_pars = cov_pars_grad,
+                                                               estimate_cov_par_index = as.numeric(1:8 == i))), file='NUL')
+          grad_step <- (log(to_optim_par_gneiting(i, cov_pars_grad[i])) -
+                          log(to_optim_par_gneiting(i, as.vector(gp_model$get_cov_pars())[i]))) / lr
+          nll <- sapply(c(1, -1), function(sgn) {
+            cov_pars_h <- cov_pars_grad
+            cov_pars_h[i] <- from_optim_par_gneiting(i, to_optim_par_gneiting(i, cov_pars_grad[i]) * exp(sgn * h))
+            gp_model_nll$neg_log_likelihood(cov_pars=cov_pars_h,y=eps_gneiting + xi_gneiting)
+          })
+          expect_lt(abs(grad_step-(nll[1]-nll[2])/(2*h)), 1e-6 * max(abs((nll[1]-nll[2])/(2*h)), 1))
+        }
+      }
+    }
+    # Fit with the smoothness nu fixed
+    params_gneiting_fixed_nu <- OPTIM_PARAMS_BFGS
+    params_gneiting_fixed_nu$init_cov_pars <- replace(cov_pars_nll_gneiting, 6, 0.5)
+    params_gneiting_fixed_nu$estimate_cov_par_index <- c(1,1,1,1,1,0,1,1)
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                           y = y_gneiting, X = X, params = params_gneiting_fixed_nu), file='NUL')
+    cov_pars_est <- as.vector(gp_model$get_cov_pars())
+    expect_equal(cov_pars_est[6], 0.5)
+    expect_true(all(cov_pars_est[c(5,7)] <= 1))# alpha and beta
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-116.158596414), 0.05)# measured: 4.4e-3
     # Vecchia approximation with multiple clusters, for which the neighbors are selected based on correlations by
     # default. With all previous points of a cluster as neighbors, the approximation is exact
-    gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "space_time_gneiting", cluster_ids = cluster_ids)
-    nll_exact <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting_fixed_nu,y=y)
-    capture.output( gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "space_time_gneiting",
+    gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting", cluster_ids = cluster_ids)
+    nll_exact <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting,y=y_gneiting)
+    capture.output( gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
                                         cluster_ids = cluster_ids, gp_approx = "vecchia", num_neighbors = 0.6*n-1,
                                         vecchia_ordering = "none"), file='NUL')
-    capture.output( nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting_fixed_nu,y=y), file='NUL')
+    capture.output( nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting,y=y_gneiting), file='NUL')
     expect_lt(abs(nll-nll_exact),TOLERANCE_STRICT)
-
-    if (!SKIP_BESSEL_COV_TESTS) {
-      cov_pars_nll_gneiting <- c(0.1,1,0.2,2,0.5,1.5,0.5,2)
-      nll_exp <- 604.779654987741
-      # Evaluate negative log-likelihood
-      gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "space_time_gneiting", cov_fct_shape = 0.5)
-      nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting,y=y)
-      expect_lt(abs(nll-nll_exp),TOLERANCE_STRICT)
-      params_ST$init_cov_pars <- cov_pars_nll_gneiting
-      # Fit model
-      capture.output( gp_model <- fitGPModel(gp_coords = cbind(time, coords), cov_function = "space_time_gneiting", cov_fct_shape = 0.5,
-                                             y = y, X = X, params = params_ST), 
-                      file='NUL')
-      cov_pars <- c(0.01118145, 0.07067827, 1.01161075,  0.17122660, 0.60008963,   
-                    4.96597785, 58.12214002, 389.63570115, 1, 3.31118654,  
-                    11.36187543, 146.57294986, 1, 6.71388132, 0.24194531, 2.01265616)
-      coef <- c(1.9652662, 0.1455411, 2.1144101, 0.1316155)
-      nrounds <- 26
-      nll_opt <- 137.428674247055
-      # Absolute sum over 16 values, the largest of which are the standard errors of the range
-      # parameters (up to ~390), so a budget of 1e-3 is a reference-platform tolerance: with gcc on
-      # Linux the same stationary point is reached (identical iteration count, and the negative
-      # log-likelihood and the coefficients still agree to 1e-5 below) with a sum of ~1.6e-3
-      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars)),relax_tolerance(TOLERANCE_MEDIUM, cov_pars))
-      expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef)),TOLERANCE_STRICT)
-      expect_equal(gp_model$get_num_optim_iter(), nrounds)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt), TOLERANCE_STRICT)
-      # Prediction 
-      pred <- predict(gp_model, gp_coords_pred = coord_test,
-                      X_pred = X_test, predict_cov_mat = TRUE, cov_pars = cov_pars_nll_gneiting)
-      expected_mu <- c(1.965266, 1.865088, 2.441091)
-      expected_cov <- c(1.100000e+00, -5.406416e-11, -2.934254e-11, 
-                        -5.406416e-11,  1.610924e-01,  5.727994e-05, 
-                        -2.934254e-11,  5.727994e-05, 1.460070e-01)
-      expect_lt(sum(abs(pred$mu-expected_mu)), TOLERANCE_STRICT)
-      expect_lt(sum(abs(as.vector(pred$cov)-expected_cov)),TOLERANCE_STRICT)
-      pred <- predict(gp_model, gp_coords_pred = coord_test,
-                      X_pred = X_test, predict_var = TRUE, cov_pars = cov_pars_nll_gneiting)
-      expect_lt(sum(abs(pred$mu-expected_mu)), TOLERANCE_STRICT)
-      expect_lt(sum(abs(as.vector(pred$var)-expected_cov[c(1,5,9)])),TOLERANCE_STRICT)
-      
-      ##############
-      ## With Vecchia approximation
-      ##############
-      # Evaluate negative log-likelihood
-      num_neighbors <- 50
-      capture.output( gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "space_time_gneiting", cov_fct_shape = 0.5,
-                                          gp_approx = "vecchia_euclidean_based", num_neighbors = num_neighbors, vecchia_ordering = "none"), 
-                      file='NUL')
-      nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting,y=y)
-      expect_lt(abs(nll-603.189168889409),TOLERANCE_STRICT)
-      # Fit model
-      capture.output( gp_model <- fitGPModel(gp_coords = cbind(time, coords), cov_function = "space_time_gneiting", cov_fct_shape = 0.5,
-                                             gp_approx = "vecchia_euclidean_based", num_neighbors = num_neighbors, vecchia_ordering = "none",
-                                             y = y, X = X, params = params_ST), 
-                      file='NUL')
-      cov_pars_nn <- c(1.920056e-03, 4.691929e-02, 1.015382e+00, 1.608047e-01, 1.156587e+00, 
-                       1.526540e+01, 1.271204e+02, 3.842982e+03, 1, 5.499628e+00, 
-                       6.151744e+01, 3.687555e+03, 1, 9.283513e+00, 1.608771e-01, 1.815412e+00)
-      coef_nn <- c(1.9676559, 0.1448350, 2.1328759, 0.1315564)
-      nrounds_nn <- 29
-      nll_opt_nn <- 137.140644557018
-      capture.output( expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))[c(1,3,5,7)]-cov_pars_nn[c(1,3,5,7)])),TOLERANCE_LOOSE), file='NUL')
-      expect_true(all(as.vector(gp_model$get_cov_pars(std_err = FALSE))[c(5,7)] <= 1))# alpha and beta
-      expect_lt(sum(abs(as.vector((gp_model$get_cov_pars(std_err = TRUE))[c(1,3,5,7)+1]-cov_pars_nn[c(1,3,5,7)+1])/cov_pars_nn[c(1,3,5,7)+1])),0.2)
-      capture.output( expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_nn)),TOLERANCE_STRICT), file='NUL')
-      expect_equal(gp_model$get_num_optim_iter(), nrounds_nn)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_nn), TOLERANCE_STRICT)
-      # Prediction 
-      pred <- predict(gp_model, gp_coords_pred = coord_test,
-                      X_pred = X_test, cov_pars = cov_pars_nll_gneiting)
-      expected_mu <- c(1.967656, 1.860779, 2.435741)
-      expect_lt(sum(abs(pred$mu-expected_mu)), TOLERANCE_STRICT)
-      
-      ## Correlation-based neighbor search 
-      # Evaluate negative log-likelihood
-      capture.output( gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "space_time_gneiting", cov_fct_shape = 0.5,
-                                          gp_approx = "vecchia_correlation_based", num_neighbors = num_neighbors, vecchia_ordering = "none"), 
-                      file='NUL')
-      nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting,y=y)
-      nll_exp <- 602.88672043745
-      expect_lt(abs(nll-nll_exp),TOLERANCE_STRICT)
-      # Default should be correlation-based
-      capture.output( gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "space_time_gneiting", cov_fct_shape = 0.5,
-                                          gp_approx = "vecchia", num_neighbors = num_neighbors, vecchia_ordering = "none"), 
-                      file='NUL')
-      nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting,y=y)
-      expect_lt(abs(nll-nll_exp),TOLERANCE_STRICT)
-      # Fit model
-      capture.output( gp_model <- fitGPModel(gp_coords = cbind(time, coords), cov_function = "space_time_gneiting", cov_fct_shape = 0.5,
-                                             gp_approx = "vecchia_correlation_based", num_neighbors = num_neighbors, vecchia_ordering = "none",
-                                             y = y, X = X, params = params_ST), 
-                      file='NUL')
-      cov_pars_nn <- c(0.02114328, 0.14890136, 1.00313912,0.21692871,0.23757860,1.25912716,
-                       55.81628997, 270.55795042, 1, 2.26817998, 6.59072999,
-                       61.29507043, 1, 5.32202902, 0.25530661, 1.87121857)
-      coef_nn <- c(1.9795317, 0.1424944, 2.2360390, 0.1323973)
-      nrounds_nn <- 23
-      nll_opt_nn <- 138.089095556994
-      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))[c(1,3,5,7)]-cov_pars_nn[c(1,3,5,7)])),TOLERANCE_MEDIUM)
-      expect_true(all(as.vector(gp_model$get_cov_pars(std_err = FALSE))[c(5,7)] <= 1))# alpha and beta
-      expect_lt(sum(abs(as.vector((gp_model$get_cov_pars(std_err = TRUE))[c(1,3,5,7)+1]-cov_pars_nn[c(1,3,5,7)+1])/cov_pars_nn[c(1,3,5,7)+1])),0.2)
-      expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_nn)),TOLERANCE_STRICT)
-      expect_equal(gp_model$get_num_optim_iter(), nrounds_nn)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_nn), TOLERANCE_STRICT)
-      # Prediction 
-      pred <- predict(gp_model, gp_coords_pred = coord_test,
-                      X_pred = X_test, cov_pars = cov_pars_nll_gneiting)
-      expected_mu <- c(1.979532, 1.836721, 2.405857)
-      expect_lt(sum(abs(pred$mu-expected_mu)), TOLERANCE_STRICT)
-      
-      ##############
-      ## With FITC approximation (space-time separated kMeans++)
-      ##############
-      # Evaluate negative log-likelihood
-      capture.output( gp_model <- GPModel(gp_coords = cbind(time, coords), cov_function = "space_time_gneiting", cov_fct_shape = 0.5,
-                                          gp_approx = "fitc", ind_points_selection = "space_time_kmeans++", num_ind_points = 30), 
-                      file='NUL')
-      nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting,y=y)
-      expect_lt(abs(nll-339.411253590468),TOLERANCE_STRICT)
-      # Fit model
-      capture.output( gp_model <- fitGPModel(gp_coords = cbind(time, coords), cov_function = "space_time_gneiting", cov_fct_shape = 0.5,
-                                             gp_approx = "fitc", ind_points_selection = "space_time_kmeans++", num_ind_points = 30,
-                                             y = y, X = X, params = params_ST), 
-                      file='NUL')
-      cov_pars_nn <- c(0.14666538, 0.82530619, 0.02268084, 101.37316301, 0.17523760, 154.00191351, 0.01261858, 18.64147777)
-      coef_nn <- c(1.9194304, 0.1401412, 2.2149501, 0.1364415)
-      nrounds_nn <- 39
-      nll_opt_nn <- 137.073147464373
-      capture.output( expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_nn)),0.04), file='NUL')
-      capture.output( expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_nn)),0.001), file='NUL')
-      expect_equal(gp_model$get_num_optim_iter(), nrounds_nn)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_nn), TOLERANCE_STRICT)
-      # Prediction 
-      pred <- predict(gp_model, gp_coords_pred = coord_test,
-                      X_pred = X_test, cov_pars = cov_pars_nll_gneiting)
-      expected_mu <- c(1.919430, 1.751229, 2.389440)
-      expect_lt(sum(abs(pred$mu-expected_mu)), TOLERANCE_STRICT)
+    # Default initial values: alpha = beta = delta = 0.5, with alpha in the interior of (0,1], since the temporal
+    # covariance is analytic for alpha = 1 (an almost singular covariance matrix and a huge gradient for time series
+    # that are long compared to their time step), and a such that the correlation at the time step u = 1 is 0.5, but
+    # at least 0.05 at half the median temporal distance u. With d = 2, delta + beta * d / 2 = 1, i.e.,
+    # 1 + a * |u|^(2 * alpha) = 2 and 20, respectively
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                           y = y_gneiting, X = X, params = list(maxit = 0)), file='NUL')
+    init_cov_pars <- as.vector(gp_model$get_optim_params()$init_cov_pars)
+    expect_equal(init_cov_pars[c(5,7,8)], c(0.5, 0.5, 0.5))
+    expect_lt(abs(init_cov_pars[3] - min((2 - 1) / 1, (20 - 1) / (median(dist(time)) / 2))), TOLERANCE_STRICT)
+    # Fit with all parameters estimated. The maximum lies on the bounds alpha = 1 and beta = 0 of the parameter space, which the
+    #   estimates approach only slowly: with the default convergence criterion, the fits stop before the maximum, at points that
+    #   depend on the number of threads (negative log-likelihood 115.34 to 115.87). With delta_rel_conv = 1e-12, they reach it.
+    #   Expected values from MSVC with the default number of threads. Measured differences to them with MSVC and with gcc on Linux
+    #   (OpenBLAS and GPBOOST_BLAS = "builtin"), each with 1 to 8 threads, also with alpha = 1 and beta = 0 fixed: 7.1e-8
+    #   for the negative log-likelihood, 1.6e-5 for the coefficients, and 1.5e-5 for the predictive means
+    params_gneiting <- OPTIM_PARAMS_BFGS
+    params_gneiting$init_cov_pars <- cov_pars_nll_gneiting
+    params_gneiting_tight <- params_gneiting
+    params_gneiting_tight$delta_rel_conv <- 1e-12
+    expect_gneiting_fit_all <- function(gp_model, nll_bound, nll_opt, tol_nll, coef, tol_coef, pred_mu, tol_pred_mu, pred_var) {
+      nll_fit <- gp_model$get_current_neg_log_likelihood()
+      cov_pars_est <- as.vector(gp_model$get_cov_pars())
+      if (!is.null(nll_bound)) expect_lt(nll_fit, nll_bound)
+      if (!is.null(nll_opt)) expect_lt(abs(nll_fit-nll_opt), tol_nll)
+      expect_true(all(cov_pars_est[c(5,7)] >= 0 & cov_pars_est[c(5,7)] <= 1))# alpha and beta
+      expect_lt(sum(abs(as.vector(gp_model$get_coef())-coef)), tol_coef)
+      # Prediction with given covariance parameters: the predictive variances do not depend on the estimates
+      pred <- predict(gp_model, gp_coords_pred = coord_test, X_pred = X_test, predict_var = TRUE, cov_pars = cov_pars_nll_gneiting)
+      expect_lt(sum(abs(pred$mu-pred_mu)), tol_pred_mu)
+      expect_lt(sum(abs(pred$var-pred_var)), TOLERANCE_STRICT)
     }
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                           y = y_gneiting, X = X, params = params_gneiting_tight), file='NUL')
+    expect_gneiting_fit_all(gp_model, nll_bound = NULL, nll_opt = 115.315252769, tol_nll = 1e-5,
+                            coef = c(2.14966789213, 2.23806402081), tol_coef = 2e-4,
+                            pred_mu = c(2.14966789171, 2.20452442503, 2.4119718121), tol_pred_mu = 2e-4,
+                            pred_var = c(1.1, 0.161092397441, 0.146007024533))
+    cov_pars_est <- as.vector(gp_model$get_cov_pars())
+    expect_gt(cov_pars_est[5], 0.999)# alpha
+    expect_lt(cov_pars_est[7], 0.001)# beta
+    # The same maximum with alpha = 1 and beta = 0 fixed on their bounds
+    params_gneiting_bounds <- params_gneiting_tight
+    params_gneiting_bounds$init_cov_pars <- replace(cov_pars_nll_gneiting, c(5,7), c(1, 0))
+    params_gneiting_bounds$estimate_cov_par_index <- c(1,1,1,1,0,1,0,1)
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                           y = y_gneiting, X = X, params = params_gneiting_bounds), file='NUL')
+    expect_equal(as.vector(gp_model$get_cov_pars())[c(5,7)], c(1, 0))
+    expect_gneiting_fit_all(gp_model, nll_bound = NULL, nll_opt = 115.315252769, tol_nll = 1e-5,
+                            coef = c(2.14966789213, 2.23806402081), tol_coef = 2e-4,
+                            pred_mu = c(2.14966789171, 2.20452442503, 2.4119718121), tol_pred_mu = 2e-4,
+                            pred_var = c(1.1, 0.161092397441, 0.146007024533))
+    pred <- predict(gp_model, gp_coords_pred = coord_test, X_pred = X_test, predict_cov_mat = TRUE, cov_pars = cov_pars_nll_gneiting)
+    expected_cov <- c(1.100000e+00, -5.406416e-11, -2.934254e-11,
+                      -5.406416e-11,  1.610924e-01,  5.727994e-05,
+                      -2.934254e-11,  5.727994e-05, 1.460070e-01)
+    expect_lt(sum(abs(as.vector(pred$cov)-expected_cov)),TOLERANCE_STRICT)
+    # The GPBoost algorithm estimates the covariance parameters in every boosting iteration, starting from the previous estimates.
+    #   These are close to the bounds alpha = 1 and beta = 0 and must not be moved like initial values on a bound
+    gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting")
+    dtrain <- gpb.Dataset(X[, 2, drop = FALSE], label = y_gneiting)
+    out <- capture.output( bst <- gpb.train(data = dtrain, gp_model = gp_model, nrounds = 5, learning_rate = 0.1, max_depth = 2,
+                                            min_data_in_leaf = 5, objective = "regression_l2", verbose = 0) )
+    expect_false(any(grepl("initial value", out)))
+
+    ##############
+    ## With Vecchia approximation
+    ##############
+    num_neighbors <- 20
+    # Evaluate negative log-likelihood
+    capture.output( gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                        gp_approx = "vecchia_euclidean_based", num_neighbors = num_neighbors, vecchia_ordering = "none"),
+                    file='NUL')
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting,y=y_gneiting)
+    expect_lt(abs(nll-592.889994671),TOLERANCE_STRICT)
+    # Fit with all parameters estimated
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                           gp_approx = "vecchia_euclidean_based", num_neighbors = num_neighbors, vecchia_ordering = "none",
+                                           y = y_gneiting, X = X, params = params_gneiting), file='NUL')
+    # A fit that stops at alpha = beta = 1 ends at 117.01. Measured: 2.6e-5 for the negative log-likelihood, 2.3e-4 for the
+    #   coefficients, 1.3e-4 for the predictive means, and 43 iterations
+    expect_gneiting_fit_all(gp_model, nll_bound = 116.9, nll_opt = 116.845812446, tol_nll = 0.001,
+                            coef = c(2.1227369655, 2.24635000682), tol_coef = 0.005,
+                            pred_mu = c(2.1227369612, 2.21223828958, 2.40084512594), tol_pred_mu = 0.002,
+                            pred_var = c(1.1, 0.161121639046, 0.146033134061))
+    # Fit with beta and delta fixed (see above), default convergence criterion: the maximum of the Vecchia likelihood is at
+    #   alpha = 1. The exact negative log-likelihood at this estimate (with its coefficients) is clearly above the exact maximum:
+    #   the approximation moves the maximum, and the exact likelihood is not flat between the two. Measured: alpha 0.9990, exact
+    #   negative log-likelihood 0.468 above the exact maximum
+    params_gneiting_fixed_beta_delta_default <- params_gneiting_fixed_beta_delta
+    params_gneiting_fixed_beta_delta_default$delta_rel_conv <- NULL
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                           gp_approx = "vecchia_euclidean_based", num_neighbors = num_neighbors, vecchia_ordering = "none",
+                                           y = y_gneiting, X = X, params = params_gneiting_fixed_beta_delta_default), file='NUL')
+    cov_pars_vecchia <- as.vector(gp_model$get_cov_pars())
+    expect_gt(cov_pars_vecchia[5], 0.99)
+    gp_model_exact <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting")
+    nll_exact <- gp_model_exact$neg_log_likelihood(cov_pars=cov_pars_vecchia,y=y_gneiting-as.vector(X%*%gp_model$get_coef()))
+    expect_gt(nll_exact - 116.276912935, 0.2)
+    ## Correlation-based neighbor search
+    # Evaluate negative log-likelihood
+    capture.output( gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                        gp_approx = "vecchia_correlation_based", num_neighbors = num_neighbors, vecchia_ordering = "none"),
+                    file='NUL')
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting,y=y_gneiting)
+    nll_exp <- 590.046569949
+    expect_lt(abs(nll-nll_exp),TOLERANCE_STRICT)
+    # Default should be correlation-based
+    capture.output( gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                        gp_approx = "vecchia", num_neighbors = num_neighbors, vecchia_ordering = "none"),
+                    file='NUL')
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting,y=y_gneiting)
+    expect_lt(abs(nll-nll_exp),TOLERANCE_STRICT)
+    # Fit with all parameters estimated
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                           gp_approx = "vecchia_correlation_based", num_neighbors = num_neighbors, vecchia_ordering = "none",
+                                           y = y_gneiting, X = X, params = params_gneiting), file='NUL')
+    # A fit that stops at alpha = beta = 1 ends at 117.03. Measured: 4.6e-9 for the negative log-likelihood, 7.8e-8 for the
+    #   coefficients, 6.9e-8 for the predictive means, and 19 iterations
+    expect_gneiting_fit_all(gp_model, nll_bound = 116.9, nll_opt = 116.796079987, tol_nll = 0.001,
+                            coef = c(2.10736362379, 2.25029699101), tol_coef = 1e-5,
+                            pred_mu = c(2.10736363207, 2.21179577971, 2.39973977161), tol_pred_mu = 1e-5,
+                            pred_var = c(1.1, 0.161121643979, 0.146033134061))
+
+    ##############
+    ## With FITC approximation (space-time separated kMeans++)
+    ##############
+    # Evaluate negative log-likelihood
+    capture.output( gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                        gp_approx = "fitc", ind_points_selection = "space_time_kmeans++", num_ind_points = 30),
+                    file='NUL')
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_gneiting,y=y_gneiting)
+    expect_lt(abs(nll-358.761152093),TOLERANCE_STRICT)
+    # Fit with all parameters estimated
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting",
+                                           gp_approx = "fitc", ind_points_selection = "space_time_kmeans++", num_ind_points = 30,
+                                           y = y_gneiting, X = X, params = params_gneiting), file='NUL')
+    # The estimates of alpha and beta are close to 1 and 0, respectively, and a fit that stops at alpha = beta = 1 ends
+    #   at 124.73, close to the negative log-likelihood of this fit, so there is no bound for it. Measured: 1.8e-3 for the
+    #   negative log-likelihood, 5.6e-3 for the coefficients, 4.1e-3 for the predictive means, and 51 to 60 iterations
+    expect_gneiting_fit_all(gp_model, nll_bound = NULL, nll_opt = 124.727031895, tol_nll = 0.02,
+                            coef = c(1.95166271911, 2.35577312123), tol_coef = 0.1,
+                            pred_mu = c(1.95166272622, 1.96594111992, 2.23268392728), tol_pred_mu = 0.05,
+                            pred_var = c(1.1, 0.653310527821, 0.442654287848))
+
+    ##############
+    ## Gneiting space-time covariance with a powered exponential spatial correlation
+    ##############
+    # 'space_time_gneiting_powered_exponential': exp(-x^(2 * gamma)), 0 < gamma <= 1, in place of the Matern correlation.
+    #   Parameters: error variance, sigma2, a, c, alpha, gamma, beta, delta. Same data as above
+    cov_pars_nll_powered_exponential <- replace(cov_pars_nll_gneiting, 6, 0.7)
+    gneiting_powered_exponential_nll <- function(cov_pars, y) {
+      psi <- cov_pars[3] * as.matrix(dist(time))^(2 * cov_pars[5]) + 1
+      x <- cov_pars[4] * as.matrix(dist(coords)) / psi^(cov_pars[7] / 2)
+      Sigma <- cov_pars[2] / psi^(cov_pars[8] + cov_pars[7] * d / 2) * exp(-x^(2 * cov_pars[6])) + diag(cov_pars[1], n)
+      L <- chol(Sigma)
+      sum(log(diag(L))) + sum(backsolve(L, y, transpose = TRUE)^2) / 2 + n / 2 * log(2 * pi)
+    }
+    # Evaluate negative log-likelihood. gamma = 1/2 gives 'space_time_gneiting' with nu = 1/2
+    gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting_powered_exponential")
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_powered_exponential,y=y_gneiting)
+    expect_lt(abs(nll-380.668743379),TOLERANCE_STRICT)
+    expect_lt(abs(nll-gneiting_powered_exponential_nll(cov_pars_nll_powered_exponential, y_gneiting)),TOLERANCE_STRICT)
+    gp_model_matern <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting")
+    cov_pars_half <- replace(cov_pars_nll_powered_exponential, 6, 0.5)
+    expect_lt(abs(gp_model$neg_log_likelihood(cov_pars=cov_pars_half,y=y_gneiting) -
+                    gp_model_matern$neg_log_likelihood(cov_pars=cov_pars_half,y=y_gneiting)),TOLERANCE_STRICT)
+    # Fit with beta and delta fixed at their default initial values 0.5 and a tight convergence criterion. The maximum lies in
+    #   the interior of the parameter space (alpha 0.51, gamma 0.72) and is the global one: fits that start elsewhere end there,
+    #   and fits with alpha = 1, gamma = 1, or gamma = 1/2 fixed end at a negative log-likelihood that is at least 0.2 higher.
+    #   Measured with MinGW on Windows and with gcc on Linux (OpenBLAS and GPBOOST_BLAS = "builtin"), each with the default number
+    #   of threads and with 1, 2, 3, 4 and 8 threads: 1.5e-9 for the covariance parameters, 4.2e-10 for their standard errors,
+    #   6.7e-10 for the coefficients and their standard errors, 2.8e-14 for the negative log-likelihood, and 4.6e-10 for the
+    #   predictive means and variances
+    tol_powered_exponential_fixed_beta_delta <- list(cov_pars = TOLERANCE_STRICT, cov_pars_se = TOLERANCE_STRICT, coef = TOLERANCE_STRICT,
+                                        nll = TOLERANCE_STRICT, pred = TOLERANCE_STRICT)
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting_powered_exponential",
+                                           y = y_gneiting, X = X, params = params_gneiting_fixed_beta_delta), file='NUL')
+    expect_equal(names(gp_model$get_cov_pars()), c("Error_var", "sigma2", "a", "c", "alpha", "gamma", "beta", "delta"))
+    expect_gneiting_fit_fixed_beta_delta(gp_model,
+                                         cov_pars = c(0.205623235744, 0.893359654321, 0.429251171323,
+                                                      1.31159032469, 0.508674928918, 0.715696987457),
+                                         cov_pars_se = c(0.111705095725, 0.308158258653, 0.308602764627,
+                                                         0.490597776524, 0.273055607398, 0.324138125654),
+                                         coef = c(2.17412848406, 0.423181624411, 2.24480887949, 0.105003415949),
+                                         nll_opt = 116.397134329, nrounds = NULL,
+                                         pred_mu = c(2.17415919883, 2.18312072376, 2.45211214536),
+                                         pred_var = c(1.09898272846, 0.322147866687, 0.306032648284),
+                                         tol = tol_powered_exponential_fixed_beta_delta)
+    # Gradient with respect to the logarithms of the parameters a, c, alpha / (1 - alpha), gamma / (1 - gamma), beta / (1 - beta)
+    #   and delta (see above). In the interior, close to the bounds of alpha, gamma and beta, and for a small gamma.
+    #   Measured: 5.6e-9 (relative to max(|finite difference|, 1))
+    to_optim_par_powered_exponential <- function(i, x) {
+      if (i %in% c(5,6,7)) x / (1 - x) else x# alpha, gamma, beta
+    }
+    from_optim_par_powered_exponential <- function(i, p) {
+      if (i %in% c(5,6,7)) p / (1 + p) else p
+    }
+    for (gp_approx in c("none", "vecchia_euclidean_based")) {
+      for (cov_pars_grad in list(c(0.1,1,0.5,3,0.6,0.7,0.4,0.7), c(0.1,1,0.5,3,0.97,0.97,0.03,0.7), c(0.1,1,0.5,3,0.6,0.05,0.4,0.7))) {
+        capture.output( gp_model_nll <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting_powered_exponential",
+                                                gp_approx = gp_approx, num_neighbors = 30, vecchia_ordering = "none"), file='NUL')
+        for (i in 3:8) {
+          capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting_powered_exponential",
+                                                 gp_approx = gp_approx, num_neighbors = 30, vecchia_ordering = "none",
+                                                 y = eps_gneiting + xi_gneiting,
+                                                 params = list(optimizer_cov = "gradient_descent", lr_cov = lr,
+                                                               use_nesterov_acc = FALSE, maxit = 1, init_cov_pars = cov_pars_grad,
+                                                               estimate_cov_par_index = as.numeric(1:8 == i))), file='NUL')
+          grad_step <- (log(to_optim_par_powered_exponential(i, cov_pars_grad[i])) -
+                          log(to_optim_par_powered_exponential(i, as.vector(gp_model$get_cov_pars())[i]))) / lr
+          nll <- sapply(c(1, -1), function(sgn) {
+            cov_pars_h <- cov_pars_grad
+            cov_pars_h[i] <- from_optim_par_powered_exponential(i, to_optim_par_powered_exponential(i, cov_pars_grad[i]) * exp(sgn * h))
+            gp_model_nll$neg_log_likelihood(cov_pars=cov_pars_h,y=eps_gneiting + xi_gneiting)
+          })
+          expect_lt(abs(grad_step-(nll[1]-nll[2])/(2*h)), 1e-6 * max(abs((nll[1]-nll[2])/(2*h)), 1))
+        }
+      }
+    }
+    # Default initial values: the ones of 'space_time_gneiting', with gamma = 1/2 and c such that the correlation exp(-c h) is 0.05
+    #   at half the median spatial distance h, i.e., the initial c of 'space_time_gneiting' (2 * 4.7 / median distance) times
+    #   log(20) / 4.7
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting_powered_exponential",
+                                           y = y_gneiting, X = X, params = list(maxit = 0)), file='NUL')
+    init_cov_pars_powered_exponential <- as.vector(gp_model$get_optim_params()$init_cov_pars)
+    expect_equal(init_cov_pars_powered_exponential[-c(4,6)], init_cov_pars[-c(4,6)])
+    expect_equal(init_cov_pars_powered_exponential[6], 0.5)
+    expect_lt(abs(init_cov_pars_powered_exponential[4] - init_cov_pars[4] * log(20) / 4.7), TOLERANCE_STRICT)
+    # Fit with alpha = 1, gamma = 1 (a Gaussian spatial correlation), and beta = 0 fixed on their bounds, which are kept. Measured: 4.3e-14
+    #   for the negative log-likelihood and 1.1e-12 for the coefficients
+    params_powered_exponential_bounds <- params_gneiting_tight
+    params_powered_exponential_bounds$init_cov_pars <- replace(cov_pars_nll_powered_exponential, c(5,6,7), c(1,1,0))
+    params_powered_exponential_bounds$estimate_cov_par_index <- c(1,1,1,1,0,0,0,1)
+    out <- capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting_powered_exponential",
+                                                  y = y_gneiting, X = X, params = params_powered_exponential_bounds) )
+    expect_false(any(grepl("initial value", out)))
+    expect_equal(as.vector(gp_model$get_cov_pars())[c(5,6,7)], c(1, 1, 0))
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-115.444787839), TOLERANCE_STRICT)
+    expect_lt(sum(abs(as.vector(gp_model$get_coef())-c(2.14320127082, 2.24304924238))), TOLERANCE_STRICT)
+    # Estimated initial values on these bounds are moved into the interior with a warning: alpha = 1 and gamma = 1 to 0.9 and
+    #   beta = 0 to 0.1. One gradient descent step with a tiny learning rate shows the initial values that are used
+    params <- list(optimizer_cov = "gradient_descent", lr_cov = 1e-12, use_nesterov_acc = FALSE, maxit = 1,
+                   init_cov_pars = replace(cov_pars_nll_powered_exponential, c(5,6,7), c(1,1,0)))
+    out <- capture.output( gp_model <- fitGPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting_powered_exponential",
+                                                  y = y_gneiting, X = X, params = params) )
+    expect_true(any(grepl("initial value 1 of the estimated parameter gamma of the 'space_time_gneiting_powered_exponential'", out)))
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars())[c(5,6,7)] - c(0.9, 0.9, 0.1))), 1e-6)
+    # The GPBoost algorithm: estimates close to alpha = 1 and gamma = 1 are not moved like initial values on a bound
+    gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting_powered_exponential")
+    out <- capture.output( bst <- gpb.train(data = dtrain, gp_model = gp_model, nrounds = 5, learning_rate = 0.1, max_depth = 2,
+                                            min_data_in_leaf = 5, objective = "regression_l2", verbose = 0) )
+    expect_false(any(grepl("initial value", out)))
+    expect_gt(as.vector(gp_model$get_cov_pars())[6], 0.99)# gamma
+    # Vecchia approximation: Euclidean neighbors, and neighbors based on correlations, which are the default. With all previous
+    #   points of a cluster as neighbors, the approximation is exact
+    capture.output( gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting_powered_exponential",
+                                        gp_approx = "vecchia_euclidean_based", num_neighbors = num_neighbors, vecchia_ordering = "none"),
+                    file='NUL')
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_powered_exponential,y=y_gneiting)
+    expect_lt(abs(nll-392.296843878),TOLERANCE_STRICT)
+    for (gp_approx in c("vecchia_correlation_based", "vecchia")) {
+      capture.output( gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting_powered_exponential",
+                                          gp_approx = gp_approx, num_neighbors = num_neighbors, vecchia_ordering = "none"), file='NUL')
+      nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_powered_exponential,y=y_gneiting)
+      expect_lt(abs(nll-382.894566291),TOLERANCE_STRICT)
+    }
+    gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting_powered_exponential",
+                        cluster_ids = cluster_ids)
+    nll_exact <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_powered_exponential,y=y_gneiting)
+    capture.output( gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting_powered_exponential",
+                                        cluster_ids = cluster_ids, gp_approx = "vecchia", num_neighbors = 0.6*n-1,
+                                        vecchia_ordering = "none"), file='NUL')
+    capture.output( nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_powered_exponential,y=y_gneiting), file='NUL')
+    expect_lt(abs(nll-nll_exact),TOLERANCE_STRICT)
+    # FITC approximation
+    capture.output( gp_model <- GPModel(gp_coords = coords_gneiting, cov_function = "space_time_gneiting_powered_exponential",
+                                        gp_approx = "fitc", ind_points_selection = "space_time_kmeans++", num_ind_points = 30),
+                    file='NUL')
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll_powered_exponential,y=y_gneiting)
+    expect_lt(abs(nll-330.876598210),TOLERANCE_STRICT)
   })
   
+  test_that("Gneiting space-time covariance with a large or small smoothness and small spatial distances ", {
+    # Covariance of two points at the same time and the spatial distance 'dist_space': the predictive covariance of a new
+    #   cluster, which is the covariance of the prior. Parameters: error variance, marginal variance, a, c, alpha, nu, beta, delta
+    gneiting_cov <- function(cov_pars, dist_space) {
+      coords_j <- rbind(c(0, 0), c(0, dist_space))
+      gp_model <- GPModel(gp_coords = coords_j, cov_function = "space_time_gneiting")
+      pred <- predict(gp_model, y = c(0, 0), gp_coords_pred = coords_j, cluster_ids_pred = c(1, 1), cov_pars = cov_pars,
+                      predict_cov_mat = TRUE, predict_response = FALSE)
+      pred$cov[1, 2]
+    }
+    # A given smoothness above the upper bound of an estimated one was set to the bound 100. 0.51189876373614323 is the
+    #   Matern correlation with smoothness 150 at the scaled distance c * 20 = 20 (mpmath)
+    expect_lt(abs(gneiting_cov(c(0.1, 1, 1, 1, 0.5, 150, 0.5, 1), 20) - 0.51189876373614323), 1e-10)
+    # The correlation was 1 for c * spatial distance < 1e-10, but for the smoothness 0.01, it is 0.39883542662355728 at
+    #   c * spatial distance = 1e-11 (mpmath)
+    expect_lt(abs(gneiting_cov(c(0.1, 1, 1, 1e-11, 0.5, 0.01, 0.5, 1), 1) - 0.39883542662355728), 1e-10)
+    # The gradient with respect to log(c) does not depend on the units of the spatial coordinates: one gradient descent step
+    #   with a small learning rate. It was zero for spatial distances below 1e-10. All points have different times since
+    #   points whose coordinates differ by less than 1e-10 are treated as duplicates
+    n_j <- 30
+    coords_j <- cbind((1:n_j) / n_j, sin(1:n_j))
+    y_j <- sin(3 * (1:n_j))
+    cov_pars_j <- c(0.1, 1, 1, 2, 0.5, 1.3, 0.5, 1)
+    grad <- sapply(c(1, 1e-12), function(unit_space) {
+      cov_pars_unit <- cov_pars_j
+      cov_pars_unit[4] <- cov_pars_j[4] / unit_space
+      lr <- 1e-6
+      capture.output( gp_model <- fitGPModel(gp_coords = cbind(coords_j[, 1], coords_j[, 2] * unit_space),
+                                             cov_function = "space_time_gneiting", y = y_j,
+                                             params = list(optimizer_cov = "gradient_descent", lr_cov = lr, use_nesterov_acc = FALSE,
+                                                           maxit = 1, init_cov_pars = cov_pars_unit,
+                                                           estimate_cov_par_index = as.numeric(1:8 == 4))), file='NUL')
+      (log(cov_pars_unit[4]) - log(as.vector(gp_model$get_cov_pars())[4])) / lr
+    })
+    expect_gt(abs(grad[1]), 1e-3)
+    expect_lt(abs(grad[2] - grad[1]), 1e-6 * abs(grad[1]))
+    # A fixed smoothness above the upper bound of an estimated one and a fixed delta = 0 are not changed in the estimation
+    params <- list(optimizer_cov = "lbfgs", maxit = 5, init_cov_pars = c(0.1, 1, 1, 2, 0.5, 150, 0.5, 0),
+                   estimate_cov_par_index = c(1, 1, 1, 1, 1, 0, 1, 0))
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_j, cov_function = "space_time_gneiting", y = y_j,
+                                           params = params), file='NUL')
+    expect_equal(as.vector(gp_model$get_cov_pars())[c(6,8)], c(150, 0))
+    # Initial values of estimated parameters on a bound are moved into the interior with a warning, since the estimation cannot
+    #   move them: alpha = 1 to 0.9, nu = 150 to 99, beta = 0 to 0.1, and delta = 0 to 0.1. From alpha = 0.999 and beta = 0.999,
+    #   the estimations of the real-world temperature data of Gyger et al. (2026b) hardly moved them, since the gradient with
+    #   respect to logit(x) is proportional to x (1 - x), and the one with respect to log(delta) is proportional to delta. One
+    #   gradient descent step with a tiny learning rate shows the initial values that are used
+    params <- list(optimizer_cov = "gradient_descent", lr_cov = 1e-12, use_nesterov_acc = FALSE, maxit = 1,
+                   init_cov_pars = c(0.1, 1, 1, 2, 1, 150, 0, 0))
+    out <- capture.output( gp_model <- fitGPModel(gp_coords = coords_j, cov_function = "space_time_gneiting", y = y_j,
+                                                  params = params) )
+    expect_true(any(grepl("initial value 1 of the estimated parameter alpha", out)))
+    expect_true(any(grepl("initial value 150 of the estimated smoothness parameter nu", out)))
+    expect_true(any(grepl("initial value 0 of the estimated parameter beta", out)))
+    expect_true(any(grepl("initial value 0 of the estimated parameter delta", out)))
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars())[c(5,6,7,8)] - c(0.9, 99, 0.1, 0.1))), 1e-6)
+  })
+
   test_that("ARD Gaussian process model with linear regression term ", {
     # Simulate data
     d <- 3 # dimension of GP locations
@@ -566,11 +893,9 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll,y=y)
     nll_1_5_exp <- 276.2341252
     expect_lt(abs(nll-nll_1_5_exp),TOLERANCE_STRICT)
-    if (!SKIP_BESSEL_COV_TESTS) {
-      gp_model <- GPModel(gp_coords = coords_ARD, cov_function = "matern_ard", cov_fct_shape = 1.5 + 1E-5)
-      nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll,y=y)
-      expect_lt(abs(nll-nll_1_5_exp),TOLERANCE_MEDIUM)
-    }
+    gp_model <- GPModel(gp_coords = coords_ARD, cov_function = "matern_ard", cov_fct_shape = 1.5 + 1E-5)
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll,y=y)
+    expect_lt(abs(nll-nll_1_5_exp),TOLERANCE_MEDIUM)
     # Fit model
     gp_model <- fitGPModel(gp_coords = coords_ARD, cov_function = "matern_ard", 
                            cov_fct_shape = 1.5, y = y, X = X, params = params_ARD_15)
@@ -583,14 +908,33 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_equal(gp_model$get_num_optim_iter(), nrounds_1_5)
     expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_1_5), TOLERANCE_STRICT)
     # General shape
-    if (!SKIP_BESSEL_COV_TESTS) {
-      gp_model <- fitGPModel(gp_coords = coords_ARD, cov_function = "matern_ard", 
-                             cov_fct_shape = 1.5 - 1E-4, y = y, X = X, params = params_ARD_15)
-      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_1_5)),TOLERANCE_MEDIUM)
-      expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_1_5)),TOLERANCE_MEDIUM)
-      expect_equal(gp_model$get_num_optim_iter(), nrounds_1_5)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_1_5), TOLERANCE_MEDIUM)
-    }
+    gp_model <- fitGPModel(gp_coords = coords_ARD, cov_function = "matern_ard",
+                           cov_fct_shape = 1.5 - 1E-4, y = y, X = X, params = params_ARD_15)
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_1_5)),TOLERANCE_MEDIUM)
+    expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_1_5)),TOLERANCE_MEDIUM)
+    expect_equal(gp_model$get_num_optim_iter(), nrounds_1_5)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_1_5), TOLERANCE_MEDIUM)
+    # Shape = 3.5 (closed form)
+    gp_model <- GPModel(gp_coords = coords_ARD, cov_function = "matern_ard", cov_fct_shape = 3.5)
+    nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll,y=y)
+    dist_scaled_nll <- as.matrix(dist(sweep(coords_ARD, 2, cov_pars_nll[3:5], "/")))
+    expect_lt(abs(nll - nll_matern_R(dist_scaled_nll, cov_pars_nll[1], cov_pars_nll[2], 3.5, y)), TOLERANCE_STRICT)
+    gp_model <- fitGPModel(gp_coords = coords_ARD, cov_function = "matern_ard",
+                           cov_fct_shape = 3.5, y = y, X = X, params = params_ARD_15)
+    cov_pars_3_5 <- c(0.0638952608, 0.0346951520, 1.0830682636, 0.2616669902, 0.2031161723, 0.0403217353,
+                      0.2587811253, 0.0516297088, 0.1709570447, 0.0338215732)
+    coef_3_5 <- c(2.3155892375, 0.2614692862, 1.7397693283, 0.0710637116)
+    nll_opt_3_5 <- 106.9020840
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_3_5)),TOLERANCE_STRICT)
+    expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_3_5)),TOLERANCE_STRICT)
+    expect_equal(gp_model$get_num_optim_iter(), 15)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_3_5), TOLERANCE_STRICT)
+    # the gradients and standard errors agree with the ones calculated with Bessel functions
+    gp_model <- fitGPModel(gp_coords = coords_ARD, cov_function = "matern_ard",
+                           cov_fct_shape = 3.5 + 1E-6, y = y, X = X, params = params_ARD_15)
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))-cov_pars_3_5)),TOLERANCE_MEDIUM)
+    expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_3_5)),TOLERANCE_MEDIUM)
+    expect_equal(gp_model$get_num_optim_iter(), 15)
     # Gaussian covariance: evaluate negative log-likelihood
     gp_model <- GPModel(gp_coords = coords_ARD, cov_function = "gaussian_ard")
     nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll,y=y)
@@ -614,20 +958,20 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     # Matern with shape estimated
     params_ARD_est_shape <- OPTIM_PARAMS_BFGS
     params_ARD_est_shape$init_cov_pars <- c(init_cov_pars_ARD,1.5)
-    if (!SKIP_BESSEL_COV_TESTS) {
-      capture.output(     gp_model <- fitGPModel(gp_coords = coords_ARD, cov_function = "matern_ard_estimate_shape",
-                                                 y = y, X = X, params = params_ARD_est_shape), 
-                      file='NUL')
-      cov_pars_est_shape <- c(6.685939690e-02, 3.389668693e-02, 1.050559295e+00, 2.417603051e-01, 1.703677225e-01, 3.619481495e-02, 2.179632368e-01, 4.622495774e-02, 1.544734537e-01, 3.248756329e-02, 1.418090169e+02, 5.839766923e+03)
-      coef_est_shape <- c(2.338255631, 0.222555043, 1.746682245, 0.068682910)
-      nrounds_est_shape <- 48
-      nll_opt_est_shape <- 106.56952
-      capture.output(expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))[1:10]-cov_pars_est_shape[1:10])),TOLERANCE_LOOSE), file='NUL')
-      expect_lt(sum(abs((gp_model$get_cov_pars(std_err = TRUE))[11]-cov_pars_est_shape[11])/cov_pars_est_shape[11]),0.2)
-      expect_lt(sum(abs((gp_model$get_cov_pars(std_err = TRUE))[12]-cov_pars_est_shape[12])/cov_pars_est_shape[12]),0.25)
-      capture.output(expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_est_shape)),TOLERANCE_LOOSE), file='NUL')
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_est_shape), TOLERANCE_MEDIUM)
-    }
+    capture.output(     gp_model <- fitGPModel(gp_coords = coords_ARD, cov_function = "matern_ard_estimate_shape",
+                                               y = y, X = X, params = params_ARD_est_shape), 
+                    file='NUL')
+    # the smoothness is at its upper bound 100
+    cov_pars_est_shape <- c(0.06728549952, 0.0341738561, 1.048549705, 0.2416920428, 0.1713027285, 0.03652182225,
+                            0.2183991689, 0.04647604005, 0.1541422246, 0.03251741777, 100, 2919.360508)
+    coef_est_shape <- c(2.335252399, 0.2227755912, 1.746662196, 0.06881348304)
+    nrounds_est_shape <- 45
+    nll_opt_est_shape <- 106.5703031
+    capture.output(expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))[1:10]-cov_pars_est_shape[1:10])),TOLERANCE_LOOSE), file='NUL')
+    expect_lt(sum(abs((gp_model$get_cov_pars(std_err = TRUE))[11]-cov_pars_est_shape[11])/cov_pars_est_shape[11]),0.2)
+    expect_lt(sum(abs((gp_model$get_cov_pars(std_err = TRUE))[12]-cov_pars_est_shape[12])/cov_pars_est_shape[12]),0.25)
+    capture.output(expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_est_shape)),TOLERANCE_LOOSE), file='NUL')
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_est_shape), TOLERANCE_MEDIUM)
     
     ##############
     ## With Vecchia approximation
@@ -685,8 +1029,7 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                     X_pred = X_test, predict_var = TRUE, cov_pars = cov_pars_pred)
     expect_lt(sum(abs(pred$mu-expected_mu)),TOLERANCE_STRICT)
     expect_lt(sum(abs(as.vector(pred$var)-expected_cov[c(1,5,9)])),TOLERANCE_STRICT)
-    if (Sys.getenv("GPBOOST_ADDITIONAL_SLOW_TESTS") == "GPBOOST_ADDITIONAL_SLOW_TESTS" &&
-        !SKIP_BESSEL_COV_TESTS) {
+    if (Sys.getenv("GPBOOST_ADDITIONAL_SLOW_TESTS") == "GPBOOST_ADDITIONAL_SLOW_TESTS") {
       # Estimate shape, slow test
       capture.output( gp_model <- fitGPModel(gp_coords = coords_ARD, cov_function = "matern_ard_estimate_shape", cov_fct_shape = 0.5,
                                              gp_approx = "vecchia", num_neighbors = n-1, vecchia_ordering = "none",
@@ -958,10 +1301,10 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                                            num_neighbors = 10, num_ind_points = 20,vecchia_ordering = "none",
                                            y = y, X = X, params = OPTIM_PARAMS_BFGS), 
                     file='NUL')
-    cov_pars_nn <- c(5.649128e-06, 1.270109e+00, 3.806525e-01, 5.835826e-01, 3.327165e-01)
-    coef_nn <- c(2.271157, 1.729481)
-    nrounds_nn <- 34
-    nll_opt_nn <- 110.248660959757
+    cov_pars_nn <- c(6.270867e-06, 1.253043842, 0.3686186509, 0.5752361217, 0.3277186044)
+    coef_nn <- c(2.266093242, 1.726971658)
+    nrounds_nn <- 30
+    nll_opt_nn <- 110.386245406716
     expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_nn)),TOLERANCE_STRICT)
     expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = FALSE))-coef_nn)),TOLERANCE_STRICT)
     expect_equal(gp_model$get_num_optim_iter(), nrounds_nn)
@@ -970,8 +1313,8 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     gp_model$set_prediction_data(vecchia_pred_type = "order_obs_first_cond_all")
     pred <- predict(gp_model, gp_coords_pred = coord_test,
                     X_pred = X_test, predict_cov_mat = TRUE, cov_pars = cov_pars_pred)
-    expected_mu_nn <- c(2.271157, 3.068187, 3.313782)
-    expected_cov_nn <- c(2.000000000, 0.000000000, 0.000000000, 0.000000000, 1.486501925 , -0.000681858  , 0.0000000, -0.000681858  , 1.408111055)
+    expected_mu_nn <- c(2.266093, 3.064306, 3.303210)
+    expected_cov_nn <- c(2.000000000, 0.000000000, 0.000000000, 0.000000000, 1.486506948, -0.000489325, 0.0000000, -0.000489325, 1.408330770)
     expect_lt(sum(abs(pred$mu-expected_mu_nn)),TOLERANCE_LOOSE)
     expect_lt(sum(abs(as.vector(pred$cov)-expected_cov_nn)),TOLERANCE_STRICT)
     expect_lt(sum(abs(as.vector(pred$cov)-expected_cov)),TOLERANCE_LOOSE)
@@ -994,10 +1337,10 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                                            num_neighbors = 10, num_ind_points = 20,vecchia_ordering = "none",
                                            y = y, X = X, params = OPTIM_PARAMS_BFGS), 
                     file='NUL')
-    cov_pars_nn <- c(4.343210e-06, 1.246736e+00, 3.685636e-01, 5.591977e-01, 3.140119e-01)
-    coef_nn <- c(2.278199, 1.717998)
-    nrounds_nn <- 38
-    nll_opt_nn <- 111.014825115058
+    cov_pars_nn <- c(1.165127e-05, 1.279506276, 0.3871871317, 0.5998485762, 0.3138467816)
+    coef_nn <- c(2.228498682, 1.714254895)
+    nrounds_nn <- 40
+    nll_opt_nn <- 110.788564833191
     expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = FALSE))-cov_pars_nn)),TOLERANCE_STRICT)
     expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = FALSE))-coef_nn)),TOLERANCE_STRICT)
     expect_equal(gp_model$get_num_optim_iter(), nrounds_nn)
@@ -1006,8 +1349,8 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     gp_model$set_prediction_data(vecchia_pred_type = "order_obs_first_cond_all")
     pred <- predict(gp_model, gp_coords_pred = coord_test,
                     X_pred = X_test, predict_cov_mat = TRUE, cov_pars = cov_pars_pred)
-    expected_mu_nn <- c(2.278199, 3.081812, 3.337652)
-    expected_cov_nn <- c(2.000000000, 0.000000000, 0.000000000, 0.000000000, 1.4864848946, -0.0009735682, 0.0000000, -0.0009735682, 1.4072311387)
+    expected_mu_nn <- c(2.2284987, 3.0661742, 3.3331229)
+    expected_cov_nn <- c(2.000000000, 0.000000000, 0.000000000, 0.000000000, 1.4864791405, -0.0006361355, 0.0000000, -0.0006361355, 1.4068261394)
     expect_lt(sum(abs(pred$mu-expected_mu_nn)),TOLERANCE_LOOSE)
     expect_lt(sum(abs(as.vector(pred$cov)-expected_cov_nn)),TOLERANCE_STRICT)
     expect_lt(sum(abs(as.vector(pred$cov)-expected_cov)),TOLERANCE_LOOSE)
@@ -1052,15 +1395,15 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
                                         gp_approx = "fitc", num_ind_points = num_ind_points, ind_points_selection = "kmeans++"), 
                     file='NUL')
     nll <- gp_model$neg_log_likelihood(cov_pars=cov_pars_nll,y=y)
-    expect_lt(abs(nll-250.029401175403),TOLERANCE_MEDIUM)
+    expect_lt(abs(nll-250.029476196716),TOLERANCE_MEDIUM)
     # Fit model
     capture.output( gp_model <- fitGPModel(gp_coords = coords_ARD, cov_function = "matern_ard", cov_fct_shape = 0.5,
                                            gp_approx = "fitc", num_ind_points = num_ind_points, ind_points_selection = "kmeans++",
                                            y = y, X = X, params = params_ARD), 
                     file='NUL')
-    cov_pars_nn <- c(1.735005e-05, 8.627363e-02, 1.290560e+00, 4.357872e-01, 3.452861e-01, 1.654098e-01, 6.571689e-01, 3.280626e-01, 3.710781e-01, 1.798495e-01)
-    coef_nn <- c(2.27868746, 0.48056816, 1.70536543, 0.08686789)
-    nll_opt_nn <- 112.714161295749
+    cov_pars_nn <- c(2.044384e-05, 8.706960e-02, 1.288403e+00, 4.542544e-01, 3.265825e-01, 1.664264e-01, 6.691998e-01, 3.696560e-01, 3.642429e-01, 1.870015e-01)
+    coef_nn <- c(2.270336619, 0.4730248660, 1.716142977, 0.08839692176)
+    nll_opt_nn <- 113.253805733182
     expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))[c(1,3,5,7,9)]-cov_pars_nn[c(1,3,5,7,9)])),TOLERANCE_STRICT)
     expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))[c(1,3,5,7,9)+1]-cov_pars_nn[c(1,3,5,7,9)+1])),0.1)
     expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_nn)),TOLERANCE_STRICT)
@@ -1068,12 +1411,12 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))[c(1,3,5,7,9)]-cov_pars[c(1,3,5,7,9)])),0.5)
     expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))[c(1,3,5,7,9)+1]-cov_pars[c(1,3,5,7,9)+1])),0.5)
     expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef)),TOLERANCE_ITERATIVE)
-    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt), 2)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt), 3)
     # Prediction
     pred <- predict(gp_model, gp_coords_pred = coord_test,
                     X_pred = X_test, predict_cov_mat = TRUE, cov_pars = cov_pars_pred)
-    expected_mu_nn <- c(2.278687, 2.603583, 3.386486)
-    expected_cov_nn <- c(2.000000000000, 0.000000000000, 0.000000000000, 0.000000000000, 1.867991677, -0.002758946, 0.0000000000, -0.002758946, 1.576546577)
+    expected_mu_nn <- c(2.270337, 2.571240, 3.405062)
+    expected_cov_nn <- c(2.000000000000, 0.000000000000, 0.000000000000, 0.000000000000, 1.875006971, -0.002825047, 0.0000000000, -0.002825047, 1.576942462)
     expect_lt(sum(abs(pred$mu-expected_mu_nn)),TOLERANCE_LOOSE)
     expect_lt(sum(abs(as.vector(pred$cov)-expected_cov_nn)),TOLERANCE_STRICT)
     expect_lt(sum(abs(pred$mu-expected_mu)),1)
@@ -1083,20 +1426,18 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     expect_lt(sum(abs(as.vector(pred$var)-expected_cov_nn[c(1,5,9)])),TOLERANCE_STRICT)
     expect_lt(sum(abs(as.vector(pred$var)-expected_cov[c(1,5,9)])),1)
     # Estimate shape
-    if (!SKIP_BESSEL_COV_TESTS) {
-      capture.output( gp_model <- fitGPModel(gp_coords = coords_ARD, cov_function = "matern_ard_estimate_shape", 
-                                             gp_approx = "fitc", num_ind_points = 10, 
-                                             ind_points_selection = "kmeans++",#"random" crashes for some reason
-                                             y = y, X = X, params = params_ARD_est_shape),
-                      file='NUL')
-      cov_pars_nn <- c(5.539052e-04, 9.491968e-02, 1.256650e+00, 2.960151e-01, 1.401322e-01, 3.614054e-02, 2.532974e-01, 7.085940e-02, 3.727976e-01, 1.118897e-01, 2.613374e+01, 3.704829e+02)
-      coef_nn <- c(2.2803513, 0.2614949, 1.8147817, 0.1016647)
-      nll_opt_nn <- 124.4784
-      expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))[c(1,3,5,7,9)]-cov_pars_nn[c(1,3,5,7,9)])),TOLERANCE_MEDIUM)
-      expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_nn)),TOLERANCE_MEDIUM)
-      expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_nn), TOLERANCE_MEDIUM)
-      expect_equal(gp_model$get_num_optim_iter(), 26)
-    }
+    capture.output( gp_model <- fitGPModel(gp_coords = coords_ARD, cov_function = "matern_ard_estimate_shape", 
+                                           gp_approx = "fitc", num_ind_points = 10, 
+                                           ind_points_selection = "kmeans++",#"random" crashes for some reason
+                                           y = y, X = X, params = params_ARD_est_shape),
+                    file='NUL')
+    cov_pars_nn <- c(2.043803e-08, 2.183405e-04, 1.141593e+00, 2.275094e-01, 1.193283e-01, 3.033388e-02, 3.069351e-01, 9.431067e-02, 2.562614e-01, 7.221058e-02, 1.000000e+02, 7.039614e+03)
+    coef_nn <- c(2.2513259, 0.2269583, 1.7455604, 0.0975786)
+    nll_opt_nn <- 124.9236
+    expect_lt(sum(abs(as.vector(gp_model$get_cov_pars(std_err = TRUE))[c(1,3,5,7,9)]-cov_pars_nn[c(1,3,5,7,9)])),TOLERANCE_MEDIUM)
+    expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = TRUE))-coef_nn)),TOLERANCE_MEDIUM)
+    expect_lt(abs(gp_model$get_current_neg_log_likelihood()-nll_opt_nn), TOLERANCE_MEDIUM)
+    expect_equal(gp_model$get_num_optim_iter(), 41)
     
     ##############
     ## Multiple observations at the same location
@@ -1252,6 +1593,120 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
       expect_lt(abs(nll_opt[["rescaled"]] - nll_opt[["01"]]), TOLERANCE_LOOSE)
       expect_lt(nll_opt[["rescaled"]], 50)# 160.9 when the fit collapsed
     }
+  })
+
+  test_that("ARD covariance functions with a constant input feature ", {
+
+    # A feature that is constant, e.g. on a training set, carries no information on its range. Finding its
+    #   initial range ended with an error. It is treated as irrelevant, so that the model is the one without this
+    #   feature, also for predictions at other values of it and when its units differ from those of the other
+    #   features (with a range of 1e10 times the scales of the other features, the second coding below changed the
+    #   predictions). The standard deviations of the other parameters are those of the model without this feature
+    #   (the Fisher information has a zero row and column for its range, and none of them could be calculated)
+    n_c <- 200
+    coords_c <- cbind(sim_rand_unif(n = n_c, init_c = 0.2718), sim_rand_unif(n = n_c, init_c = 0.5772))
+    D_c <- as.matrix(dist(sweep(coords_c, 2, c(0.2, 0.5), "/")))
+    Sigma_c <- (1 + sqrt(3) * D_c) * exp(-sqrt(3) * D_c) + diag(1E-10, n_c)
+    y_c <- as.vector(t(chol(Sigma_c)) %*% qnorm(sim_rand_unif(n = n_c, init_c = 0.1414))) +
+      sqrt(0.05) * qnorm(sim_rand_unif(n = n_c, init_c = 0.7071))
+    coords_pred_c <- cbind(sim_rand_unif(n = 10, init_c = 0.3333), sim_rand_unif(n = 10, init_c = 0.6666))
+    for (cov_fct in c("matern_ard", "gaussian_ard")) {
+      capture.output( gp_model_2 <- fitGPModel(gp_coords = coords_c, cov_function = cov_fct, cov_fct_shape = 1.5,
+                                               y = y_c, params = OPTIM_PARAMS_BFGS), file='NUL')
+      cov_pars_2 <- gp_model_2$get_cov_pars(std_err = TRUE)
+      pred_2 <- predict(gp_model_2, gp_coords_pred = coords_pred_c, predict_var = TRUE)
+      for (const_value in c(0.3, 3e8)) {
+        capture.output( gp_model_3 <- fitGPModel(gp_coords = cbind(coords_c[, 1], const_value, coords_c[, 2]), cov_function = cov_fct,
+                                                 cov_fct_shape = 1.5, y = y_c, params = OPTIM_PARAMS_BFGS), file='NUL')
+        cov_pars_3 <- gp_model_3$get_cov_pars(std_err = TRUE)
+        expect_lt(max(abs(cov_pars_3[1, -4] / cov_pars_2[1, ] - 1)), TOLERANCE_LOOSE)
+        expect_gt(cov_pars_3[1, 4], 1e6 * max(cov_pars_2[1, 3:4]))
+        expect_true(is.na(cov_pars_3[2, 4]))
+        expect_lt(max(abs(cov_pars_3[2, -4] / cov_pars_2[2, ] - 1)), TOLERANCE_LOOSE)
+        expect_lt(abs(gp_model_3$get_current_neg_log_likelihood() - gp_model_2$get_current_neg_log_likelihood()), TOLERANCE_LOOSE)
+        pred_3 <- predict(gp_model_3, gp_coords_pred = cbind(coords_pred_c[, 1], 3 * const_value, coords_pred_c[, 2]), predict_var = TRUE)
+        expect_lt(max(abs(pred_3$mu - pred_2$mu)), TOLERANCE_LOOSE)
+        expect_lt(max(abs(pred_3$var - pred_2$var)), TOLERANCE_LOOSE)
+      }
+    }
+    expect_error(capture.output( fitGPModel(gp_coords = matrix(0.3, nrow = n_c, ncol = 2), cov_function = "matern_ard",
+                                            cov_fct_shape = 1.5, y = y_c), file='NUL'), "all input features are constant")
+  })
+
+  test_that("Default initial ARD ranges for features with small units or rare values ", {
+
+    # A feature is only treated as constant if it is constant on all data. The thresholds for a zero median and
+    #   mean distance were absolute, so that a feature with small units was treated as constant (and thus as
+    #   irrelevant). A feature whose values differ only on a few data points was treated as constant if the random
+    #   sub-sample for the initial values missed these points
+    n_c <- 200
+    coords_c <- cbind(sim_rand_unif(n = n_c, init_c = 0.2718), sim_rand_unif(n = n_c, init_c = 0.5772))
+    D_c <- as.matrix(dist(sweep(coords_c, 2, c(0.2, 0.5), "/")))
+    Sigma_c <- (1 + sqrt(3) * D_c) * exp(-sqrt(3) * D_c) + diag(1E-10, n_c)
+    y_c <- as.vector(t(chol(Sigma_c)) %*% qnorm(sim_rand_unif(n = n_c, init_c = 0.1414))) +
+      sqrt(0.05) * qnorm(sim_rand_unif(n = n_c, init_c = 0.7071))
+    params_init <- list(maxit = 0, init_coef_aux_pars_from_iid_model = FALSE)# returns the initial values
+    unit <- c(1, 1e-11)
+    for (cov_fct in c("matern_ard", "gaussian_ard")) {
+      init_ranges <- nll <- list()
+      for (scaling in c("original", "small")) {
+        coords_loc <- if (scaling == "original") coords_c else sweep(coords_c, 2, unit, "*")
+        capture.output( gp_model <- fitGPModel(gp_coords = coords_loc, cov_function = cov_fct, cov_fct_shape = 1.5,
+                                               y = y_c, params = params_init), file='NUL')
+        init_ranges[[scaling]] <- as.vector(gp_model$get_cov_pars())[-c(1, 2)]
+        capture.output( gp_model <- fitGPModel(gp_coords = coords_loc, cov_function = cov_fct, cov_fct_shape = 1.5,
+                                               y = y_c, params = OPTIM_PARAMS_BFGS), file='NUL')
+        nll[[scaling]] <- gp_model$get_current_neg_log_likelihood()
+      }
+      expect_lt(max(abs(init_ranges[["small"]] / (init_ranges[["original"]] * unit) - 1)), TOLERANCE_STRICT)
+      expect_lt(abs(nll[["small"]] - nll[["original"]]), TOLERANCE_LOOSE)
+    }
+    n_r <- 20000
+    x_rare <- rep(0, n_r)
+    x_rare[seq(1, by = 997, length.out = 15)] <- 1:15
+    coords_r <- cbind(sim_rand_unif(n = n_r, init_c = 0.8123), x_rare)
+    y_r <- qnorm(sim_rand_unif(n = n_r, init_c = 0.4242))
+    for (seed in 1:5) {
+      capture.output( gp_model <- fitGPModel(gp_coords = coords_r, cov_function = "matern_ard", cov_fct_shape = 1.5,
+                                             gp_approx = "vecchia", num_neighbors = 5, seed = seed,
+                                             y = y_r, params = params_init), file='NUL')
+      init_ranges <- as.vector(gp_model$get_cov_pars())[-c(1, 2)]
+      expect_lt(init_ranges[2], 1e6 * init_ranges[1])
+    }
+    # The average distance of all pairs of values of such a feature was calculated as a sum of terms with opposite signs,
+    #   which canceled for a large common offset: the initial range was negative
+    n_r <- 100000
+    x_rare <- rep(0, n_r)
+    x_rare[seq(1, by = 4999, length.out = 20)] <- (1:20) * 1e-5
+    y_r <- qnorm(sim_rand_unif(n = n_r, init_c = 0.4242))
+    for (seed in 1:3) {
+      init_ranges <- list()
+      for (offset_value in c(0, 1.7e9)) {
+        capture.output( gp_model <- fitGPModel(gp_coords = cbind((1:n_r) / n_r, offset_value + x_rare), cov_function = "matern_ard",
+                                               cov_fct_shape = 1.5, gp_approx = "vecchia", num_neighbors = 5, vecchia_ordering = "none",
+                                               seed = seed, y = y_r, params = params_init), file='NUL')
+        init_ranges[[as.character(offset_value)]] <- as.vector(gp_model$get_cov_pars())[-c(1, 2)]
+      }
+      expect_gt(init_ranges[["1.7e+09"]][2], 0)
+      # the values with the offset are rounded to multiples of about 2.4e-7
+      expect_lt(abs(init_ranges[["1.7e+09"]][2] / init_ranges[["0"]][2] - 1), 0.05)
+    }
+  })
+
+  test_that("Convergence criterion 'relative_change_in_parameters' with a constant ARD feature ", {
+
+    # For 'matern_ard_estimate_shape', the parameters are the ranges themselves. The very large range of a constant
+    #   feature dominated the norm of all parameters, and the estimation stopped after one iteration
+    n_s <- 80
+    x_s <- sim_rand_unif(n = n_s, init_c = 0.3779)
+    y_s <- sin(8 * x_s) + 0.1 * qnorm(sim_rand_unif(n = n_s, init_c = 0.9182))
+    params_s <- list(optimizer_cov = "gradient_descent", convergence_criterion = "relative_change_in_parameters", maxit = 30)
+    capture.output( gp_model_1 <- fitGPModel(gp_coords = matrix(x_s), cov_function = "matern_ard_estimate_shape",
+                                             y = y_s, params = params_s), file='NUL')
+    capture.output( gp_model_2 <- fitGPModel(gp_coords = cbind(x_s, 0.3), cov_function = "matern_ard_estimate_shape",
+                                             y = y_s, params = params_s), file='NUL')
+    expect_equal(gp_model_2$get_num_optim_iter(), gp_model_1$get_num_optim_iter())
+    expect_lt(abs(gp_model_2$get_current_neg_log_likelihood() - gp_model_1$get_current_neg_log_likelihood()), TOLERANCE_LOOSE)
   })
 
 }

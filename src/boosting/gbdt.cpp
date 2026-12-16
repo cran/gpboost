@@ -5,6 +5,7 @@
 */
 #include "gbdt.h"
 
+#include <GPBoost/parallel_sum.h>
 #include <LightGBM/metric.h>
 #include <LightGBM/network.h>
 #include <LightGBM/objective_function.h>
@@ -59,6 +60,8 @@ namespace LightGBM {
 			CHECK_EQ(static_cast<size_t>(train_data_->num_total_features()), config->feature_contri.size());
 		}
 		iter_ = 0;
+		gp_model_pars_of_iteration_.clear();
+		gp_model_pars_iteration_ = 0;
 		num_iteration_for_pred_ = 0;
 		max_feature_idx_ = 0;
 		num_class_ = config->num_class;
@@ -76,7 +79,6 @@ namespace LightGBM {
 		nesterov_acc_rate_ = config_->nesterov_acc_rate;
 		momentum_offset_ = config_->momentum_offset;
 		leaves_newton_update_ = config_->leaves_newton_update;
-		optimal_lr_ = 1.;
 
 		if (config_->device_type == std::string("cuda")) {
 			LGBM_config_::current_learner = use_cuda_learner;
@@ -104,6 +106,7 @@ namespace LightGBM {
 				Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.", objective_function_->GetName());
 			}
 		}
+		optimal_lr_ = std::vector<double>(num_tree_per_iteration_, 1.);
 
 		is_constant_hessian_ = GetIsConstHessian(objective_function);
 
@@ -411,6 +414,12 @@ namespace LightGBM {
 	bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
 		Log::Debug("Boosting iteration number: %d", iter_);
 		Common::FunctionTimer fun_timer("GBDT::TrainOneIter", global_timer);
+		// Training continues with the GP model of the current iteration, also when the parameters of another iteration have been set
+		//	(e.g., after early stopping or a rollback) or when the GP model has been used for other calculations (e.g., predictions)
+		if (GPModelDiffersFromCurrentIteration()) {
+			SetGPModelToCurrentIteration(gradients_.data());
+			gp_model_pars_iteration_ = GetCurrentIteration();
+		}
 		std::vector<double> init_scores(num_tree_per_iteration_, 0.0);
 		// boosting first
 		if (gradients == nullptr || hessians == nullptr) {
@@ -478,17 +487,15 @@ namespace LightGBM {
 				}
 				//Find optimal step length using a line search
 				if (objective_function_->HasGPModel() && config_->line_search_step_length) {
-					if (num_tree_per_iteration_ > 1) {
-						Log::Fatal("the option 'line_search_step_length' is currently no implemented for this likelihood ");
-					}
 					CHECK(!is_use_subset_);//if not true, this is not yet implemented, see 'UpdateScore' how to extend to this
 					CHECK(num_data_ == bag_data_cnt_);//if not true, this is not yet implemented, see 'UpdateScore' how to extend to this
 					std::vector<double> new_score(num_data_, 0.0);
 					tree_learner_->AddPredictionToScore(new_tree.get(), new_score.data());
 					int64_t num_score = 0;
 					const double* train_score = GetTrainingScore(&num_score);
-					objective_function_->LineSearchLearningRate(train_score, new_score.data(), optimal_lr_);
-					new_tree->Shrinkage(optimal_lr_);
+					// the tree changes only the score of its own parameter (e.g., the location or the log-scale)
+					objective_function_->LineSearchLearningRate(train_score, new_score.data(), cur_tree_id, optimal_lr_[cur_tree_id]);
+					new_tree->Shrinkage(optimal_lr_[cur_tree_id]);
 				}
 				// shrinkage by learning rate
 				new_tree->Shrinkage(shrinkage_rate_);
@@ -501,24 +508,20 @@ namespace LightGBM {
 			else {
 				// only add default score one-time
 				if (models_.size() < static_cast<size_t>(num_tree_per_iteration_)) {
-					double output = 0.0;
-					if (!class_need_train_[cur_tree_id]) {
-						if (objective_function_ != nullptr) {
-							if (cur_tree_id == 0) {
-								objective_function_->FindInitScoreGP(train_score_updater_->score());
-							}
-							output = objective_function_->BoostFromScore(cur_tree_id);
+					// 'BoostFromAverage()' has added the initial score to the training and validation scores if it is not zero
+					double output = init_scores[cur_tree_id];
+					if (!class_need_train_[cur_tree_id] && output == 0. && objective_function_ != nullptr) {
+						if (cur_tree_id == 0) {
+							objective_function_->FindInitScoreGP(train_score_updater_->score());
+						}
+						output = objective_function_->BoostFromScore(cur_tree_id);
+						// updates scores
+						train_score_updater_->AddScore(output, cur_tree_id);
+						for (auto& score_updater : valid_score_updater_) {
+							score_updater->AddScore(output, cur_tree_id);
 						}
 					}
-					else {
-						output = init_scores[cur_tree_id];
-					}
 					new_tree->AsConstantTree(output);
-					// updates scores
-					train_score_updater_->AddScore(output, cur_tree_id);
-					for (auto& score_updater : valid_score_updater_) {
-						score_updater->AddScore(output, cur_tree_id);
-					}
 				}
 			}
 			// Calculate residual variance if needed
@@ -528,16 +531,14 @@ namespace LightGBM {
 				CHECK(num_score == num_data_);
 				auto label_ptr = train_data_->metadata().label();
 				double residual_mean = 0.;
-#pragma omp parallel for schedule(static) reduction(+:residual_mean)
-				for (data_size_t i = 0; i < num_data_; ++i) {
+				GPBoost::ParallelSum(num_data_, [&](data_size_t i, double& residual_mean) {
 					residual_mean += (label_ptr[i] - train_score[i]);
-				}
+				}, residual_mean);
 				residual_mean /= num_data_;
 				double residual_variance = 0.;
-#pragma omp parallel for schedule(static) reduction(+:residual_variance)
-				for (data_size_t i = 0; i < num_data_; ++i) {
+				GPBoost::ParallelSum(num_data_, [&](data_size_t i, double& residual_variance) {
 					residual_variance += std::pow(label_ptr[i] - train_score[i] - residual_mean, 2);
-				}
+				}, residual_variance);
 				residual_variance_ = residual_variance / (num_data_ - 1);
 			}
 			if (objective_function_->HasGPModel() && !(objective_function_->UseGPModelForValidation() && use_nesterov_acc_)) {
@@ -559,11 +560,70 @@ namespace LightGBM {
 					models_.pop_back();
 				}
 			}
+			if (objective_function_ != nullptr && objective_function_->HasGPModel()) {
+				// 'Boosting()' has estimated the parameters of the GP model anew for the training score of the current iteration, although
+				//	no iteration has been added. They become the parameters of the current iteration if it has none yet (e.g., the constant
+				//	trees of a first iteration without a split, which are kept), and the GP model is set back to the current iteration otherwise
+				if (HasGPModelParsOfIteration(GetCurrentIteration())) {
+					SetGPModelToCurrentIteration(gradients_.data());
+					gp_model_pars_iteration_ = GetCurrentIteration();
+				}
+				else {
+					SaveGPModelParsOfCurrentIteration();
+				}
+			}
 			return true;
 		}
 
 		++iter_;
+		if (objective_function_ != nullptr && objective_function_->HasGPModel()) {
+			// The parameters of the GP model are estimated in every iteration, see 'Boosting()', and are kept for every
+			//	number of iterations so that they can be set to those of the iteration used for prediction (e.g., after early stopping)
+			SaveGPModelParsOfCurrentIteration();
+		}
 		return false;
+	}
+
+	bool GBDT::HasGPModelParsOfIteration(int num_iteration) const {
+		return objective_function_ != nullptr && objective_function_->HasGPModel() && num_iteration > 0 &&
+			num_iteration <= static_cast<int>(gp_model_pars_of_iteration_.size()) &&
+			!gp_model_pars_of_iteration_[num_iteration - 1].empty();
+	}
+
+	void GBDT::SaveGPModelParsOfCurrentIteration() {
+		const int num_iteration = GetCurrentIteration();
+		gp_model_pars_of_iteration_.resize(static_cast<size_t>(num_iteration));
+		gp_model_pars_of_iteration_[num_iteration - 1] = objective_function_->GetGPModel()->GetCovAuxPars();
+		gp_model_pars_iteration_ = num_iteration;
+	}
+
+	bool GBDT::SetGPModelParsOfIteration(int num_iteration) {
+		if (num_iteration > GetCurrentIteration() || !HasGPModelParsOfIteration(num_iteration)) {
+			return false;
+		}
+		objective_function_->GetGPModel()->SetCovAuxPars(gp_model_pars_of_iteration_[num_iteration - 1]);
+		gp_model_pars_iteration_ = num_iteration;
+		return true;
+	}
+
+	int GBDT::GetGPModelParsIteration() const {
+		if (objective_function_ == nullptr || !objective_function_->HasGPModel() || gp_model_pars_of_iteration_.empty()) {
+			return -1;
+		}
+		return gp_model_pars_iteration_;
+	}
+
+	bool GBDT::GPModelDiffersFromCurrentIteration() const {
+		const int num_iteration = GetCurrentIteration();
+		if (!HasGPModelParsOfIteration(num_iteration)) {
+			return false;
+		}
+		return num_iteration != gp_model_pars_iteration_ || !objective_function_->GetGPModel()->BoostingStateIsCurrent();
+	}
+
+	void GBDT::SetGPModelToCurrentIteration(score_t* gradients) const {
+		objective_function_->GetGPModel()->SetCovAuxPars(gp_model_pars_of_iteration_[GetCurrentIteration() - 1]);
+		objective_function_->GetGradientsGivenGPModelPars(train_score_updater_->score(), gradients);
 	}
 
 	void GBDT::RollbackOneIter() {
@@ -582,6 +642,11 @@ namespace LightGBM {
 			models_.pop_back();
 		}
 		--iter_;
+		// The GP model and the gradients belong to the removed iteration
+		if (HasGPModelParsOfIteration(GetCurrentIteration())) {
+			SetGPModelToCurrentIteration(gradients_.data());
+			gp_model_pars_iteration_ = GetCurrentIteration();
+		}
 	}
 
 	bool GBDT::EvalAndCheckEarlyStopping() {
@@ -690,23 +755,48 @@ namespace LightGBM {
 	/*! \brief Get eval result */
 	std::vector<double> GBDT::GetEvalAt(int data_idx) const {
 		CHECK(data_idx >= 0 && data_idx <= static_cast<int>(valid_score_updater_.size()));
+		// The scores of the training and validation data are those of the current iteration. If the GP model differs from the one of
+		//	the current iteration (e.g., parameters of the best iteration after early stopping, or a prediction since the last iteration),
+		//	the metrics are evaluated with the GP model of the current iteration, and the parameters are set back afterwards
+		const bool has_metrics = data_idx == 0 ? !training_metrics_.empty() : !valid_metrics_[data_idx - 1].empty();
+		const bool calc_gp_model = has_metrics && GPModelDiffersFromCurrentIteration();
+		const bool set_gp_model_pars_back = calc_gp_model && gp_model_pars_iteration_ != GetCurrentIteration();
+		std::vector<double> gp_model_pars_before;
+		if (set_gp_model_pars_back) {
+			gp_model_pars_before = objective_function_->GetGPModel()->GetCovAuxPars();
+		}
 		std::vector<double> ret;
-		if (data_idx == 0) {
-			for (auto& sub_metric : training_metrics_) {
-				auto scores = EvalOneMetric(sub_metric, train_score_updater_->score());
-				for (auto score : scores) {
-					ret.push_back(score);
+		try {
+			if (calc_gp_model) {
+				std::vector<score_t> gradients(static_cast<size_t>(num_data_) * num_tree_per_iteration_);
+				SetGPModelToCurrentIteration(gradients.data());
+			}
+			if (data_idx == 0) {
+				for (auto& sub_metric : training_metrics_) {
+					auto scores = EvalOneMetric(sub_metric, train_score_updater_->score());
+					for (auto score : scores) {
+						ret.push_back(score);
+					}
+				}
+			}
+			else {
+				auto used_idx = data_idx - 1;
+				for (size_t j = 0; j < valid_metrics_[used_idx].size(); ++j) {
+					auto test_scores = EvalOneMetric(valid_metrics_[used_idx][j], valid_score_updater_[used_idx]->score());
+					for (auto score : test_scores) {
+						ret.push_back(score);
+					}
 				}
 			}
 		}
-		else {
-			auto used_idx = data_idx - 1;
-			for (size_t j = 0; j < valid_metrics_[used_idx].size(); ++j) {
-				auto test_scores = EvalOneMetric(valid_metrics_[used_idx][j], valid_score_updater_[used_idx]->score());
-				for (auto score : test_scores) {
-					ret.push_back(score);
-				}
+		catch (...) {
+			if (set_gp_model_pars_back) {
+				objective_function_->GetGPModel()->SetCovAuxPars(gp_model_pars_before);
 			}
+			throw;
+		}
+		if (set_gp_model_pars_back) {
+			objective_function_->GetGPModel()->SetCovAuxPars(gp_model_pars_before);
 		}
 		return ret;
 	}

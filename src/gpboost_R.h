@@ -385,6 +385,28 @@ GPBOOST_C_EXPORT SEXP LGBM_BoosterRollbackOneIter_R(
 );
 
 /*!
+* \brief Set the covariance and auxiliary parameters of the GP model to their values after a boosting iteration
+* \param handle handle
+* \param num_iteration Number of iterations of the model whose parameters are set
+* \return 0 when succeed, -1 when failure happens
+*/
+GPBOOST_C_EXPORT SEXP LGBM_GPBoosterSetGPModelParsOfIteration_R(
+	SEXP handle,
+	SEXP num_iteration
+);
+
+/*!
+* \brief Get the number of iterations of the model whose covariance and auxiliary parameters are currently set in the GP model
+* \param handle handle
+* \param out Number of iterations, or -1 if the booster has no GP model or if these parameters are not available
+* \return 0 when succeed, -1 when failure happens
+*/
+GPBOOST_C_EXPORT SEXP LGBM_GPBoosterGetGPModelParsIteration_R(
+	SEXP handle,
+	SEXP out
+);
+
+/*!
 * \brief Get iteration of current boosting rounds
 * \param out iteration of boosting rounds
 * \return 0 when succeed, -1 when failure happens
@@ -820,6 +842,7 @@ GPBOOST_C_EXPORT SEXP GPB_OptimLinRegrCoefCovPar_R(
 * \param y_data Response variable data
 * \param cov_pars Values for covariance parameters of RE components
 * \param fixed_effects Fixed effects component of location parameter for observed data (only used for non-Gaussian data). For Gaussian data, this is ignored
+* \param aux_pars Additional likelihood parameters. They become the current values of the model, but not initial values for its estimation. If NULL, the current values are used
 * \param[out] negll Negative log-likelihood
 * \return 0 when succeed, -1 when failure happens
 */
@@ -828,6 +851,7 @@ GPBOOST_C_EXPORT SEXP GPB_EvalNegLogLikelihood_R(
 	SEXP y_data,
 	SEXP cov_pars,
 	SEXP fixed_effects,
+	SEXP aux_pars,
 	SEXP negll
 );
 
@@ -922,17 +946,6 @@ GPBOOST_C_EXPORT SEXP GPB_GetNumIt_R(
 );
 
 /*!
-* \brief Check whether the library has been compiled with support for the modified Bessel function
-*   of the second kind 'std::cyl_bessel_k' (a C++17 feature that is, e.g., not provided by libc++).
-*   Note: You should pre-allocate memory for has_bessel (length = 1)
-* \param[out] has_bessel 1 if 'std::cyl_bessel_k' is available, 0 otherwise
-* \return 0 when succeed, -1 when failure happens
-*/
-GPBOOST_C_EXPORT SEXP GPB_HasStdCylBesselK_R(
-	SEXP has_bessel
-);
-
-/*!
 * \brief Get the number of threads that OMP currently uses for parallelization
 *   Note: You should pre-allocate memory for num_threads (length = 1)
 * \param[out] num_threads Number of threads
@@ -998,6 +1011,48 @@ GPBOOST_C_EXPORT SEXP GPB_SetDefaultNumParallelThreads_R(
 GPBOOST_C_EXPORT SEXP GPB_SuppressAutoNumParallelThreadsMessage_R();
 
 /*!
+* \brief Use a BLAS library for dense matrix calculations, see 'GPB_LoadBLAS'
+* \param library_path Path of the shared library file (UTF-8)
+* \return R NULL value
+*/
+GPBOOST_C_EXPORT SEXP GPB_LoadBLAS_R(
+	SEXP library_path
+);
+
+/*!
+* \brief Set whether a registered BLAS library is used for dense matrix calculations
+* \param blas "auto" or "builtin"
+* \return R NULL value
+*/
+GPBOOST_C_EXPORT SEXP GPB_SetBLAS_R(
+	SEXP blas
+);
+
+/*!
+* \brief Get a description of the BLAS library that is used for dense matrix calculations
+* \return R character vector of length one
+*/
+GPBOOST_C_EXPORT SEXP GPB_GetBLAS_R();
+
+/*!
+* \brief Get whether a model with GPU_use = TRUE uses the GPU
+* \return R logical of length one
+*/
+GPBOOST_C_EXPORT SEXP GPB_CUDAAvailable_R();
+
+/*!
+* \brief Get the numbers of operations that models with GPU_use = TRUE have attempted on the GPU and completed there
+* \return R character vector of length one with one line "<operation> <attempted> <completed>" per kind of operation
+*/
+GPBOOST_C_EXPORT SEXP GPB_GetGPUOperationCounts_R();
+
+/*!
+* \brief Set the counts of GPB_GetGPUOperationCounts_R() to zero
+* \return R NULL value
+*/
+GPBOOST_C_EXPORT SEXP GPB_ResetGPUOperationCounts_R();
+
+/*!
 * \brief Set the data used for making predictions (useful if the same data is used repeatedly, e.g., in validation of GPBoost)
 * \param handle Handle of REModel
 * \param num_data_pred Number of data points for which predictions are made
@@ -1035,10 +1090,7 @@ GPBOOST_C_EXPORT SEXP GPB_SetPredictionData_R(
 
 /*!
 * \brief Make predictions: calculate conditional mean and variances or covariance matrix
-*		 Note: You should pre-allocate memory for out_predict
-*			   Its length is equal to num_data_pred if only the conditional mean is predicted (predict_cov_mat==false && predict_var==false)
-*			   or num_data_pred * (1 + num_data_pred) if the predictive covariance matrix is also calculated (predict_cov_mat==true)
-*			   or num_data_pred * 2 if predictive variances are also calculated (predict_var==true)
+*		 Note: You should pre-allocate memory for out_predict, see 'GPB_PredictREModel' in c_api.h for its length and layout
 * \param handle Handle of REModel
 * \param y_data Response variable for observed data
 * \param num_data_pred Number of data points for which predictions are made
@@ -1059,7 +1111,7 @@ GPBOOST_C_EXPORT SEXP GPB_SetPredictionData_R(
 * \param use_saved_data If true previusly set data on groups, coordinates, and covariates are used and some arguments of this function are ignored
 * \param fixed_effects Fixed effects component of location parameter for observed data (only used for non-Gaussian data)
 * \param fixed_effects_pred Fixed effects component of location parameter for predicted data (only used for non-Gaussian data)
-* \param[out] out_predict Predictive/conditional mean at prediciton points followed by the predictive covariance matrix in column-major format (if predict_cov_mat==true) or the predictive variances (if predict_var==true)
+* \param[out] out_predict Predictive/conditional means at prediction points, followed by the predictive covariance matrix in column-major format (if predict_cov_mat==true) or the predictive variances (if predict_var==true) and the samples, see 'GPB_PredictREModel' in c_api.h
 * \return 0 when succeed, -1 when failure happens
 */
 GPBOOST_C_EXPORT SEXP GPB_PredictREModel_R(
@@ -1087,6 +1139,32 @@ GPBOOST_C_EXPORT SEXP GPB_PredictREModel_R(
 );
 
 /*!
+* \brief Check whether a prediction simulates too many vectors for the predictive (co-)variances and the posterior
+*		 samples before the memory for its output is allocated, see 'GPB_CheckNumSimulatedVectorsPred' in c_api.h
+* \param handle Handle of REModel
+* \param num_data_pred Number of data points for which predictions are made
+* \param predict_cov_mat If true, the predictive/conditional covariance matrix is calculated
+* \param predict_var If true, the predictive/conditional variances are calculated
+* \param predict_response If true, the response variable (label) is predicted, otherwise the latent random effects
+* \param sample_posterior If true, posterior samples are generated
+* \param num_post_samples Number of posterior samples
+* \param cluster_ids_data_pred IDs / labels indicating independent realizations of Gaussian processes (same values = same process realization) for which predictions are to be made
+* \param use_saved_data If true, the previously set prediction data is used, and num_data_pred and cluster_ids_data_pred are ignored
+* \return R NULL value
+*/
+GPBOOST_C_EXPORT SEXP GPB_CheckNumSimulatedVectorsPred_R(
+	SEXP handle,
+	SEXP num_data_pred,
+	SEXP predict_cov_mat,
+	SEXP predict_var,
+	SEXP predict_response,
+	SEXP sample_posterior,
+	SEXP num_post_samples,
+	SEXP cluster_ids_data_pred,
+	SEXP use_saved_data
+);
+
+/*!
 * \brief Predict ("estimate") training data random effects
 * \param handle Handle of REModel
 * \param cov_pars_pred Covariance parameters of components
@@ -1103,6 +1181,48 @@ GPBOOST_C_EXPORT SEXP GPB_PredictREModelTrainingDataRandomEffects_R(
 	SEXP fixed_effects,
 	SEXP calc_var,
 	SEXP out_predict
+);
+
+/*!
+* \brief Replace the data on which predictions are conditioned without changing any parameter
+* \param handle Handle of REModel
+* \param num_data Number of data points
+* \param cluster_ids_data IDs / labels indicating independent realizations of random effects / Gaussian processes
+* \param re_group_data Labels of group levels for the grouped random effects
+* \param re_group_rand_coef_data Covariate data for grouped random coefficients
+* \param gp_coords_data Coordinates (features) for Gaussian process
+* \param gp_rand_coef_data Covariate data for Gaussian process random coefficients
+* \param weights Sample weights
+* \param num_additional_likelihood_data Number of columns of the additional likelihood data
+* \param additional_likelihood_data Additional likelihood data
+* \param y_data Response variable data
+* \param covariate_data Covariate data of the linear predictor
+* \param fixed_effects Offset
+* \return R NULL value
+*/
+GPBOOST_C_EXPORT SEXP GPB_SetConditioningData_R(
+	SEXP handle,
+	SEXP num_data,
+	SEXP cluster_ids_data,
+	SEXP re_group_data,
+	SEXP re_group_rand_coef_data,
+	SEXP gp_coords_data,
+	SEXP gp_rand_coef_data,
+	SEXP weights,
+	SEXP num_additional_likelihood_data,
+	SEXP additional_likelihood_data,
+	SEXP y_data,
+	SEXP covariate_data,
+	SEXP fixed_effects
+);
+
+/*!
+* \brief Mark the data on which predictions are conditioned as replaced (used when a saved model is loaded)
+* \param handle Handle of REModel
+* \return R NULL value
+*/
+GPBOOST_C_EXPORT SEXP GPB_SetConditioningDataHasBeenSet_R(
+	SEXP handle
 );
 
 /*!

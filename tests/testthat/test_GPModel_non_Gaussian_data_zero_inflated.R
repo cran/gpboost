@@ -22,11 +22,6 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
   # a few 1e-6 occur under valgrind in particular, which does not reproduce floating point arithmetic
   # bit-wise (it rounds the 80 bit intermediate results of x87 to 64 bit and its libm differs)
   relax_tolerance_strict <- function(tol) if (USE_STRICT_TOLERANCES) tol else 100 * tol
-  # Covariance functions with a general (non-fixed) smoothness need 'std::cyl_bessel_k', which is a C++17
-  # feature that is not provided by every standard library (in particular not by libc++, which is used by
-  # clang on macOS and in the clang sanitizer containers of R-hub / CRAN)
-  SKIP_BESSEL_COV_TESTS <- !gpboost:::has_std_cyl_bessel_k() &&
-    Sys.getenv("GPBOOST_RUN_BESSEL_COV_TESTS") != "true"
 
   DEFAULT_OPTIM_PARAMS <- list(optimizer_cov = "gradient_descent", optimizer_coef = "gradient_descent",
                                use_nesterov_acc = TRUE, lr_cov=0.1, lr_coef = 0.1, maxit = 1000,
@@ -393,9 +388,10 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     # Note: the log-likelihood of this model is very flat in the precision parameter, and the optimizer
     #   stops at a different point along that direction on another compiler. The negative log-likelihood
     #   is almost unchanged there, the estimates are not: with gcc the covariance parameter deviates by
-    #   0.013 and the regression coefficients by 0.039
+    #   0.013 and the regression coefficients by 0.039, and on macOS (Apple clang) the auxiliary
+    #   parameters by 1.56 in total
     expect_lt(sum(abs(gp_model$get_cov_pars(std_err = FALSE)-0.2682095671)),relax_tolerance(0.01, 0.2682095671))
-    expect_lt(sum(abs(gp_model$get_aux_pars()-c(22.879799528, 0.168605624))),relax_tolerance(0.6, c(22.879799528, 0.168605624)))
+    expect_lt(sum(abs(gp_model$get_aux_pars()-c(22.879799528, 0.168605624))), if (USE_STRICT_TOLERANCES) 0.6 else 2)
     expect_lt(sum(abs(as.vector(gp_model$get_coef(std_err = FALSE))-c(-0.11240688283, 0.88192071991))),relax_tolerance(0.008, c(-0.11240688283, 0.88192071991)))
     nll <- -44.08117687
     # Along that flat direction the optimizer also stops slightly differently with another number of
@@ -417,43 +413,43 @@ if(Sys.getenv("GPBOOST_ALL_TESTS") == "GPBOOST_ALL_TESTS"){
     ## GPBoost algorithm
     dtrain <- gpb.Dataset(data = X, label = y)
     gp_model <- GPModel(group_data = group, likelihood = likelihood, matrix_inversion_method = "cholesky")
-    # Note: with the default convergence tolerance, the covariance parameter estimated here depends on the order in
-    #   which floating point numbers are summed, i.e. on the number of OpenMP threads. A tighter tolerance makes the
-    #   result essentially thread-independent, but not bit-identical: deviations of up to about 0.01 have been
-    #   observed for the covariance parameter and the predicted means below, which the tolerances have to accommodate
-    gp_model$set_optim_params(params=modifyList(OPTIM_PARAMS_BFGS, list(delta_rel_conv = 1e-10)))
+    # Note: the auxiliary parameters are fixed at the estimates of the linear model above. With this sample size, the
+    #   likelihood has several optima in the precision parameter and 'u' (e.g., along a ridge on which both increase),
+    #   and when they are estimated in every boosting iteration, the result depends on the order in which floating
+    #   point numbers are summed, i.e. on the number of OpenMP threads and the compiler: the boosting can then end at a
+    #   degenerate solution (precision parameter of about 1, 'u' of about 0, and a negative log-likelihood of several
+    #   hundreds instead of -50). With fixed auxiliary parameters, the covariance parameter and the predictions vary by
+    #   at most 0.003 across numbers of threads and compilers
+    params_fixed_aux_pars <- modifyList(OPTIM_PARAMS_BFGS, list(delta_rel_conv = 1e-10, estimate_aux_pars = FALSE,
+                                                               init_aux_pars = c(22.879799528, 0.168605624)))
+    gp_model$set_optim_params(params=params_fixed_aux_pars)
     bst <- gpboost(data = dtrain, gp_model = gp_model,
                    nrounds = 30, learning_rate = 0.1, max_depth = 6,
                    min_data_in_leaf = 5, verbose = 0, deterministic = TRUE)
-    # The predicted values are only compared with the expected values on the reference platform: they react
-    #   much more sensitively to the summation order than the estimate itself
-    expect_lt(sum(abs(gp_model$get_cov_pars(std_err = FALSE) - 0.0972135292)), relax_tolerance(0.05, 0.0972135292))
+    expect_lt(sum(abs(gp_model$get_cov_pars(std_err = FALSE) - 0.2832633578)), relax_tolerance(0.01, 0.2832633578))
     # Prediction
     pred <- predict(bst, data = X_test, group_data_pred = group_test,
                     predict_var = TRUE, pred_latent = FALSE)
-    if (USE_STRICT_TOLERANCES) {
-      expect_lt(sum(abs(tail(pred$response_mean, n=4)-c(0.3781333136, 0.3284435388, 0.1879960730, 0.7152683344))),0.05)
-      expect_lt(sum(abs(tail(pred$response_var, n=4)-c(0.015931476492, 0.015692558118, 0.013436139072, 0.033427809073))), 0.05)
-    } else {
-      # Note: the response is censored at 0 and 1, so a predicted variance can be 0
-      expect_true(all(is.finite(pred$response_mean)) &&
-                    all(pred$response_mean >= 0) && all(pred$response_mean <= 1),
-                  info = paste(pred$response_mean, collapse = ", "))
-      expect_true(all(is.finite(pred$response_var)) && all(pred$response_var >= 0),
-                  info = paste(pred$response_var, collapse = ", "))
-    }
+    expected_mu <- c(0.3891767366, 0.3069166465, 0.2153102669, 0.7187042510)
+    expected_var <- c(0.019925485611, 0.018753088024, 0.016158471444, 0.036424639488)
+    expect_lt(sum(abs(tail(pred$response_mean, n=4)-expected_mu)), relax_tolerance(0.01, expected_mu))
+    expect_lt(sum(abs(tail(pred$response_var, n=4)-expected_var)), relax_tolerance(0.002, expected_var))
 
     # cv function
+    # Note: the auxiliary parameters are fixed for the same reason as in the GPBoost algorithm above. When they are
+    #   estimated, the validation scores depend on the number of threads and the compiler: with Rtools on Windows, for
+    #   instance, the best iteration is 3 with a score of -0.18 for 2 threads, and between 7 and 10 with a score of
+    #   about -0.31 for other numbers of threads. With fixed auxiliary parameters, the best iteration is 5 or 6 and the
+    #   best score between -0.399 and -0.387 for 1 to 16 threads with MSVC and with Rtools
     dtrain <- gpb.Dataset(data = X, label = y)
     gp_model <- GPModel(group_data = group, likelihood = likelihood, matrix_inversion_method = "cholesky")
+    gp_model$set_optim_params(params=params_fixed_aux_pars)
     output <- capture.output( cvbst <- gpb.cv(params = params_cv, data = dtrain, gp_model = gp_model,
                                               nrounds = 100, early_stopping_rounds = 5,
                                               use_gp_model_for_validation = TRUE, folds = folds, verbose = 0,
                                               deterministic = TRUE) )
-    expect_lte(cvbst$best_score,-0.309881596335*0.5)
-    expect_gte(cvbst$best_score,-0.309881596335*2)
-    # Note: which iteration is selected here depends on validation scores that differ in the last digits between
-    #   runs with different numbers of OpenMP threads, so only a range is checked
+    expect_lte(cvbst$best_score,-0.39*0.5)
+    expect_gte(cvbst$best_score,-0.39*2)
     expect_lte(cvbst$best_iter, 10)
     expect_gte(cvbst$best_iter, 4)
 

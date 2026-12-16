@@ -200,16 +200,36 @@ namespace GPBoost {
 		}
 
 		/*!
-		* \brief Make a warning of some parameters are e.g. too large
-		* \param cov_pars Covariance parameters (on transformed scale)
+		* \brief Messages about a large smoothness parameter (see 'CovFunction::LargeSmoothnessMessage()')
+		* \param pars Covariance parameters (on transformed scale)
+		* \param estimate_par_index Indicates (> 0) which parameters are estimated, nullptr if none is
+		* \param[in,out] info_given If true, no information is given. Set to true if one is given
+		* \param[in,out] warning_given If true, no warning is given. Set to true if one is given
 		*/
-		virtual void CovarianceParameterRangeWarning(const vec_t& pars) = 0;
+		virtual void LargeSmoothnessMessage(const vec_t& pars,
+			const int* estimate_par_index,
+			bool& info_given,
+			bool& warning_given) const = 0;
 
 		/*!
-		* \brief Cap the covariance parameters to the range that is used when they are set (see 'SetCovPars')
-		* \param[out] pars Covariance parameters (on transformed scale)
+		* \brief Correlation of a Gaussian process between the two corners of the bounding box of its coordinates (see 'CovFunction::CorrelationMostDistantCoords()')
+		* \param cov_pars Covariance parameters (on transformed scale)
+		* \return Correlation, or -1 if it is not applicable
 		*/
-		virtual void CapCovPars(vec_t& pars) const = 0;
+		virtual double CorrelationMostDistantCoords(const vec_t& /* pars */) const {
+			return -1.;
+		}
+
+		/*!
+		* \brief Cap the covariance parameters to the range that is used when they are set (see 'SetCovPars') and an estimated
+		*		smoothness parameter at its upper bound
+		* \param[out] pars Covariance parameters (on transformed scale)
+		* \param estimate_par_index Indicates (> 0) which parameters are estimated, nullptr if none is
+		* \param initial_values If true, pars are the initial values of an estimation (see 'CovFunction::CapPars()')
+		*/
+		virtual void CapCovPars(vec_t& pars,
+			const int* estimate_par_index,
+			bool initial_values) const = 0;
 
 	protected:
 		/*! \brief Number of data points */
@@ -743,9 +763,15 @@ namespace GPBoost {
 			return(num_group_);
 		}
 
-		void CovarianceParameterRangeWarning(const vec_t& ) override { }
+		void LargeSmoothnessMessage(const vec_t& ,
+			const int* ,
+			bool& ,
+			bool& ) const override {
+		}
 
-		void CapCovPars(vec_t& ) const override { }
+		void CapCovPars(vec_t& ,
+			const int* ,
+			bool ) const override { }
 
 	private:
 		/*! \brief Number of groups */
@@ -834,6 +860,8 @@ namespace GPBoost {
 			cov_function_(other.cov_function_ ? std::make_shared<CovFunction<T_mat>>(*other.cov_function_) : nullptr),
 			sigma_(other.sigma_),
 			sigma_defined_(other.sigma_defined_),
+			// a version of its own, since the destructor and NewSigmaVersion() release the copy on the GPU of the version
+			sigma_version_(NewMatrixVersion()),
 			is_cross_covariance_IP_(other.is_cross_covariance_IP_),
 			num_random_effects_(other.num_random_effects_),
 			apply_tapering_(other.apply_tapering_),
@@ -842,6 +870,9 @@ namespace GPBoost {
 			has_compact_cov_fct_(other.has_compact_cov_fct_)
 		{
 		}
+
+		// an assignment would have to release the version of the overwritten covariance matrix
+		RECompGP& operator=(const RECompGP&) = delete;
 
 		std::shared_ptr<RECompBase<T_mat>> clone() const override {
 			return std::make_shared<RECompGP<T_mat>>(*this);
@@ -1146,6 +1177,7 @@ namespace GPBoost {
 
 		/*! \brief Destructor */
 		~RECompGP() {
+			ReleaseMatrixOnGPU(sigma_version_);
 		}
 
 		string_t CovFunctionName() const {
@@ -1265,7 +1297,7 @@ namespace GPBoost {
 		void SetCovPars(const vec_t& pars_in) override {
 			vec_t pars = pars_in;
 			CHECK((int)pars.size() == this->num_cov_par_);
-			cov_function_->CapPars(pars);
+			cov_function_->CapPars(pars, nullptr);
 			cov_function_->CheckPars(pars);
 			this->cov_pars_ = pars;
 		}
@@ -1338,6 +1370,7 @@ namespace GPBoost {
 				(*cov_function_).template CalculateCovMat<T_mat>(dist_ref, coords_, coords_, this->cov_pars_, sigma_, true);
 			}
 			sigma_defined_ = true;
+			NewSigmaVersion();
 			if (apply_tapering_) {
 				tapering_has_been_applied_ = false;
 				if (!apply_tapering_manually_) {
@@ -1354,6 +1387,7 @@ namespace GPBoost {
 			const bool only_triangular) {
 			CHECK(sigma_defined_);
 			SubtractInnerProdFromMat<T_mat>(sigma_, sigma_ip_Ihalf_sigma_cross_cov, only_triangular);
+			NewSigmaVersion();
 		}
 
 		/*!
@@ -1363,6 +1397,7 @@ namespace GPBoost {
 		void SubtractMatFromSigmaForResidInFullScale(const den_mat_t& M) {
 			CHECK(sigma_defined_);
 			SubtractMatFromMat<T_mat>(sigma_, M);
+			NewSigmaVersion();
 		}
 
 		/*!
@@ -1373,6 +1408,7 @@ namespace GPBoost {
 			CHECK(sigma_defined_);
 			CHECK(c >= 0.);
 			sigma_.diagonal().array() += c;
+			NewSigmaVersion();
 		}
 
 		/*!
@@ -1386,6 +1422,7 @@ namespace GPBoost {
 			for (int i = 0; i < diag.size(); ++i) {
 				sigma_.coeffRef(i, i) += diag[i];
 			}
+			NewSigmaVersion();
 		}
 
 		/*!
@@ -1398,6 +1435,7 @@ namespace GPBoost {
 			CHECK(dist_saved_);
 			(*cov_function_).template MultiplyWendlandCorrelationTaper<T_mat>(*dist_, sigma_, !is_cross_covariance_IP_);
 			tapering_has_been_applied_ = true;
+			NewSigmaVersion();
 		}
 
 		/*!
@@ -1413,6 +1451,11 @@ namespace GPBoost {
 
 		const T_mat* GetSigmaPtr() const {
 			return(&sigma_);
+		}
+
+		/*! \brief Version of the covariance matrix from NewMatrixVersion(), with which its copy on the GPU is kept for several products */
+		int64_t SigmaVersion() const {
+			return sigma_version_;
 		}
 
 		/*!
@@ -1509,7 +1552,46 @@ namespace GPBoost {
 			return cov_function_->CalculateCovarianceOneEntry(dist, coords, coords_pred, this->cov_pars_);
 		}
 
-		bool VarianceOnDiagonal() {
+		/*! \brief See 'CovFunction::HasCovarianceRangeBox' */
+		bool HasCovarianceRangeBox() const {
+			return cov_function_->HasCovarianceRangeBox();
+		}
+
+		/*! \brief See 'CovFunction::CovarianceRangeBox' */
+		void CovarianceRangeBox(const double* point,
+			const double* lower,
+			const double* upper,
+			int dim,
+			double& cov_min,
+			double& cov_max) const {
+			cov_function_->CovarianceRangeBox(point, lower, upper, dim, this->cov_pars_, cov_min, cov_max);
+		}
+
+		/*! \brief See 'CovFunction::AbsoluteCovarianceUpperBoundBox' */
+		double AbsoluteCovarianceUpperBoundBox(const double* point,
+			const double* lower,
+			const double* upper,
+			int dim) const {
+			return cov_function_->AbsoluteCovarianceUpperBoundBox(point, lower, upper, dim, this->cov_pars_);
+		}
+
+		/*! \brief See 'CovFunction::CovarianceOfCoordinates' */
+		double CovarianceOfCoordinates(const vec_t& coords1,
+			const vec_t& coords2) const {
+			return cov_function_->CovarianceOfCoordinates(coords1, coords2, this->cov_pars_);
+		}
+
+		/*! \brief See 'CovFunction::NeighborSearchCoordinateScales' */
+		std::vector<double> NeighborSearchCoordinateScales(int dim) const {
+			return cov_function_->NeighborSearchCoordinateScales(dim, this->cov_pars_);
+		}
+
+		/*! \brief See 'CovFunction::AR1CorrelationDecreasesWithSpatialDistance' */
+		bool AR1CorrelationDecreasesWithSpatialDistance() const {
+			return cov_function_->AR1CorrelationDecreasesWithSpatialDistance();
+		}
+
+		bool VarianceOnDiagonal() const {
 			return cov_function_->variance_on_the_diagonal_;
 		}
 
@@ -1528,7 +1610,6 @@ namespace GPBoost {
 			if (!sigma_defined_) {
 				Log::REFatal("Sigma has not been calculated");
 			}
-			T_mat Z_sigma_grad_Zt;
 			T_mat sigma_grad;
 			//see 'CalcSigma()': 'dist_' is a null pointer if no distances have been saved, and '*dist_' on a null
 			//	pointer is undefined behavior even if 'CalculateGradientCovMatFull' does not read the distances
@@ -1548,12 +1629,10 @@ namespace GPBoost {
 				(*cov_function_).template MultiplyWendlandCorrelationTaper<T_mat>(dist_ref, sigma_grad, !is_cross_covariance_IP_);
 			}
 			if (this->has_Z_) {
-				Z_sigma_grad_Zt = this->Z_ * sigma_grad * this->Z_.transpose();
+				return(std::make_shared<T_mat>(this->Z_ * sigma_grad * this->Z_.transpose()));
 			}
-			else {
-				Z_sigma_grad_Zt = sigma_grad;
-			}
-			return(std::make_shared<T_mat>(Z_sigma_grad_Zt));
+			// moved and not copied, since it can be a large dense matrix (e.g., the n x k cross-covariance of inducing points)
+			return(std::make_shared<T_mat>(std::move(sigma_grad)));
 		}//end GetZSigmaZtGrad
 
 		//Note: the following function is only called for T_mat == den_mat_t
@@ -1850,6 +1929,17 @@ namespace GPBoost {
 			return(coords_);
 		}
 
+		/*!
+		* \brief Replace the inducing points of a cross-covariance component. The data points and the map from the data to the
+		*		unique locations do not change
+		* \param coords_ind_point Coordinates of the new inducing points
+		*/
+		void SetCoordsIndPoints(const den_mat_t& coords_ind_point) {
+			CHECK(is_cross_covariance_IP_ && !apply_tapering_ && !apply_tapering_manually_);
+			coords_ind_point_ = coords_ind_point;
+			sigma_defined_ = false;
+		}
+
 		void GetCoordsForEuclideanNeighborSearch(den_mat_t& coords) const {
 			if (cov_function_->IsAR1Multifidelity()) {
 				coords = coords_.leftCols(coords_.cols() - 1);
@@ -1869,15 +1959,33 @@ namespace GPBoost {
 			coords_sub = coords_(ind, Eigen::all);
 		}
 
-		void CovarianceParameterRangeWarning(const vec_t& pars) override { 
-			cov_function_->CovarianceParameterRangeWarning(pars);
+		void LargeSmoothnessMessage(const vec_t& pars,
+			const int* estimate_par_index,
+			bool& info_given,
+			bool& warning_given) const override {
+			cov_function_->LargeSmoothnessMessage(pars, estimate_par_index, info_given, warning_given);
 		}
 
-		void CapCovPars(vec_t& pars) const override {
-			cov_function_->CapPars(pars);
+		double CorrelationMostDistantCoords(const vec_t& pars) const override {
+			if (coord_saved_ && !this->is_rand_coef_) {
+				return cov_function_->CorrelationMostDistantCoords(pars, coords_);
+			}
+			return -1.;
+		}
+
+		void CapCovPars(vec_t& pars,
+			const int* estimate_par_index,
+			bool initial_values) const override {
+			cov_function_->CapPars(pars, estimate_par_index, initial_values);
 		}
 
 	private:
+		/*! \brief A new version of sigma_ after it has changed; the copy of the old one on the GPU is released */
+		void NewSigmaVersion() {
+			ReleaseMatrixOnGPU(sigma_version_);
+			sigma_version_ = NewMatrixVersion();
+		}
+
 		/*! \brief Coordinates (=features) */
 		den_mat_t coords_;
 		/*! \brief Coordinates of inducing points */
@@ -1894,6 +2002,8 @@ namespace GPBoost {
 		T_mat sigma_;
 		/*! \brief Indicates whether sigma_ has been defined or not */
 		bool sigma_defined_ = false;
+		/*! \brief Version of sigma_ from NewMatrixVersion(), a new one whenever sigma_ changes */
+		int64_t sigma_version_ = -1;
 		/*! \brief If true, this is a cross-covariance component for inducint points and sigma_ is not symmetric, otherwise sigma_ is symmetric */
 		bool is_cross_covariance_IP_ = false;
 		/*! \brief Number of random effects (usually, number of unique random effects except for the Vecchia approximation where unique locations are not separately modelled) */
